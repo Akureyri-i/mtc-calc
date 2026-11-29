@@ -3,9 +3,10 @@
 //! arrive while another window — the game — has focus). Nothing is hooked or intercepted: the
 //! game receives its input as usual, and nothing is sent to it.
 //!
-//! Only the keys in the list given at start and the mouse buttons and wheel are passed on; the
-//! consumer handles events only while Roblox is in the foreground and keeps none of them. Screen
-//! recognition stays the authority on game state: events only say when to look.
+//! Only the keys in the list given at start and the mouse buttons and wheel are passed on, and only
+//! while the check given at start holds (the game in the foreground): events at any other time are
+//! dropped as they arrive. The consumer keeps none of them. Screen recognition stays the authority on
+//! game state: events only say when to look.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -61,8 +62,15 @@ pub struct Input {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Where the input thread's events go: the channel, the keys passed on, and when.
+struct Sink {
+    tx: Sender<InputEvent>,
+    keys: Vec<u16>,
+    accept: Box<dyn Fn() -> bool>,
+}
+
 thread_local! {
-    static SINK: std::cell::RefCell<Option<(Sender<InputEvent>, Vec<u16>)>> = const { std::cell::RefCell::new(None) };
+    static SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -72,15 +80,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         let read = unsafe { GetRawInputData(HRAWINPUT(lparam.0 as *mut _), RID_INPUT, Some((&raw mut raw).cast()), &mut size, size_of::<RAWINPUTHEADER>() as u32) };
         if read != u32::MAX && read > 0 {
             SINK.with(|sink| {
-                if let Some((tx, keys)) = sink.borrow().as_ref() {
-                    for event in decode(&raw, keys) {
-                        let _ = tx.send(event);
-                    }
+                if let Some(sink) = sink.borrow().as_ref() {
+                    pass_on(decode(&raw, &sink.keys), &*sink.accept, &sink.tx);
                 }
             });
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Sends `events` on when `accept` holds now; asks it only when there is an event (not for every
+/// mouse movement).
+fn pass_on(events: Vec<InputEvent>, accept: &dyn Fn() -> bool, tx: &Sender<InputEvent>) {
+    if events.is_empty() || !accept() {
+        return;
+    }
+    for event in events {
+        let _ = tx.send(event);
+    }
 }
 
 fn decode(raw: &RAWINPUT, keys: &[u16]) -> Vec<InputEvent> {
@@ -112,8 +129,9 @@ fn decode(raw: &RAWINPUT, keys: &[u16]) -> Vec<InputEvent> {
 }
 
 impl Input {
-    /// Starts the input thread, passing on `keys` (virtual-key codes), mouse buttons and wheel.
-    pub fn spawn(keys: Vec<u16>) -> windows::core::Result<Self> {
+    /// Starts the input thread, passing on `keys` (virtual-key codes), mouse buttons and wheel while
+    /// `accept` holds when they arrive.
+    pub fn spawn(keys: Vec<u16>, accept: impl Fn() -> bool + Send + 'static) -> windows::core::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new().name("input".into()).spawn(move || {
@@ -132,7 +150,7 @@ impl Input {
             if !started {
                 return;
             }
-            SINK.with(|sink| *sink.borrow_mut() = Some((tx, keys)));
+            SINK.with(|sink| *sink.borrow_mut() = Some(Sink { tx, keys, accept: Box::new(accept) }));
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -158,5 +176,36 @@ impl Drop for Input {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn key() -> InputEvent {
+        InputEvent::Key { vk: 0x4D, down: true, at: Instant::now() }
+    }
+
+    #[test]
+    fn events_pass_only_while_accepted() {
+        let (tx, rx) = mpsc::channel();
+        pass_on(vec![key(), key()], &|| true, &tx);
+        assert_eq!(rx.try_iter().count(), 2);
+        pass_on(vec![key()], &|| false, &tx);
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn no_event_asks_nothing() {
+        let (tx, rx) = mpsc::channel();
+        let asked = Cell::new(0);
+        pass_on(Vec::new(), &|| {
+            asked.set(asked.get() + 1);
+            true
+        }, &tx);
+        assert_eq!(asked.get(), 0);
+        assert_eq!(rx.try_iter().count(), 0);
     }
 }

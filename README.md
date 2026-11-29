@@ -142,7 +142,7 @@ It shows on its own: after each shot, while the full map is closed, the flight p
 <details>
 <summary><b>Windows says it protected my PC. Is it safe?</b></summary>
 <br>
-Windows shows this for programs that are not signed with a paid certificate, and this program is not signed. Click <i>More info</i>, then <i>Run anyway</i>. All source code is in this repository, and you can build the program yourself (see below).
+Windows shows this for programs that are not signed with a paid certificate, and this program is not signed. Click <i>More info</i>, then <i>Run anyway</i>. All source code is in this repository. Releases after 0.1.7 are built from it by GitHub Actions, which signs a record of each build that you can check, and you can build the program yourself (see below).
 </details>
 
 <details>
@@ -177,9 +177,19 @@ cargo build --release
 cargo test --release
 ```
 
-That build opens a console window for its output, which is useful while developing. The release program is built with `cargo build --release -p mtc-hud --features gui`: no console, and the output goes only to the log file.
+That build opens a console window for its output, which is useful while developing. The release program is built by `python -I tools/build/package.py`, with Rust 1.99.1 and the features `gui` (no console; the output goes only to the log file) and `bundle` (it carries the fonts in `assets/fonts` and the wiki's ammunition data, downloaded during the build).
 
 Tests that need recorded gameplay skip themselves when the recordings are not on the machine.
+
+### Checking a download
+
+Releases after 0.1.7 are built by the [release workflow](.github/workflows/release.yml) on GitHub's machines from the tagged commit, and GitHub signs a build provenance attestation for the file. With the [GitHub CLI](https://cli.github.com/):
+
+```powershell
+gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
+```
+
+The output names the commit and the workflow the file was built from. The SHA-256 of the ammunition data the program carries is in the summary of that workflow run.
 
 ## Credits
 

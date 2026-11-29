@@ -18,7 +18,7 @@ const KEYS: [u16; 9] = [0x46, 0x4D, 0x58, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36];
 
 pub fn spawn(path: PathBuf, control: Arc<Control>) {
     std::thread::spawn(move || {
-        let input = match mtc_input::Input::spawn(KEYS.to_vec()) {
+        let input = match mtc_input::Input::spawn(KEYS.to_vec(), || true) {
             Ok(input) => input,
             Err(error) => {
                 eprintln!("Key log unavailable: {error}");

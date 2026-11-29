@@ -151,7 +151,7 @@ GitHub 在中国大陆访问可能较慢或不稳定，可以加入 QQ 反馈群
 <details>
 <summary><b>Windows 提示“已保护你的电脑”，是否安全？</b></summary>
 <br>
-未使用付费证书签名的程序都会出现这一提示，本程序没有签名。点击“更多信息”，再点击“仍要运行”即可。全部源代码在本仓库公开，也可以自行编译（见下文）。
+未使用付费证书签名的程序都会出现这一提示，本程序没有签名。点击“更多信息”，再点击“仍要运行”即可。全部源代码在本仓库公开。0.1.7 之后的版本由 GitHub Actions 从本仓库编译，GitHub 为每次编译签发可供核对的构建证明；也可以自行编译（见下文）。
 </details>
 
 <details>
@@ -186,9 +186,19 @@ cargo build --release
 cargo test --release
 ```
 
-这样编译出的程序会打开控制台窗口显示输出，便于开发。发布版使用 `cargo build --release -p mtc-hud --features gui` 编译：不显示控制台，输出只写入日志文件。
+这样编译出的程序会打开控制台窗口显示输出，便于开发。发布版由 `python -I tools/build/package.py` 编译，使用 Rust 1.99.1 和 `gui`、`bundle` 两个特性：不显示控制台，输出只写入日志文件；程序附带 `assets/fonts` 中的字体和编译时下载的 wiki 弹药数据。
 
 需要游戏录像的测试在本机没有录像时会自动跳过。
+
+### 核对下载的文件
+
+0.1.7 之后的版本由[发布工作流](.github/workflows/release.yml)在 GitHub 的机器上按版本标签对应的提交编译，GitHub 为该文件签发构建证明（build provenance attestation）。安装 [GitHub CLI](https://cli.github.com/) 后运行：
+
+```powershell
+gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
+```
+
+输出会列出编译该文件的提交和工作流。程序附带的弹药数据的 SHA-256 记录在该次工作流运行的摘要中。
 
 ## 致谢
 

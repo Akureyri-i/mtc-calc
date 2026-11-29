@@ -1,0 +1,55 @@
+# Builds MTC-Calculator.exe from this repository when a version tag is pushed, signs a build
+# provenance attestation for it and creates a draft release with it attached. Started by hand from
+# the Actions tab, it only builds, to check that the build works.
+#
+# Check a downloaded copy: gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'Akureyri-i/mtc-calc'
+    runs-on: windows-2025
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust release the program is built with
+        shell: pwsh
+        run: |
+          $toolchain = (Select-String -Path tools/build/package.py -Pattern '^TOOLCHAIN = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $toolchain --profile minimal
+          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build and check
+        shell: pwsh
+        run: python -I tools/build/package.py
+
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/MTC-Calculator.exe
+
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $version = $env:TAG.Substring(1)
+          gh release create $env:TAG --repo $env:REPO --draft --verify-tag --title "MTC Calculator $version" --notes-file "release-notes/$($env:TAG).md" dist/MTC-Calculator.exe

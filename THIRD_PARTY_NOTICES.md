@@ -41,7 +41,8 @@ SOFTWARE.
 The calculator draws its interface with Montserrat and reads the game's text with templates
 rendered from Montserrat and Titillium Web (`crates/mtc-vision/assets`). It uses the copies that
 come with Roblox; the release program also carries an unmodified copy of each (Montserrat Regular,
-Medium and Bold, Titillium Web Regular and Bold) for computers where Roblox's cannot be found.
+Medium and Bold, Titillium Web Regular and Bold, in `assets/fonts`) for computers where Roblox's
+cannot be found.
 
 - **Montserrat**: Copyright 2011 The Montserrat Project Authors
   (<https://github.com/JulietaUla/Montserrat>). SIL Open Font License, Version 1.1.

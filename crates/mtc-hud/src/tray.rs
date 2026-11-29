@@ -142,7 +142,7 @@ fn menu(hwnd: HWND) {
         match chosen {
             ID_LOGS => {
                 if let Some(dir) = crate::logfile::dir() {
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    crate::open::folder(&dir);
                 }
             }
             ID_REPORT => {
@@ -172,6 +172,6 @@ fn open_licenses() {
     let Some(dir) = crate::diag::dir().and_then(|d| d.parent().map(std::path::Path::to_path_buf)) else { return };
     let path = dir.join("licenses.txt");
     if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, LICENSES.replace('\n', "\r\n")).is_ok() {
-        let _ = std::process::Command::new("notepad").arg(path).spawn();
+        crate::open::text_file(&path);
     }
 }

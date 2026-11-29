@@ -23,6 +23,7 @@ mod bottom;
 mod locator;
 mod missing;
 mod logfile;
+mod open;
 mod maps;
 mod marks;
 mod plan;
@@ -390,7 +391,9 @@ impl GraphicsCaptureApiHandler for Hud {
             (file, None)
         });
         let keys: Vec<u16> = INPUT_KEYS.iter().copied().chain(ctx.flags.follow_tune.then_some([VK_OEM_4, VK_OEM_6]).into_iter().flatten()).collect();
-        let input = mtc_input::Input::spawn(keys).map_err(|e| log::warn!("Input reading unavailable: {e}; shots are recorded from the screen only")).ok();
+        // Events count only while this game window is in front, checked as each arrives.
+        let game = ctx.flags.window.as_raw_hwnd() as isize;
+        let input = mtc_input::Input::spawn(keys, move || foreground_handle() == game).map_err(|e| log::warn!("Input reading unavailable: {e}; shots are recorded from the screen only")).ok();
         let mut loading = loading::LoadingPipeline::new();
         if input.is_some() {
             loading.keys_live();
@@ -539,6 +542,12 @@ impl GraphicsCaptureApiHandler for Hud {
                     mtc_overlay::GAME_FRAME_US.store((median * 1000.0).round() as i64, Ordering::Relaxed);
                 }
             }
+        }
+        // The HUD hides while another window is in front, and an open shell or charge list closes
+        // with it (input from then on is not read).
+        if (self.shell_list.is_some() || self.charge_list_open) && !is_foreground(&self.flags.window) {
+            self.shell_list = None;
+            self.charge_list_open = false;
         }
         // Input is taken on every arriving frame: M or X lifts the processing interval at once.
         if let Some(input) = &self.input {
@@ -1105,13 +1114,13 @@ impl GraphicsCaptureApiHandler for Hud {
                 }
                 PanelAction::Diag(mtc_overlay::DiagAction::ViewData) => {
                     if let Some(path) = self.diag.view_file(self.prefs.diag_settings()) {
-                        let _ = std::process::Command::new("notepad").arg(path).spawn();
+                        open::text_file(&path);
                     }
                 }
                 PanelAction::Diag(mtc_overlay::DiagAction::OpenLogs) => {
                     if let Some(dir) = logfile::dir() {
                         let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        open::folder(&dir);
                     }
                 }
                 PanelAction::Diag(mtc_overlay::DiagAction::CreateReport) => self.report_pending = true,
@@ -2173,9 +2182,7 @@ fn report_without_frame(base: &std::path::Path, reason: &str) -> Result<std::pat
 
 /// The report's zip selected in its folder, ready to drag into a chat.
 fn show_in_explorer(zip: &std::path::Path) {
-    // Explorer takes the path quoted after the comma, not the switch quoted whole.
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", zip.display())).spawn();
+    open::select(zip);
 }
 
 /// Whether the screen point is on one of this process's windows (the HUD's panels).
@@ -2194,6 +2201,18 @@ fn own_window_at(pos: (i32, i32)) -> bool {
 fn arg_value(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Development switches that save the screen or input, read the whole monitor or listen to more
+/// keys are not taken by the release program (`gui`).
+const DEV_SWITCHES: bool = !cfg!(feature = "gui");
+
+fn dev_arg_value(name: &str) -> Option<String> {
+    arg_value(name).filter(|_| DEV_SWITCHES)
+}
+
+fn dev_flag(name: &str) -> bool {
+    DEV_SWITCHES && std::env::args().any(|a| a == name)
 }
 
 /// The height layers' pages read are taken out of the working set this often: each line a shot
@@ -2878,7 +2897,7 @@ fn main() {
     let tray = tray::spawn(stop.clone());
     let manual = parse_manual();
     let mirror = std::env::args().any(|a| a == "--mirror");
-    let follow_tune = std::env::args().any(|a| a == "--follow-tune");
+    let follow_tune = dev_flag("--follow-tune");
     if hidden {
         mtc_overlay::HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
         log::info!("Hidden mode: no windows, recognition and logging only");
@@ -2891,10 +2910,10 @@ fn main() {
     if follow_tune {
         log::info!("Drag follow tuning: while dragging the full map press [ to move the marks {} ms earlier, ] {} ms later, until they look stuck to it", FOLLOW_TUNE_STEP_US / 1000, FOLLOW_TUNE_STEP_US / 1000);
     }
-    let snapshots = arg_value("--snapshots").map(std::path::PathBuf::from);
-    let v1_log = arg_value("--v1-log").map(std::path::PathBuf::from);
-    let arrow_log = arg_value("--arrow-log").map(std::path::PathBuf::from);
-    let latency = std::env::args().any(|a| a == "--latency").then(|| {
+    let snapshots = dev_arg_value("--snapshots").map(std::path::PathBuf::from);
+    let v1_log = dev_arg_value("--v1-log").map(std::path::PathBuf::from);
+    let arrow_log = dev_arg_value("--arrow-log").map(std::path::PathBuf::from);
+    let latency = dev_flag("--latency").then(|| {
         let shared = Arc::new(std::sync::Mutex::new(latency::Shared::default()));
         let c = mtc_vision::map::MapView::Full.container();
         let plan = ((c.x + c.size).round() as i32 + PLAN_GAP, c.y.round() as i32);

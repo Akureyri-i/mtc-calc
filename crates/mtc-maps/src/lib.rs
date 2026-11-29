@@ -441,12 +441,29 @@ fn open_raw(raw: &Path, png: &Path) -> io::Result<Option<(File, u32, u32)>> {
     Ok((meta.len() == tiled_len(width as usize, height as usize) as u64).then_some((file, width, height)))
 }
 
+/// Largest side taken for a heightmap or terrain layer (decoded row by row, into a raw copy of one
+/// byte a pixel): the largest map, about 23 000 studs across, fits at one pixel a stud. A file
+/// claiming more is refused before anything is written.
+const MAX_HEIGHTMAP_SIDE: u32 = 32_768;
+/// Largest side taken for a map picture, decoded whole into memory (at most 256 MB at this size);
+/// the largest published is 4096 px.
+const MAX_PICTURE_SIDE: u32 = 8_192;
+
+/// Refuses a PNG whose header claims a side over `max` pixels.
+fn check_size(width: u32, height: u32, max: u32) -> io::Result<()> {
+    if width > max || height > max {
+        return Err(io::Error::other(format!("image too large: {width} x {height} px (at most {max} a side)")));
+    }
+    Ok(())
+}
+
 /// Decodes the PNG's red channel row by row into the raw copy.
 fn write_raw(png: &Path, raw: &Path) -> io::Result<(File, u32, u32)> {
     let mut decoder = png::Decoder::new(BufReader::new(File::open(png)?));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(io::Error::other)?;
     let (width, height) = (reader.info().width, reader.info().height);
+    check_size(width, height, MAX_HEIGHTMAP_SIDE)?;
     let channels = reader.output_color_type().0.samples();
     let part = raw.with_extension(format!("{}.part", std::process::id()));
     let mut out = BufWriter::new(File::create(&part)?);
@@ -574,6 +591,7 @@ fn decode_png(path: &Path) -> io::Result<RgbaImage> {
     let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(io::Error::other)?;
+    check_size(reader.info().width, reader.info().height, MAX_PICTURE_SIDE)?;
     let mut buffer = vec![0; reader.output_buffer_size().ok_or_else(|| io::Error::other("image too large"))?];
     let info = reader.next_frame(&mut buffer).map_err(io::Error::other)?;
     buffer.truncate(info.buffer_size());
@@ -594,6 +612,49 @@ fn decode_png(path: &Path) -> io::Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PNG file of a header claiming `width` x `height` RGBA pixels and no image data.
+    fn png_header_only(path: &Path, width: u32, height: u32) {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in bytes {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        for (kind, data) in [(b"IHDR", ihdr.as_slice()), (b"IDAT", &[][..]), (b"IEND", &[][..])] {
+            file.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            file.extend_from_slice(&body);
+            file.extend_from_slice(&crc(&body).to_be_bytes());
+        }
+        std::fs::write(path, file).expect("test PNG");
+    }
+
+    #[test]
+    fn oversized_png_refused_before_allocating() {
+        let dir = std::env::temp_dir().join(format!("mtc-png-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let png = dir.join("big.png");
+        png_header_only(&png, 40_000, 40_000);
+        let picture = decode_png(&png).expect_err("picture over the limit");
+        assert!(picture.to_string().contains("too large"), "{picture}");
+        let raw = write_raw(&png, &dir.join("big.r8")).expect_err("heightmap over the limit");
+        assert!(raw.to_string().contains("too large"), "{raw}");
+        // Within the heightmap limit but over the picture one: only the picture is refused here.
+        png_header_only(&png, 16_000, 16_000);
+        assert!(decode_png(&png).expect_err("picture over the limit").to_string().contains("too large"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn config_loads_with_twelve_rotation_maps() {

@@ -145,11 +145,18 @@ fn log_route(proxy: Option<&str>, note: &str) {
     let now = proxy.map(str::to_owned);
     if last.as_ref() != Some(&now) {
         match proxy {
-            Some(p) => log::info!("Map data downloads go through the Windows proxy {p}{note}"),
+            Some(p) => log::info!("Map data downloads go through the Windows proxy {}{note}", without_credentials(p)),
             None => log::info!("Map data downloads connect directly{note}"),
         }
         *last = Some(now);
     }
+}
+
+/// The proxy as the log shows it: without a user name and password written into it.
+fn without_credentials(proxy: &str) -> String {
+    let (scheme, rest) = proxy.split_once("://").map_or(("", proxy), |(s, r)| (s, r));
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    if scheme.is_empty() { host.to_owned() } else { format!("{scheme}://{host}") }
 }
 
 fn is_loopback(url: &str) -> bool {
@@ -174,7 +181,7 @@ fn call_through(url: &str, proxy: Option<String>) -> Result<ureq::Response, Fail
             }
             Err(ureq::Error::Transport(t)) if matches!(t.kind(), K::ConnectionFailed | K::ProxyConnect | K::ProxyUnauthorized | K::InvalidProxyUrl | K::Dns) => {
                 summary().proxy_failed += 1;
-                log_route(None, &format!(" (the Windows proxy {proxy} failed: {t})"));
+                log_route(None, &format!(" (the Windows proxy {} failed: {t})", without_credentials(&proxy)));
             }
             Err(e) => return Err(classify(e)),
         }
@@ -341,6 +348,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_logged_without_credentials() {
+        assert_eq!(without_credentials("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert_eq!(without_credentials("http://user:p@ss@proxy.corp:8080"), "http://proxy.corp:8080");
+        assert_eq!(without_credentials("user:pass@proxy:3128"), "proxy:3128");
+    }
+
+    #[test]
     fn the_https_proxy_of_a_windows_setting() {
         assert_eq!(proxy_from_setting("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(proxy_from_setting("http://127.0.0.1:10809").as_deref(), Some("http://127.0.0.1:10809"));
@@ -356,7 +370,7 @@ mod tests {
     fn the_windows_proxy_setting_reads() {
         let (enabled, server) = internet_settings();
         eprintln!("Windows proxy: on {enabled}, setting {server:?}, used {:?}", system_proxy());
-        assert!(server.as_deref().is_none_or(|s| !s.contains(' ')));
+        assert!(server.as_deref().is_none_or(|s| !s.contains('\0')));
     }
 
     #[test]

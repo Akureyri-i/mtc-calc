@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 
 use windows::Win32::Graphics::DirectComposition::{COMPOSITION_FRAME_ID_COMPLETED, COMPOSITION_FRAME_ID_TYPE, COMPOSITION_FRAME_STATS, COMPOSITION_TARGET_ID};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{HRESULT, s, w};
 
@@ -84,10 +84,10 @@ fn median(mut v: Vec<i64>) -> Option<i64> {
 
 impl Clock {
     pub fn new() -> Self {
-        // SAFETY: looking up two functions by name in the system's dcomp.dll; the signatures are
-        // the documented ones (dcomp.h).
+        // SAFETY: looking up two functions by name in the system's dcomp.dll (from System32 only,
+        // not a file of that name beside the program); the signatures are the documented ones (dcomp.h).
         let calls = unsafe {
-            LoadLibraryW(w!("dcomp.dll")).ok().and_then(|module| {
+            LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok().and_then(|module| {
                 let id = GetProcAddress(module, s!("DCompositionGetFrameId"))?;
                 let stats = GetProcAddress(module, s!("DCompositionGetStatistics"))?;
                 Some((std::mem::transmute::<_, GetFrameId>(id), std::mem::transmute::<_, GetStatistics>(stats)))
@@ -156,6 +156,11 @@ mod tests {
 
     fn frames(starts: &[i64], period: i64, offset: i64) -> Vec<Frame> {
         starts.iter().map(|&s| Frame { start: s, target: s + offset, period }).collect()
+    }
+
+    #[test]
+    fn the_system_compositor_calls_load() {
+        assert!(Clock::new().calls.is_some(), "DCompositionGetFrameId and DCompositionGetStatistics from System32's dcomp.dll");
     }
 
     #[test]
