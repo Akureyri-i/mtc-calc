@@ -36,7 +36,7 @@ fn main() {
                 AimRow { axis: Axis::Elevation, current: el, target: target_el, tolerance: tol_el, label_y: at(30.0), value_y: at(52.0), beyond_reach: false },
                 AimRow { axis: Axis::Azimuth, current: az, target: target_az, tolerance: tol_az, label_y: at(82.0), value_y: at(104.0), beyond_reach: false },
             ],
-            mirror: false,
+            mirror: false, lost: false, stale: false,
             scale,
         };
         let layer = render_offscreen(&fonts, Some(&strip), None, None).expect("render").remove(0);

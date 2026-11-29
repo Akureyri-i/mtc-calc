@@ -180,6 +180,10 @@ pub struct MapInput {
 struct Library {
     maps: Vec<&'static MapInfo>,
     identifier: MapIdentifier,
+    /// The maps whose picture is not in the cache, by objective layout alone: one found on screen
+    /// is downloaded first (`want_picture`), never taken as the map until its picture is in.
+    absent_maps: Vec<&'static MapInfo>,
+    absent: MapIdentifier,
     /// Each map's reference file hash, the key its saved thumbnail is read back with.
     keys: Vec<u64>,
     /// The thumbnails (7.7 MB for 25 maps) are dropped while a map is decided and read back from
@@ -235,6 +239,11 @@ pub struct MapPipeline {
     full_transform: Option<MapTransform>,
     /// When `full_transform` was last confirmed by a read.
     full_at: Option<Instant>,
+    /// A replay's clock (`replay_clock`): the frames' times on the recording from this instant.
+    /// Live, `None`: the wall clock.
+    replay_base: Option<Instant>,
+    /// The time of the frame being processed (ms).
+    now_ms: u64,
     /// Per view: the nudge (frame px) that puts the remembered markers on the game's diamonds,
     /// for the transform it was measured on.
     offsets: [Option<Offset>; 3],
@@ -355,6 +364,8 @@ struct RegisterJob {
     generation: u32,
     /// The canvas the wheel and drags led to: the registration checks around it first.
     prior: Option<MapTransform>,
+    /// A replay's frame time, for the registrar's own pacing (live: the wall clock).
+    at: Option<Instant>,
 }
 
 struct RegisterResult {
@@ -375,6 +386,12 @@ fn identify_job(library: &Mutex<Option<Library>>, job: &IdentJob) -> IdentOutcom
     library.identifier.set_icon_scales(job.icon_scales, job.elsewhere);
     // The objective layout first; the thumbnails (read back if dropped) only when it cannot tell.
     let by_layout = library.identifier.identify_by_layout(&view, &t);
+    if by_layout.is_none() && !library.absent_maps.is_empty() {
+        library.absent.set_icon_scales(job.icon_scales, job.elsewhere);
+        if let Some(m) = library.absent.identify_by_layout(&view, &t) {
+            want_picture(library.absent_maps[m.index]);
+        }
+    }
     let outcome = match by_layout {
         Some(m) if job.view != MapView::Full || m.confident_on(MapView::Full) => IdentOutcome::Decided(m, library.maps[m.index]),
         Some(_) => IdentOutcome::Nothing,
@@ -420,6 +437,9 @@ fn register_job(current: &mut Option<(&'static MapInfo, u32, V1Registrar)>, job:
         *current = Some((job.map, job.generation, r));
     }
     let (_, _, registrar) = current.as_mut().expect("registrar");
+    if let Some(at) = job.at {
+        registrar.set_clock(at);
+    }
     let registration = registrar.register_with_prior(&job.frame.view(), job.origin, job.cursor, job.prior);
     RegisterResult { map: job.map, signature: job.signature, registration, unzoomed: registrar.unzoomed_score() }
 }
@@ -490,12 +510,12 @@ struct DragCheck {
 impl DragCheck {
     /// One read: the cursor's distance from the press (px), whether it is on the map, when the
     /// frame was captured and the hint's reading. True once the game has not picked the marker up.
-    fn read(&mut self, moved_px: f64, on_map: bool, captured: Option<Instant>, dimmed: Option<bool>) -> bool {
+    fn read(&mut self, moved_px: f64, on_map: bool, captured: Option<Instant>, dimmed: Option<bool>, now: Instant) -> bool {
         if self.taken {
             return false;
         }
         if self.passed_at.is_none() && moved_px > DRAG_THRESHOLD_PX {
-            self.passed_at = Some(Instant::now());
+            self.passed_at = Some(now);
         }
         let after = self.passed_at.zip(captured).is_some_and(|(passed, captured)| captured >= passed);
         match dimmed {
@@ -541,12 +561,17 @@ fn load_library(slot: &Mutex<Option<Library>>, pace: bool) -> Vec<&'static MapIn
     let mut absent = Vec::new();
     let mut maps = Vec::new();
     let mut identifier = MapIdentifier::new(&[]);
+    let mut absent_identifier = MapIdentifier::new(&[]);
+    let layout_of = |info: &MapInfo| -> Vec<Objective> {
+        mtc_maps::objectives(&info.id).iter().map(|o| Objective { letter: o.letter.chars().next().expect("letter"), u: o.u, v: o.v }).collect()
+    };
     let mut to_make: Vec<(usize, &'static MapInfo, u64)> = Vec::new();
     let mut keys = Vec::new();
     for info in mtc_maps::all() {
         let key = match std::fs::read(mtc_maps::reference_path(info)) {
             Ok(bytes) => mtc_maps::content_hash(&bytes),
             Err(_) => {
+                absent_identifier.push_thumbnail(None, &layout_of(info));
                 absent.push(info);
                 continue;
             }
@@ -555,13 +580,12 @@ fn load_library(slot: &Mutex<Option<Library>>, pace: bool) -> Vec<&'static MapIn
         if saved.is_none() {
             to_make.push((maps.len(), info, key));
         }
-        let layout: Vec<Objective> = mtc_maps::objectives(&info.id).iter().map(|o| Objective { letter: o.letter.chars().next().expect("letter"), u: o.u, v: o.v }).collect();
-        identifier.push_thumbnail(saved, &layout);
+        identifier.push_thumbnail(saved, &layout_of(info));
         maps.push(info);
         keys.push(key);
     }
     let count = maps.len();
-    *slot.lock().expect("library lock") = Some(Library { maps, identifier, keys, thumbnails_dropped: false, thumbnail_reloads: 0 });
+    *slot.lock().expect("library lock") = Some(Library { maps, identifier, absent_maps: absent.clone(), absent: absent_identifier, keys, thumbnails_dropped: false, thumbnail_reloads: 0 });
     log::info!("Map library ready: {count} maps ({} thumbnails from the cache, {:.2} s)", count - to_make.len(), started.elapsed().as_secs_f64());
     if to_make.is_empty() {
         return absent;
@@ -590,20 +614,21 @@ fn load_library(slot: &Mutex<Option<Library>>, pace: bool) -> Vec<&'static MapIn
     absent
 }
 
-/// Map pictures downloaded at once (each from both hosts, `mtc_maps::download`): one by one a
-/// slow connection held the rest back for minutes; four at once (eight connections) left a 12 KB/s
-/// connection finishing none in seven minutes.
+/// Map pictures downloaded at once in the background (`mtc_maps::download_as`): one by one a slow
+/// connection held the rest back for minutes; eight connections at once left a 12 KB/s connection
+/// finishing none in seven minutes.
 const PARALLEL_DOWNLOADS: usize = 2;
 
-/// Downloads the pictures the cache lacks (`absent`), `PARALLEL_DOWNLOADS` at a time, and makes the
-/// library again each time one arrives, so a map is recognised as soon as its picture is in. What
-/// could not be downloaded is returned.
-fn download_into(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) -> Vec<&'static MapInfo> {
+/// Downloads the pictures the cache lacks (`absent`) in the background, `PARALLEL_DOWNLOADS` at a
+/// time, the maps in rotation first, and makes the library again each time one arrives, so a map
+/// is recognised as soon as its picture is in. What could not be downloaded is returned.
+fn download_into(slot: &Mutex<Option<Library>>, mut absent: Vec<&'static MapInfo>) -> Vec<&'static MapInfo> {
     if absent.is_empty() {
         return absent;
     }
+    absent.sort_by_key(|m| !m.in_rotation);
     let total = absent.len();
-    log::info!("Map pictures: {total} missing from the cache, downloading from the map service and its copy");
+    log::info!("Map pictures: {total} missing from the cache ({} in rotation), downloading from the map service", absent.iter().filter(|m| m.in_rotation).count());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut failed = Vec::new();
@@ -612,7 +637,7 @@ fn download_into(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) -
             let (tx, absent, next) = (tx.clone(), &absent, &next);
             scope.spawn(move || {
                 while let Some(&info) = absent.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let _ = tx.send((info, mtc_maps::ensure_reference(info)));
+                    let _ = tx.send((info, mtc_maps::ensure_reference(info, false)));
                 }
             });
         }
@@ -638,14 +663,16 @@ fn download_into(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) -
 
 /// The live reference library, loaded on a thread once per run: a capture started again (after
 /// the game window came back, or a start that failed) shares it instead of downloading over.
+static LIVE_LIBRARY: std::sync::OnceLock<Arc<Mutex<Option<Library>>>> = std::sync::OnceLock::new();
+
 fn live_library() -> Arc<Mutex<Option<Library>>> {
-    static LIVE: std::sync::OnceLock<Arc<Mutex<Option<Library>>>> = std::sync::OnceLock::new();
-    LIVE.get_or_init(|| {
+    LIVE_LIBRARY.get_or_init(|| {
         let library = Arc::new(Mutex::new(None));
         let slot = library.clone();
         let load = move || {
             // The maps in the cache are usable at once; the rest join as they download.
             let absent = load_library(&slot, true);
+            mtc_maps::note_missing(mtc_maps::Kind::Picture, absent.len() as u32);
             let absent = download_into(&slot, absent);
             // The pictures not downloaded are tried again in the background (from mainland China
             // a quarter of China Unicom's attempts timed out).
@@ -659,8 +686,65 @@ fn live_library() -> Arc<Mutex<Option<Library>>> {
 
 /// The map pictures that could not be downloaded, tried again (`retry::delay`) until all are in;
 /// the library is made again whenever one arrives.
-fn retry_references(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) {
-    retry_until_in(absent, crate::retry::delay, |info| mtc_maps::ensure_reference(info).is_ok() && mtc_maps::reference_path(info).is_file(), || load_library(slot, true));
+fn retry_references(slot: &Mutex<Option<Library>>, mut absent: Vec<&'static MapInfo>) {
+    absent.sort_by_key(|m| !m.in_rotation);
+    retry_until_in(
+        absent,
+        crate::retry::delay,
+        |info| mtc_maps::ensure_reference(info, false).is_ok() && mtc_maps::reference_path(info).is_file(),
+        || {
+            let mut absent = load_library(slot, true);
+            absent.sort_by_key(|m| !m.in_rotation);
+            absent
+        },
+    );
+}
+
+/// The map found on screen by its objective layout whose picture is not in yet: downloaded at once
+/// and urgently (the other pictures wait), tried again soon while it stays on screen.
+struct Wanted {
+    map: &'static MapInfo,
+    running: bool,
+    attempts: usize,
+    next: Instant,
+}
+
+static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
+
+/// Downloads the picture of `map`, found on screen before its picture is in, ahead of the rest
+/// (live only), and makes the library again once it is in.
+fn want_picture(map: &'static MapInfo) {
+    let Some(slot) = LIVE_LIBRARY.get().cloned() else { return };
+    let mut wanted = WANTED.lock().expect("wanted lock");
+    let attempts = match wanted.as_ref() {
+        Some(w) if w.map.id == map.id && (w.running || Instant::now() < w.next) => return,
+        Some(w) if w.map.id == map.id => w.attempts,
+        _ => 0,
+    };
+    *wanted = Some(Wanted { map, running: true, attempts, next: Instant::now() });
+    drop(wanted);
+    log::info!("Map pictures: {} is on screen (by its objective layout) without its picture: downloading it first", map.name);
+    let fetch = move || {
+        let result = mtc_maps::ensure_reference(map, true);
+        if let Some(w) = WANTED.lock().expect("wanted lock").as_mut().filter(|w| w.map.id == map.id) {
+            w.running = false;
+            if result.is_err() {
+                w.next = Instant::now() + crate::retry::delay(w.attempts);
+                w.attempts += 1;
+            }
+        }
+        match result {
+            Ok(_) if mtc_maps::reference_path(map).is_file() => {
+                log::info!("Map pictures: downloaded {}, rebuilding the map library", map.name);
+                load_library(&slot, true);
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("Map pictures: {} could not be downloaded ({e}), trying again while it is on screen", map.name),
+        }
+    };
+    if std::thread::Builder::new().name("map-picture-now".into()).spawn(fetch).is_err() {
+        WANTED.lock().expect("wanted lock").take();
+    }
 }
 
 /// Tries to `fetch` what is `absent` after each `delay` until nothing is; when anything arrived,
@@ -769,6 +853,8 @@ impl MapPipeline {
             lap_totals: Vec::new(),
             opening: 0,
             game_ref: None,
+            replay_base: None,
+            now_ms: 0,
             reference_generation: 0,
             last_unzoomed: None,
             arrow_fit: Worker::new(background, "arrow-fit", |(blobs, seed): (Vec<ClippedBlob>, Option<((f64, f64), f64)>)| {
@@ -1027,7 +1113,7 @@ impl MapPipeline {
     /// stamped later (when the marks were made, a few ms on) the marks fell behind by the cursor's
     /// travel in between.
     pub fn drawn_at(&self) -> Instant {
-        self.canvas.latest_at().unwrap_or_else(Instant::now)
+        self.canvas.latest_at().unwrap_or_else(|| self.now())
     }
 
     /// The V1 canvas as drawn now (at `drawn_at`).
@@ -1084,8 +1170,9 @@ impl MapPipeline {
 
     /// The button came up at `at` (screen px): the drag goes on until the marker settles.
     pub fn release_marker_drag(&mut self, at: (i32, i32)) {
+        let now = self.now();
         if let Some(drag) = self.marker_drag.as_mut().filter(|d| d.released.is_none()) {
-            drag.released = Some(Instant::now());
+            drag.released = Some(now);
             drag.released_at = Some(at);
         }
     }
@@ -1144,7 +1231,7 @@ impl MapPipeline {
 
     /// V1 is moving by input (a pan, or a notch less than `SETTLE` ago).
     pub fn v1_moving(&self) -> bool {
-        self.canvas.panning() || self.last_motion.is_some_and(|at| at.elapsed() < SETTLE)
+        self.canvas.panning() || self.last_motion.is_some_and(|at| self.now().saturating_duration_since(at) < SETTLE)
     }
 
     /// Adds `ms` to step `step` of view `view` in the per-report totals (`take_laps`).
@@ -1181,7 +1268,7 @@ impl MapPipeline {
     pub fn wheel(&mut self, notches: f32, cursor: (f64, f64), at: Instant) {
         if self.on_screen == Some(MapView::Full) {
             self.canvas.wheel(notches, cursor, at);
-            self.last_motion = Some(Instant::now());
+            self.last_motion = Some(self.now());
         }
     }
 
@@ -1189,15 +1276,16 @@ impl MapPipeline {
     pub fn begin_pan(&mut self, cursor: (f64, f64), at: Instant) {
         if self.on_screen == Some(MapView::Full) {
             self.canvas.press(cursor, false, at);
-            self.last_motion = Some(Instant::now());
+            self.last_motion = Some(self.now());
         }
     }
 
     /// The cursor during a pan (frame px).
     pub fn pan_to(&mut self, cursor: (f64, f64)) {
-        self.canvas.moved(cursor, Instant::now());
+        let now = self.now();
+        self.canvas.moved(cursor, now);
         if self.canvas.panning() {
-            self.last_motion = Some(Instant::now());
+            self.last_motion = Some(self.now());
         }
     }
 
@@ -1278,7 +1366,8 @@ impl MapPipeline {
             }
             if reopened && let Some(t) = self.canvas.transform().filter(|t| t.zoom > 1.0 + 1e-6 || t.origin != (0.0, 0.0)) {
                 log::info!("V1 reopened: canvas reset from {:.1}x to 1.0x", t.zoom);
-                self.canvas.correct(MapTransform { zoom: 1.0, origin: (0.0, 0.0), ..t }, Instant::now());
+                let now = self.now();
+                self.canvas.correct(MapTransform { zoom: 1.0, origin: (0.0, 0.0), ..t }, now);
                 self.pending_zoom = None;
             }
         } else if self.full_gone_since.is_none() {
@@ -1311,8 +1400,21 @@ impl MapPipeline {
         Some((view, view.frame_rect(origin)))
     }
 
+    /// Frame times from here on are a replay's, on the recording's timeline from `base` (live the
+    /// wall clock is used, as the frames come).
+    pub fn replay_clock(&mut self, base: Instant) {
+        self.replay_base = Some(base);
+    }
+
+    /// Now: the frame's time on a replay's timeline, else the wall clock.
+    fn now(&self) -> Instant {
+        self.replay_base.map_or_else(Instant::now, |b| b + Duration::from_millis(self.now_ms))
+    }
+
     /// Processes the read-back container of `view`.
     pub fn process(&mut self, frame: &FrameView, view: MapView, cues: &ViewCues, origin: (i32, i32), cursor: Option<(f64, f64)>, input: MapInput, now_ms: u64) {
+        self.now_ms = now_ms;
+        let clock = self.now();
         let started = Instant::now();
         let mut laps: Vec<(&str, f64)> = Vec::new();
         let mut lap = |name: &'static str, from: &mut Instant| {
@@ -1339,9 +1441,9 @@ impl MapPipeline {
         let transform = match view {
             MapView::Full => match self.register_full(frame, origin, cursor) {
                 Some((t, fresh)) => {
-                    self.full_at = Some(Instant::now());
+                    self.full_at = Some(clock);
                     let method = self.last_method;
-                    self.last_measure = Some(V1Measure { at: Instant::now(), transform: t, source: method.map(|m| format!("{m:?}")).unwrap_or_default(), pairs: 0 });
+                    self.last_measure = Some(V1Measure { at: clock, transform: t, source: method.map(|m| format!("{m:?}")).unwrap_or_default(), pairs: 0 });
                     // Too weak to move the canvas to another zoom: the frame is read on the canvas.
                     if method == Some(Method::Reference)
                         && self.last_score < WEAK_ZOOM_MIN_SCORE
@@ -1354,7 +1456,7 @@ impl MapPipeline {
                         c
                     } else {
                         if fresh {
-                            self.compare_canvas(&t, method == Some(Method::Reference), Instant::now());
+                            self.compare_canvas(&t, method == Some(Method::Reference), clock);
                         }
                         // A registration held for confirmation leaves the frame unread: the canvas
                         // still has the old zoom, and reading the arrow and markers with it put the
@@ -1383,7 +1485,8 @@ impl MapPipeline {
             None if !candidates.clipped.is_empty() && !self.arrow_fit.busy() => {
                 // From the last sighting when it is recent (the global search costs 167 ms a fit
                 // and runs back to back while the arrow stays cut by the edge).
-                let seed = self.last_arrow.filter(|(.., at)| at.elapsed() <= ARROW_SEED_MAX_AGE).map(|(a, ..)| (a.map, a.heading_deg));
+                let now = self.now();
+                let seed = self.last_arrow.filter(|(.., at)| now.saturating_duration_since(*at) <= ARROW_SEED_MAX_AGE).map(|(a, ..)| (a.map, a.heading_deg));
                 if self.arrow_fit.send((candidates.clipped, seed)) {
                     self.arrow_fit_on = Some((view, transform.scale(), transform.zoom));
                 }
@@ -1409,7 +1512,7 @@ impl MapPipeline {
                     let (left, top) = (c.x + f64::from(origin.0), c.y + f64::from(origin.1));
                     let on_map = cursor.is_some_and(|(x, y)| x >= left && x < left + c.size && y >= top && y < top + c.size);
                     let moved = cursor.map_or(0.0, |(x, y)| (x - drag.pressed.0).hypot(y - drag.pressed.1));
-                    not_taken = drag.check.read(moved, on_map, input.captured, cues.hint_dimmed);
+                    not_taken = drag.check.read(moved, on_map, input.captured, cues.hint_dimmed, clock);
                 }
                 let seen = found.iter().find(|s| s.complete && s.label.as_deref() == Some(drag.label.as_str())).map(|s| s.frame);
                 if let (Some(s), Some(c)) = (seen, cursor) {
@@ -1418,7 +1521,7 @@ impl MapPipeline {
                 if let Some(released) = drag.released {
                     let still = matches!((seen, drag.seen), (Some(a), Some(b)) if (a.0 - b.0).hypot(a.1 - b.1) < DRAG_STILL_PX);
                     drag.still = if still { drag.still + 1 } else { 0 };
-                    settled = drag.still >= DRAG_SETTLE_FRAMES || released.elapsed() >= DRAG_SETTLE_MAX;
+                    settled = drag.still >= DRAG_SETTLE_FRAMES || clock.saturating_duration_since(released) >= DRAG_SETTLE_MAX;
                 } else if let (Some(seen), Some(c)) = (seen, cursor) {
                     drag.trail_px.push((seen.0 - c.0 - drag.grab.0).hypot(seen.1 - c.1 - drag.grab.1));
                 }
@@ -1520,7 +1623,7 @@ impl MapPipeline {
 
     fn take_arrow(&mut self, arrow: ArrowSighting, view: MapView, scale: f64, zoom: f64) {
         self.gun = Some((arrow, view, scale));
-        self.last_arrow = Some((arrow, view, zoom, Instant::now()));
+        self.last_arrow = Some((arrow, view, zoom, self.now()));
     }
 
     /// A clipped arrow's fit that has come back from the worker, taken as a sighting of the view
@@ -1661,6 +1764,7 @@ impl MapPipeline {
     /// A V1 frame at rest to the game-made reference (`game_ref.rs`): taken while the canvas has the
     /// whole map (1×) and the frame looks unzoomed to the registrar; checked while one is in use.
     fn offer_game_reference(&mut self, frame: &FrameView, origin: (i32, i32)) {
+        let now = self.now();
         let (Some(info), Some(score)) = (self.current.as_ref().map(|c| c.info), self.last_unzoomed) else { return };
         let whole = self.canvas.transform().is_some_and(|c| (c.zoom - 1.0).abs() < 1e-6 && c.origin == (0.0, 0.0));
         let Some(g) = self.game_ref.as_mut().filter(|_| whole && score >= UNZOOMED_HINT) else { return };
@@ -1670,7 +1774,7 @@ impl MapPipeline {
             self.reference_generation += 1;
             return;
         }
-        if let Some(path) = g.offer(info, frame, &MapTransform::fixed(MapView::Full, origin), self.opening, Instant::now()) {
+        if let Some(path) = g.offer(info, frame, &MapTransform::fixed(MapView::Full, origin), self.opening, now) {
             log::info!("In-game reference ({}): composed and saved to {}; the full map registers against it now", info.name, path.display());
             self.reference_generation += 1;
         }
@@ -1722,7 +1826,7 @@ impl MapPipeline {
     /// keeps missing them.
     fn track_v1(&mut self, frame: &FrameView, origin: (i32, i32)) {
         let started = Instant::now();
-        let now = Instant::now();
+        let now = self.now();
         let then = now.checked_sub(self.frame_delay()).unwrap_or(now);
         // The canvas as this frame shows it, on the container as read back (no nudge).
         let container = MapTransform::fixed(MapView::Full, origin);
@@ -1751,7 +1855,8 @@ impl MapPipeline {
             // compared at one delay (16–33 wrong rebases a drag); a wide allowance instead let a
             // 30 px offset ride through a whole drag (seen in a screen recording).
             let fit = self.compare_canvas_moving(&pairs, now);
-            let still = !self.canvas.panning() && self.last_motion.is_some_and(|at| at.elapsed() >= STILL_AFTER);
+            let now = self.now();
+            let still = !self.canvas.panning() && self.last_motion.is_some_and(|at| now.saturating_duration_since(at) >= STILL_AFTER);
             let limit = if still { CANVAS_STILL_REBASE_PX } else { CANVAS_REBASE_PX };
             self.rebase_streak = if fit.is_some_and(|(_, miss)| miss > limit) { self.rebase_streak + 1 } else { 0 };
             if self.rebase_streak >= CANVAS_REBASE_CHECKS
@@ -1781,7 +1886,8 @@ impl MapPipeline {
             }
             None => MapTransform::fixed(MapView::Full, origin),
         };
-        self.canvas.correct(fresh, Instant::now());
+        let now = self.now();
+        self.canvas.correct(fresh, now);
         self.full_transform = Some(fresh);
         log::info!("V1 zoom 1.0x (no reference picture, tracked from the input)");
         (fresh, true)
@@ -1825,7 +1931,7 @@ impl MapPipeline {
         // read waits for it (markers and arrow come with the next read on the same picture).
         let map = self.current.as_ref()?.info;
         let prior = self.canvas.transform();
-        if self.register.send(RegisterJob { frame: OwnedFrame::copy(frame), origin, cursor, map, signature, generation: self.reference_generation, prior }) {
+        if self.register.send(RegisterJob { frame: OwnedFrame::copy(frame), origin, cursor, map, signature, generation: self.reference_generation, prior, at: self.replay_base.map(|_| self.now()) }) {
             self.fresh_registration = false;
             // Inline (replay): back at once.
             self.collect_registration();
@@ -1957,29 +2063,29 @@ mod tests {
         let before = std::time::Instant::now();
         let mut c = DragCheck::default();
         // Not past the threshold yet: nothing counts.
-        assert!(!c.read(3.0, true, Some(std::time::Instant::now()), Some(false)));
-        assert!(!c.read(5.0, true, Some(std::time::Instant::now()), Some(false)));
+        assert!(!c.read(3.0, true, Some(std::time::Instant::now()), Some(false), std::time::Instant::now()));
+        assert!(!c.read(5.0, true, Some(std::time::Instant::now()), Some(false), std::time::Instant::now()));
         // Past it: a frame captured before that moment does not count, later ones do.
-        assert!(!c.read(20.0, true, Some(before), Some(false)));
+        assert!(!c.read(20.0, true, Some(before), Some(false), std::time::Instant::now()));
         let after = std::time::Instant::now();
-        assert!(!c.read(30.0, true, Some(after), Some(false)));
-        assert!(c.read(40.0, true, Some(std::time::Instant::now()), Some(false)));
+        assert!(!c.read(30.0, true, Some(after), Some(false), std::time::Instant::now()));
+        assert!(c.read(40.0, true, Some(std::time::Instant::now()), Some(false), std::time::Instant::now()));
 
         // Off the map or undecided breaks the run.
         let mut c = DragCheck::default();
-        assert!(!c.read(20.0, true, Some(before), Some(false)));
+        assert!(!c.read(20.0, true, Some(before), Some(false), std::time::Instant::now()));
         let later = || Some(std::time::Instant::now());
-        assert!(!c.read(30.0, true, later(), Some(false)));
-        assert!(!c.read(40.0, false, later(), Some(false)));
-        assert!(!c.read(50.0, true, later(), None));
-        assert!(!c.read(60.0, true, later(), Some(false)));
-        assert!(c.read(70.0, true, later(), Some(false)));
+        assert!(!c.read(30.0, true, later(), Some(false), std::time::Instant::now()));
+        assert!(!c.read(40.0, false, later(), Some(false), std::time::Instant::now()));
+        assert!(!c.read(50.0, true, later(), None, std::time::Instant::now()));
+        assert!(!c.read(60.0, true, later(), Some(false), std::time::Instant::now()));
+        assert!(c.read(70.0, true, later(), Some(false), std::time::Instant::now()));
 
         // Translucent once: the game picked the marker up, opaque reads after it are fades.
         let mut c = DragCheck::default();
-        assert!(!c.read(20.0, true, later(), Some(true)));
+        assert!(!c.read(20.0, true, later(), Some(true), std::time::Instant::now()));
         for _ in 0..5 {
-            assert!(!c.read(30.0, true, later(), Some(false)));
+            assert!(!c.read(30.0, true, later(), Some(false), std::time::Instant::now()));
         }
     }
 

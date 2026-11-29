@@ -3,6 +3,8 @@
 //! stay in memory for a problem report (`recent`). Development builds, which have a console, print
 //! the messages there too (warnings on standard error); replays only print them. Old files are
 //! removed at start: at most `KEEP_FILES`, `KEEP_BYTES` in all, none older than `KEEP_DAYS`.
+//! Every message has the Windows user's folders and name taken out first (`scrub`): a log file is
+//! often passed around as it is.
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
@@ -88,7 +90,7 @@ impl Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let text = record.args().to_string();
+        let text = crate::scrub::scrub(&record.args().to_string());
         if self.console {
             if record.level() <= Level::Warn {
                 eprintln!("{text}");
@@ -175,7 +177,7 @@ pub fn day_time_stamp() -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// The UTC day `YYYY-MM-DD`, the only time the diagnostic records carry.
+/// The UTC day `YYYY-MM-DD`, the only date the diagnostic records carry.
 pub fn utc_day() -> String {
     let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);

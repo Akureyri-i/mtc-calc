@@ -616,6 +616,8 @@ pub struct V1Registrar {
     unzoomed_score: Option<f32>,
     /// When the whole-canvas search last ran with a prior given.
     full_search_at: Option<std::time::Instant>,
+    /// A replay's frame time (`set_clock`); live, the wall clock.
+    clock: Option<std::time::Instant>,
 }
 
 impl V1Registrar {
@@ -634,6 +636,7 @@ impl V1Registrar {
             last: None,
             unzoomed_score: None,
             full_search_at: None,
+            clock: None,
         }
     }
 
@@ -664,6 +667,12 @@ impl V1Registrar {
 
     /// Registers the full map in `view`; `cursor` is the frame-space cursor position at capture
     /// (zooming keeps the map point under it fixed).
+    /// The time of the frames registered from here on (a replay's timeline), for the pacing of the
+    /// whole-map searches; without it the wall clock.
+    pub fn set_clock(&mut self, now: std::time::Instant) {
+        self.clock = Some(now);
+    }
+
     pub fn register(&mut self, view: &FrameView, client_origin: (i32, i32), cursor: Option<(f64, f64)>) -> Option<Registration> {
         self.register_with_prior(view, client_origin, cursor, None)
     }
@@ -791,10 +800,11 @@ impl V1Registrar {
         {
             return Some(Registration { transform: MapTransform::zoomed(MapView::Full, origin_of(base), zoom_level(level), m.origin), method: Method::Reference, score: m.score, grid: None });
         }
-        if self.full_search_at.is_some_and(|t| t.elapsed().as_secs_f64() < FULL_SEARCH_INTERVAL_S) {
+        let now = self.clock.unwrap_or_else(std::time::Instant::now);
+        if self.full_search_at.is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < FULL_SEARCH_INTERVAL_S) {
             return None;
         }
-        self.full_search_at = Some(std::time::Instant::now());
+        self.full_search_at = Some(now);
         self.without_grid(view, base, cursor)
     }
 

@@ -18,9 +18,11 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use memmap2::Mmap;
+
+mod net;
+pub use net::{DownloadSummary, Kind, download_summary, note_missing, system_proxy};
 
 use serde::Deserialize;
 
@@ -158,9 +160,6 @@ pub fn heightmap_path(map: &MapInfo) -> PathBuf {
 
 /// The official map service (the upstream calculator's image host) and its file names.
 const MAP_SERVICE: &str = "https://maps.artillery-calculator.com";
-/// The map service's pictures and heightmaps copied to the calculator's data host (same layout;
-/// files over the host's size limit are not there). Downloads try both at once.
-const MAP_MIRROR: &str = "https://data.mtc-calc.dev/maps/v1";
 pub const REFERENCE_FILE: &str = "user.png";
 pub const HEIGHTMAP_FILE: &str = "heightmap.png";
 /// The heightmap's red channel, made from `HEIGHTMAP_FILE` on first load: `RAW_MAGIC`, width and
@@ -197,12 +196,20 @@ fn tiled_len(width: usize, height: usize) -> usize {
     RAW_HEADER + width.div_ceil(TILE) * height.div_ceil(TILE) * TILE_BYTES
 }
 
-/// Downloads `file` (`REFERENCE_FILE`, `HEIGHTMAP_FILE`) of `map` into the cache, from the map
-/// service and its copy on the calculator's data host at once: the first whole PNG is kept, the
-/// other download stops. The cached copy is replaced only once a whole file arrived.
-pub fn download(map: &MapInfo, file: &str) -> io::Result<PathBuf> {
-    let bytes = download_first(&[MAP_MIRROR, MAP_SERVICE].map(|host| format!("{host}/{}/{file}", map.slug)))?;
+/// Downloads `file` (`REFERENCE_FILE`, `HEIGHTMAP_FILE`) of `map` from the map service into the
+/// cache. The cached copy is replaced only once a whole file arrived. An urgent
+/// download (the map on screen) runs at once; one in the background starts while none runs.
+/// When the same file is being downloaded already, this waits for that download instead.
+pub fn download_as(map: &MapInfo, file: &str, urgent: bool) -> io::Result<PathBuf> {
     let path = cache_dir().join(&map.slug).join(file);
+    let Some(_claim) = net::claim(&path, urgent) else {
+        return if path.is_file() { Ok(path) } else { Err(io::Error::other("downloaded at the same time elsewhere, and that failed")) };
+    };
+    let kind = if file == HEIGHTMAP_FILE { Kind::Heightmap } else { Kind::Picture };
+    let url = format!("{MAP_SERVICE}/{}/{file}", map.slug);
+    let result = fetch_png(&url).map_err(|e| io::Error::other(format!("{url}: {e}")));
+    net::note_file(kind, result.is_ok());
+    let bytes = result?;
     std::fs::create_dir_all(path.parent().expect("cache folder"))?;
     let partial = path.with_extension("part");
     std::fs::write(&partial, &bytes)?;
@@ -210,55 +217,14 @@ pub fn download(map: &MapInfo, file: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// The first of `urls` to deliver a whole PNG, all fetched at once; the rest stop at their next
-/// read once one has it. The error names every URL's failure.
-fn download_first(urls: &[String]) -> io::Result<Vec<u8>> {
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel();
-    for url in urls {
-        let (url, done, tx) = (url.clone(), done.clone(), tx.clone());
-        std::thread::Builder::new()
-            .name("map-download".into())
-            .spawn(move || {
-                let _ = tx.send(fetch_png(&url, &done).map_err(|e| format!("{url}: {e}")));
-            })
-            .map_err(io::Error::other)?;
-    }
-    drop(tx);
-    let mut errors = Vec::new();
-    for result in rx {
-        match result {
-            Ok(bytes) => {
-                done.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Ok(bytes);
-            }
-            Err(e) => errors.push(e),
-        }
-    }
-    Err(io::Error::other(errors.join("; ")))
+/// `download_as`, urgent.
+pub fn download(map: &MapInfo, file: &str) -> io::Result<PathBuf> {
+    download_as(map, file, true)
 }
 
-/// One whole PNG from `url`, read in chunks so it can give up once `done` is set (another host
-/// delivered first).
-fn fetch_png(url: &str, done: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u8>> {
-    // A stalled connection gives up instead of holding the library back for the session.
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build();
-    let response = agent.get(url).call().map_err(io::Error::other)?;
-    let expected: Option<usize> = response.header("Content-Length").and_then(|v| v.parse().ok());
-    let mut reader = response.into_reader().take(64 << 20);
-    let (mut bytes, mut chunk) = (Vec::new(), vec![0u8; 64 << 10]);
-    loop {
-        if done.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(io::Error::other("another host delivered it first"));
-        }
-        match reader.read(&mut chunk)? {
-            0 => break,
-            n => bytes.extend_from_slice(&chunk[..n]),
-        }
-    }
-    if expected.is_some_and(|n| n != bytes.len()) {
-        return Err(io::Error::other(format!("cut short: {} of {} bytes", bytes.len(), expected.unwrap_or(0))));
-    }
+/// One whole PNG from `url`.
+fn fetch_png(url: &str) -> io::Result<Vec<u8>> {
+    let bytes = net::fetch(url, 64 << 20)?;
     if !bytes.starts_with(b"\x89PNG") {
         return Err(io::Error::other("not a PNG"));
     }
@@ -389,19 +355,21 @@ fn fetch_terrain_in(cache: &Path, service: &str, slug: &str) -> TerrainStatus {
     if let Some(e) = unreachable {
         return TerrainStatus::Unreachable(e);
     }
-    match download_terrain(&format!("{service}/{slug}.png"), &entry.terrain_sha256, &png) {
+    let Some(_claim) = net::claim(&png, true) else {
+        let fits = sha256_file(&png).is_ok_and(|sha| sha == entry.terrain_sha256);
+        return if fits { TerrainStatus::Ready } else { TerrainStatus::Unreachable("downloaded at the same time elsewhere, and that failed".into()) };
+    };
+    note_missing(Kind::Terrain, 1);
+    let result = download_terrain(&format!("{service}/{slug}.png"), &entry.terrain_sha256, &png);
+    net::note_file(Kind::Terrain, result.is_ok());
+    match result {
         Ok(()) => TerrainStatus::Ready,
         Err(e) => TerrainStatus::Unreachable(e.to_string()),
     }
 }
 
-fn service_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build()
-}
-
 fn download_terrain_manifest(service: &str, path: &Path) -> io::Result<TerrainManifest> {
-    let mut bytes = Vec::new();
-    service_agent().get(&format!("{service}/manifest.json")).call().map_err(io::Error::other)?.into_reader().take(1 << 20).read_to_end(&mut bytes)?;
+    let bytes = net::fetch(&format!("{service}/manifest.json"), 1 << 20)?;
     let manifest = serde_json::from_slice::<TerrainManifest>(&bytes).map_err(io::Error::other)?;
     std::fs::create_dir_all(path.parent().expect("cache folder"))?;
     let partial = path.with_extension("part");
@@ -413,8 +381,7 @@ fn download_terrain_manifest(service: &str, path: &Path) -> io::Result<TerrainMa
 /// Downloads the layer and puts it in place only when it is the published one (its raw copy, older
 /// now, is rebuilt on the next load).
 fn download_terrain(url: &str, sha256: &str, png: &Path) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    service_agent().get(url).call().map_err(io::Error::other)?.into_reader().take(64 << 20).read_to_end(&mut bytes)?;
+    let bytes = net::fetch(url, 64 << 20)?;
     if sha256_hex(&bytes) != sha256 {
         return Err(io::Error::other(format!("{url}: not the published file")));
     }
@@ -538,12 +505,12 @@ pub struct RgbaImage {
 }
 
 /// The reference image of `map` in the cache, downloaded from the map service first when the cache
-/// lacks it. `Ok(true)` when it was downloaded now.
-pub fn ensure_reference(map: &MapInfo) -> io::Result<bool> {
+/// lacks it (urgent for the map on screen, `download_as`). `Ok(true)` when it was downloaded now.
+pub fn ensure_reference(map: &MapInfo, urgent: bool) -> io::Result<bool> {
     if reference_path(map).is_file() {
         return Ok(false);
     }
-    download(map, REFERENCE_FILE).map(|_| true)
+    download_as(map, REFERENCE_FILE, urgent).map(|_| true)
 }
 
 /// The cached reference image (`user.png`) of a map.
@@ -557,8 +524,21 @@ pub fn game_reference_path(map: &MapInfo) -> PathBuf {
     cache_dir().join(&map.slug).join("game.png")
 }
 
+/// Game-made references kept in memory instead of the cache (`keep_game_references_in_memory`):
+/// per map slug, the one made this run, or `None` for one removed.
+static GAME_REFERENCES: std::sync::Mutex<Option<HashMap<String, Option<RgbaImage>>>> = std::sync::Mutex::new(None);
+
+/// From here on game-made references are made and removed in memory only, read from the cache
+/// until then (a replay: what it makes stays out of the cache and the runs after it).
+pub fn keep_game_references_in_memory() {
+    GAME_REFERENCES.lock().expect("game references").get_or_insert_with(HashMap::new);
+}
+
 /// The game-made reference of `map`, if one was composited.
 pub fn load_game_reference(map: &MapInfo) -> Option<RgbaImage> {
+    if let Some(kept) = GAME_REFERENCES.lock().expect("game references").as_ref().and_then(|m| m.get(&map.slug)) {
+        return kept.clone();
+    }
     let path = game_reference_path(map);
     path.exists().then(|| decode_png(&path).ok()).flatten()
 }
@@ -566,6 +546,11 @@ pub fn load_game_reference(map: &MapInfo) -> Option<RgbaImage> {
 /// Saves a game-made reference (RGB, `side`²) for `map`.
 pub fn save_game_reference(map: &MapInfo, side: u32, rgb: &[u8]) -> io::Result<PathBuf> {
     let path = game_reference_path(map);
+    if let Some(kept) = GAME_REFERENCES.lock().expect("game references").as_mut() {
+        let data = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        kept.insert(map.slug.clone(), Some(RgbaImage { width: side, height: side, data }));
+        return Ok(path);
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -578,6 +563,10 @@ pub fn save_game_reference(map: &MapInfo, side: u32, rgb: &[u8]) -> io::Result<P
 
 /// Deletes the game-made reference of `map` (the game's picture changed).
 pub fn remove_game_reference(map: &MapInfo) -> io::Result<()> {
+    if let Some(kept) = GAME_REFERENCES.lock().expect("game references").as_mut() {
+        kept.insert(map.slug.clone(), None);
+        return Ok(());
+    }
     std::fs::remove_file(game_reference_path(map))
 }
 

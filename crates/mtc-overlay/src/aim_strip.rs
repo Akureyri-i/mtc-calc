@@ -125,6 +125,12 @@ pub struct AimStrip {
     /// Comparison mode: each column shows the readout's own words and current angle
     /// (`Elevation` over `+28.97°`) in the strip's type, to compare the two renderings.
     pub mirror: bool,
+    /// The readout does not read for the moment (bright ground behind it): the targets stay, the
+    /// value lines show "--", the lamps go dim.
+    pub lost: bool,
+    /// The readout has not read for a moment: the last amounts stay, in grey, the lamps dim (dashes
+    /// right away would flick in and out while the gun turns over patchy ground).
+    pub stale: bool,
     /// The scale everything is drawn at (1 at the reference configuration).
     pub scale: f32,
 }
@@ -238,6 +244,13 @@ impl StripWindow {
                 Axis::Azimuth => crate::lang::tf("aim.target", &[&format!("{:06.2}°", row.target.rem_euclid(360.0))]),
             };
             s.label_text(&target_text, &self.label, D2D_RECT_F { left, top: label_y - 10.0, right, bottom: label_y + 10.0 }, if row.beyond_reach { amber } else { grey });
+            if strip.lost {
+                s.text("--", &self.value, D2D_RECT_F { left, top: value_y - 13.0, right, bottom: value_y + 15.0 }, grey);
+                let cy = value_y + 0.5;
+                s.circle(lamp_x + sx, cy + sy, LAMP_R, rgba(0, 0, 0, SHADOW_ALPHA * 0.5));
+                s.ring(lamp_x, cy, LAMP_R - 0.75, rgba(255, 255, 255, 0.4), 1.5);
+                continue;
+            }
 
             // Value line: the amount left, with its direction while out of tolerance. 1 px below
             // the line centre puts the digits on the readout value's rows (value_y − 6 …
@@ -246,7 +259,7 @@ impl StripWindow {
             let amount = format!("{:.2}°", correction.abs());
             let text_rect = |l: f32, r: f32| D2D_RECT_F { left: l, top: value_y - 13.0, right: r, bottom: value_y + 15.0 };
             if amount == "0.00°" {
-                s.text(&amount, &self.value, text_rect(left, right), white);
+                s.text(&amount, &self.value, text_rect(left, right), if strip.stale { grey } else { white });
             } else {
                 // The arrow's box: as wide as its widest side either way.
                 let arrow_w = match row.axis {
@@ -266,12 +279,17 @@ impl StripWindow {
                 };
                 // A dark edge keeps the arrow apart from sand and snow as well as grass.
                 s.triangle(arrow.map(|(x, y)| (x + sx, y + sy)), shadow)?;
-                s.polygon(&arrow, Some(if ok { white } else { amber }), Some((rgba(0, 0, 0, 0.6), 1.0)))?;
-                s.text(&amount, &self.value_left, text_rect(start + arrow_w + ARROW_GAP, start + width + 20.0), white);
+                s.polygon(&arrow, Some(if strip.stale { grey } else if ok { white } else { amber }), Some((rgba(0, 0, 0, 0.6), 1.0)))?;
+                s.text(&amount, &self.value_left, text_rect(start + arrow_w + ARROW_GAP, start + width + 20.0), if strip.stale { grey } else { white });
             }
 
             // The lamp: a white rim with the text's drop shadow, so it shows on light and dark
             // ground alike; unlit it is dark inside, lit green — told apart on green ground too.
+            if strip.stale {
+                s.circle(lamp_x + sx, cy + sy, LAMP_R, rgba(0, 0, 0, SHADOW_ALPHA * 0.5));
+                s.ring(lamp_x, cy, LAMP_R - 0.75, rgba(255, 255, 255, 0.4), 1.5);
+                continue;
+            }
             s.circle(lamp_x + sx, cy + sy, LAMP_R, shadow);
             s.circle(lamp_x, cy, LAMP_R - 1.0, if ok { green } else { rgba(0, 0, 0, 0.45) });
             s.ring(lamp_x, cy, LAMP_R - 0.75, white, 1.5);

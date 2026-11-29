@@ -27,9 +27,11 @@ const DYS: RangeInclusive<i32> = -3..=5;
 const FRAMES: usize = 3;
 const FRAME_GAP: Duration = Duration::from_secs(1);
 /// How long reads are watched before they are judged, and how many poor windows in a row start a
-/// try (a moment of snow behind the digits does not).
+/// try (a moment of snow behind the digits does not). Until anything has read at this
+/// configuration there is no sign the rule fits, and one poor window starts it.
 const WINDOW: Duration = Duration::from_secs(2);
 const POOR_WINDOWS: u32 = 2;
+const POOR_WINDOWS_UNREAD: u32 = 1;
 /// Reads costing more than this on average are poor, and at least this many of them.
 const POOR_COST: f32 = 45.0;
 const POOR_READS: u32 = 3;
@@ -95,8 +97,16 @@ fn score(base: TextScale, copies: &[AreaCopy], origin: (i32, i32), factor: f32, 
     Score { read: costs.len(), cost: if costs.is_empty() { f32::MAX } else { costs.iter().sum::<u32>() as f32 / costs.len() as f32 } }
 }
 
+/// What a try found: the candidate to take, and whether it settles it alone (it reads every copy,
+/// what is in use reads none).
+#[derive(Clone, Copy, Debug)]
+struct Found {
+    fit: ReadoutFit,
+    decisive: bool,
+}
+
 /// One try on `copies` (newest last): the candidate to take, if any.
-fn attempt(base: TextScale, copies: &[AreaCopy], origin: (i32, i32), current: ReadoutFit, probe_first: bool) -> Option<ReadoutFit> {
+fn attempt(base: TextScale, copies: &[AreaCopy], origin: (i32, i32), current: ReadoutFit, probe_first: bool) -> Option<Found> {
     let newest = copies.last()?.view();
     if probe_first {
         let looks = LOOKS.iter().filter(|&&f| (f - current.factor).abs() > 0.05);
@@ -122,21 +132,24 @@ fn attempt(base: TextScale, copies: &[AreaCopy], origin: (i32, i32), current: Re
         .map(|(f, d)| (f, d, score(base, copies, origin, f, d)))
         .max_by(|a, b| a.2.read.cmp(&b.2.read).then(b.2.cost.total_cmp(&a.2.cost)))?;
     let better = best.read > now.read || best.cost + BETTER_BY <= now.cost;
-    (best.read >= MIN_READ && best.cost <= TAKE_COST && better).then(|| ReadoutFit { factor, dy, cost: best.cost.round() as u32 })
+    let decisive = best.read == copies.len() && now.read == 0;
+    (best.read >= MIN_READ && best.cost <= TAKE_COST && better).then(|| Found { fit: ReadoutFit { factor, dy, cost: best.cost.round() as u32 }, decisive })
 }
 
 pub struct ReadoutFitter {
     base: TextScale,
     applied: Option<ReadoutFit>,
     pending: Option<ReadoutFit>,
-    job: Option<Receiver<Option<ReadoutFit>>>,
+    job: Option<Receiver<Option<Found>>>,
     /// A try's result taken by `block` (replays), handed out by the next `poll`.
-    ready: Option<Option<ReadoutFit>>,
+    ready: Option<Option<Found>>,
+    /// Anything read at this configuration yet.
+    ever_read: bool,
     copies: Vec<AreaCopy>,
     last_copy: Option<Instant>,
-    next_try: Instant,
+    next_try: Option<Instant>,
     empty_tries: u32,
-    window_start: Instant,
+    window_start: Option<Instant>,
     reads: u32,
     cost: u64,
     unreadable: u32,
@@ -149,18 +162,18 @@ pub struct ReadoutFitter {
 
 impl ReadoutFitter {
     pub fn new(base: TextScale) -> Self {
-        let now = Instant::now();
         Self {
             base,
             applied: None,
             pending: None,
             job: None,
             ready: None,
+            ever_read: false,
             copies: Vec::new(),
             last_copy: None,
-            next_try: now,
+            next_try: None,
             empty_tries: 0,
-            window_start: now,
+            window_start: None,
             reads: 0,
             cost: 0,
             unreadable: 0,
@@ -175,17 +188,25 @@ impl ReadoutFitter {
         *self = Self::new(base);
     }
 
+    /// Starts from a fit made before at this configuration (the reader is set to it by the caller);
+    /// reads that turn poor fit again as from the rule.
+    pub fn start_from(&mut self, fit: ReadoutFit) {
+        self.applied = Some(fit);
+    }
+
     /// One frame's readout result.
     pub fn note(&mut self, result: &AimResult, now: Instant) {
         match result {
             AimResult::Read(r) => {
                 self.reads += 1;
                 self.cost += u64::from(r.cost);
+                self.ever_read = true;
             }
             AimResult::Unreadable { .. } => self.unreadable += 1,
             AimResult::Absent => self.absent += 1,
         }
-        if now.saturating_duration_since(self.window_start) < WINDOW {
+        let start = *self.window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) < WINDOW {
             return;
         }
         let poor_reads = self.reads >= POOR_READS && self.cost as f32 / self.reads as f32 > POOR_COST;
@@ -199,13 +220,14 @@ impl ReadoutFitter {
             self.copies.clear();
         }
         (self.reads, self.cost, self.unreadable, self.absent) = (0, 0, 0, 0);
-        self.window_start = now;
+        self.window_start = Some(now);
     }
 
     /// Whether this frame's readout area should be copied (`offer`) for a try.
     pub fn wants_area(&self, now: Instant) -> bool {
-        let due = self.poor_windows >= POOR_WINDOWS || self.pending.is_some();
-        due && self.job.is_none() && now >= self.next_try && self.last_copy.is_none_or(|t| now.saturating_duration_since(t) >= FRAME_GAP)
+        let needed = if self.ever_read { POOR_WINDOWS } else { POOR_WINDOWS_UNREAD };
+        let due = self.poor_windows >= needed || self.pending.is_some();
+        due && self.job.is_none() && self.next_try.is_none_or(|t| now >= t) && self.last_copy.is_none_or(|t| now.saturating_duration_since(t) >= FRAME_GAP)
     }
 
     /// One frame's readout area; the try starts once `FRAMES` are in.
@@ -238,15 +260,15 @@ impl ReadoutFitter {
             },
         };
         self.job = None;
-        let Some(fit) = result else {
+        let Some(Found { fit, decisive }) = result else {
             self.empty_tries += 1;
             self.pending = None;
-            self.next_try = now + if self.empty_tries >= EMPTY_TRIES { RETRY_EMPTY } else { RETRY };
+            self.next_try = Some(now + if self.empty_tries >= EMPTY_TRIES { RETRY_EMPTY } else { RETRY });
             return None;
         };
         self.empty_tries = 0;
         let agrees = |a: ReadoutFit, b: ReadoutFit| (a.factor - b.factor).abs() <= AGREE_FACTOR && (a.dy - b.dy).abs() <= AGREE_DY;
-        if self.pending.is_some_and(|p| agrees(p, fit)) {
+        if decisive || self.pending.is_some_and(|p| agrees(p, fit)) {
             self.pending = None;
             self.applied = Some(fit);
             return Some(fit);

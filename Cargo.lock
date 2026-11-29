@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "mtc-hud"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "ctrlc",
  "embed-resource",
@@ -670,6 +670,7 @@ dependencies = [
 name = "mtc-maps"
 version = "0.1.0"
 dependencies = [
+ "log",
  "memmap2",
  "png",
  "ring",

@@ -46,6 +46,10 @@ const JOIN_DISTANCE_SHARE: f64 = 0.15;
 const UNSEEN_AFTER_MS: f64 = 4_000.0;
 /// The X shows this long (ms) after the landing: it fades out in ~2 s (`impacts::FADE_PER_S`).
 const X_SHOWS_MS: f64 = 2_000.0;
+/// An X no shot claimed is kept this long (ms) after it landed and tried again as shots come on
+/// the record: a shot can be confirmed after its X (a short flight fired on the full map, the
+/// menu read only back on the minimap 3 s later).
+const UNCLAIMED_KEPT_MS: u64 = 15_000;
 /// How the readout moved before a shot is taken over this long (ms).
 const STEADY_MS: u64 = 2_000;
 /// An X no prediction explains is a shot's off-prediction landing when it lands within this long
@@ -112,6 +116,8 @@ pub struct Shot {
     pub charge: Option<&'static str>,
     /// A press the screen did not confirm, joined to its X afterwards.
     pub backfilled: bool,
+    /// Its shell is fired from a pod or belt loaded at once (`Shell::salvo`).
+    pub salvo: bool,
     /// The arrow it was fired from (the last one seen in a vehicle).
     pub gun: Option<GunSighting>,
     pub predicted: Option<Prediction>,
@@ -126,19 +132,19 @@ pub struct Shot {
 
 impl Shot {
     /// When it was fired (ms): between the two reads.
-    fn fired_ms(&self) -> f64 {
+    pub fn fired_ms(&self) -> f64 {
         (self.lit_ms + self.dark_ms) as f64 / 2.0
     }
 
     /// When its predicted landing is (ms).
-    fn lands_ms(&self) -> Option<f64> {
+    pub fn lands_ms(&self) -> Option<f64> {
         self.predicted.map(|p| self.fired_ms() + p.time_s * 1000.0)
     }
 
 
     /// How far from the predicted landing (ms) its X may land: the model's error grows with the
     /// flight, and the shot is known only between two reads without the fire key.
-    fn join_window_ms(&self, p: &Prediction) -> f64 {
+    pub fn join_window_ms(&self, p: &Prediction) -> f64 {
         JOIN_TIME_MS.max(JOIN_TIME_SHARE * p.time_s * 1000.0) + (self.dark_ms - self.lit_ms) as f64 / 2.0
     }
 
@@ -182,6 +188,8 @@ pub struct ShotLog {
     /// a shot when an X lands where and when it would (the X is only ever the player's own; seen
     /// with AVRE shots fired on V1 or driven away from).
     candidates: Vec<Shot>,
+    /// Xs no shot claimed yet (`UNCLAIMED_KEPT_MS`).
+    unclaimed: Vec<Impact>,
     map: Option<String>,
     /// Settled shots for the diagnostic data (`take_records`).
     records: Vec<crate::diag::ShotRecord>,
@@ -199,6 +207,11 @@ pub struct ShotLog {
 }
 
 impl ShotLog {
+    /// The shots on this map so far.
+    pub fn shots(&self) -> &[Shot] {
+        &self.shots
+    }
+
     /// The frame's state at `now_ms`: the readout, a shot the loading pipeline saw, Xs the map
     /// pipeline saw; prints each shot as it is fired and its miss once its X faded.
     pub fn update(&mut self, now_ms: u64, reading: Option<(f64, f64)>, loading: &mut LoadingPipeline, maps: &mut MapPipeline, fire: &FireControl) {
@@ -224,17 +237,31 @@ impl ShotLog {
                 self.arrow = Some(arrow);
             }
         }
+        let mut added = false;
         if let Some((lit_ms, dark_ms)) = loading.take_shot() {
             self.fired(lit_ms, dark_ms, fire);
+            added = true;
         }
         for key in loading.take_unconfirmed() {
             let shot = self.shot_at(key, key, fire);
             if shot.predicted.is_some() {
                 self.candidates.push(shot);
+                added = true;
             }
         }
-        // A press whose X would have landed and faded by now was no shot (or its X went unseen).
-        self.candidates.retain(|c| c.predicted.zip(c.lands_ms()).is_some_and(|(p, lands)| now_ms as f64 <= lands + c.join_window_ms(&p) + X_SHOWS_MS));
+        for press in self.expire_presses(now_ms) {
+            self.record(&press, fire, "no_x", "press");
+        }
+        self.unclaimed.retain(|i| now_ms.saturating_sub(i.landed_ms) <= UNCLAIMED_KEPT_MS);
+        if added {
+            for impact in std::mem::take(&mut self.unclaimed) {
+                let id = impact.id;
+                match self.claim(impact, fire) {
+                    Ok(()) => log::info!("Impact #{id}: landed before its shot was on the record, joined now"),
+                    Err(impact) => self.unclaimed.push(impact),
+                }
+            }
+        }
         for impact in maps.take_new_impacts() {
             self.join(impact, fire);
         }
@@ -288,11 +315,23 @@ impl ShotLog {
         for k in finished {
             self.print_miss(k, fire);
             self.shots[k].done = true;
-            self.record(k, fire, "x");
+            self.record_shot(k, fire, "x");
         }
         for (k, outcome) in unseen {
-            self.record(k, fire, outcome);
+            self.record_shot(k, fire, outcome);
         }
+    }
+
+    /// Drops the presses whose X would have landed and faded by now: no shot, or its X went unseen.
+    /// Those of a weapon fired from a pod or belt come back to go on the record (the screen
+    /// confirms almost no round of such a weapon, so a press is all there is of a round whose X
+    /// went unseen, besides presses that fired nothing).
+    fn expire_presses(&mut self, now_ms: u64) -> Vec<Shot> {
+        let (waiting, gone): (Vec<Shot>, Vec<Shot>) = std::mem::take(&mut self.candidates)
+            .into_iter()
+            .partition(|c| c.predicted.zip(c.lands_ms()).is_some_and(|(p, lands)| now_ms as f64 <= lands + c.join_window_ms(&p) + X_SHOWS_MS));
+        self.candidates = waiting;
+        gone.into_iter().filter(|c| c.salvo).collect()
     }
 
     /// The run's totals so far of seat changes, entries into the driver's seat and UPDATE GUN
@@ -307,8 +346,14 @@ impl ShotLog {
     }
 
     /// The diagnostic record of shot `k`, settled as `outcome`.
-    fn record(&mut self, k: usize, fire: &FireControl, outcome: &'static str) {
-        let shot = &self.shots[k];
+    fn record_shot(&mut self, k: usize, fire: &FireControl, outcome: &'static str) {
+        let shot = self.shots[k].clone();
+        let recorded = if shot.backfilled { "backfill" } else { "screen" };
+        self.record(&shot, fire, outcome, recorded);
+    }
+
+    /// The diagnostic record of `shot`, settled as `outcome` and put on the record as `recorded`.
+    fn record(&mut self, shot: &Shot, fire: &FireControl, outcome: &'static str, recorded: &'static str) {
         let Some(map) = fire.map() else { return };
         let size_m = map.size_m();
         // Its own X, else an X off the prediction near its line of fire.
@@ -355,9 +400,10 @@ impl ShotLog {
             along_m: m.map(|m| (m.along_m * 10.0).round() / 10.0),
             across_m: m.map(|m| (m.across_m * 10.0).round() / 10.0),
             late_s: m.map(|m| (m.late_s * 100.0).round() / 100.0),
-            recorded: if shot.backfilled { "backfill" } else { "screen" },
+            recorded,
             outcome,
             n: self.run_n,
+            fired_s: (shot.fired_ms() / 100.0).round() / 10.0,
             elevation_moved: c.elevation_moved.map(r2),
             azimuth_moved: c.azimuth_moved.map(r2),
             seat_changes: c.seat_changes,
@@ -449,8 +495,9 @@ impl ShotLog {
         let shell = pick.map(|p| if p.charge_known { p.shell.name.clone() } else { p.shell.base_name() });
         let weapon = pick.map(|p| p.weapon.clone());
         let charge = pick.and_then(|p| p.loaded_charge()).map(|c| c.word());
+        let salvo = pick.is_some_and(|p| p.shell.salvo());
         let context = self.context(lit_ms, gun, fire);
-        Shot { n: 0, lit_ms, dark_ms, reading, unsure, shell, weapon, charge, backfilled: false, gun, predicted, impact: None, far: None, context, done: false }
+        Shot { n: 0, lit_ms, dark_ms, reading, unsure, shell, weapon, charge, backfilled: false, salvo, gun, predicted, impact: None, far: None, context, done: false }
     }
 
     fn print_fired(&self, shot: &Shot, fire: &FireControl, note: &str) {
@@ -465,10 +512,19 @@ impl ShotLog {
         log::info!("Shot {} ({}){note}: fired between {:.1} and {:.1} s, {read}{from}{landing}{unsure}", shot.n, shot.shell.as_deref().unwrap_or("shell unknown"), lit_ms as f64 / 1000.0, dark_ms as f64 / 1000.0);
     }
 
-    /// Joins an X to the shot it is: landed about when predicted, near the predicted point; of
-    /// several, the nearest in time.
+    /// Joins an X to the shot it is, or keeps it for a shot recorded later (`unclaimed`).
     fn join(&mut self, impact: Impact, fire: &FireControl) {
-        let Some(size_m) = fire.map().map(|m| m.size_m()) else { return };
+        if let Err(impact) = self.claim(impact, fire) {
+            log::info!("Impact #{}: no shot matches (none predicted to land near it about then)", impact.id);
+            self.unclaimed.push(impact);
+        }
+    }
+
+    /// The shot an X is: landed about when predicted, near the predicted point (of several, the
+    /// nearest in time); a press the screen did not confirm whose prediction it fits; or a shot
+    /// along whose line of fire it fell (`far_shot`). The X back when none.
+    fn claim(&mut self, impact: Impact, fire: &FireControl) -> Result<(), Impact> {
+        let Some(size_m) = fire.map().map(|m| m.size_m()) else { return Err(impact) };
         let landed = impact.landed_ms as f64;
         let best = self
             .shots
@@ -483,7 +539,7 @@ impl ShotLog {
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, shot)) = best {
             shot.impact = Some(impact);
-            return;
+            return Ok(());
         }
         // A press the screen did not confirm, whose X this is: a shot after all.
         let candidate = self
@@ -506,6 +562,7 @@ impl ShotLog {
                 shot.impact = Some(impact);
                 self.commit(&shot, fire);
                 self.shots.push(shot);
+                Ok(())
             }
             None => match far_shot(&self.shots, &impact, size_m) {
                 Some((k, m)) => {
@@ -520,8 +577,9 @@ impl ShotLog {
                         m.late_s
                     );
                     self.shots[k].far = Some((impact, m));
+                    Ok(())
                 }
-                None => log::info!("Impact #{}: no shot matches (none predicted to land near it about then)", impact.id),
+                None => Err(impact),
             },
         }
     }
@@ -606,6 +664,38 @@ mod tests {
         assert_eq!(moved(&readings, 1_500), (None, None));
     }
 
+    /// Presses no X joined are dropped once their X would have faded; those of a weapon fired from
+    /// a pod or belt come back for the record.
+    #[test]
+    fn presses_of_a_pod_with_no_x_come_back_for_the_record() {
+        let press = |lit_ms: u64, salvo: bool| Shot {
+            n: 0,
+            lit_ms,
+            dark_ms: lit_ms,
+            reading: Some((5.9, 90.0)),
+            unsure: None,
+            shell: None,
+            weapon: None,
+            charge: None,
+            backfilled: false,
+            salvo,
+            gun: None,
+            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4 }),
+            impact: None,
+            far: None,
+            context: ShotContext::default(),
+            done: false,
+        };
+        let mut log = ShotLog::default();
+        log.candidates = vec![press(10_000, true), press(10_500, false), press(30_000, true)];
+        assert!(log.expire_presses(12_000).is_empty());
+        assert_eq!(log.candidates.len(), 3);
+        // 40 s on, the first two have long faded: the pod's press comes back, the gun's is gone.
+        let gone = log.expire_presses(40_000);
+        assert_eq!(gone.iter().map(|s| (s.lit_ms, s.salvo)).collect::<Vec<_>>(), vec![(10_000, true)]);
+        assert_eq!(log.candidates.iter().map(|s| s.lit_ms).collect::<Vec<_>>(), vec![30_000]);
+    }
+
     /// An X no prediction explains: kept for the shot whose line of fire it lies on (one landed
     /// 240 m beyond its prediction), not for a shot fired after it landed nor one off the line.
     #[test]
@@ -622,6 +712,7 @@ mod tests {
             weapon: None,
             charge: None,
             backfilled: false,
+            salvo: false,
             gun: Some(gun),
             // 2700 m east of the gun, landing after 7.4 s.
             predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4 }),

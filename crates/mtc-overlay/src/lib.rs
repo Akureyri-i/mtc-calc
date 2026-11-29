@@ -12,6 +12,8 @@ mod aim_strip;
 mod charge_marks;
 mod clock;
 pub mod lang;
+mod flight;
+mod flight_shells;
 mod map_marks;
 mod pace;
 mod panel;
@@ -28,6 +30,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use aim_strip::{AimRow, AimStrip, Axis, hud_right};
+pub use flight::{FlightCard, FlightShell, FlightState, Landing, GAP as FLIGHT_GAP, MAX_CARDS as FLIGHT_MAX_CARDS, WIDTH as FLIGHT_WIDTH};
 pub use charge_marks::{ChargeDot, ChargeMarks};
 pub use map_marks::{Blast, CHARGE_COLORS, DragMark, Hover, MapMark, MapMarks, NO_GUN, PanFollow, Planning, RangeRing, RingKind, TargetLabel};
 pub use panel::{ConsentChoice, DiagAction, MenuItem, MenuPick, PanelAction, PanelArc, PanelLoad, PanelMenu, PanelSolution, PanelState, PanelTarget, WIDTH as PANEL_WIDTH};
@@ -42,6 +45,7 @@ enum Command {
     Charges(Option<ChargeMarks>),
     Drag(Option<DragMark>),
     Plan(Option<PlanState>),
+    Flight(Option<FlightState>),
     Settings(Option<SettingsState>),
     Consent(Option<ConsentState>),
     /// Development: new devices and surfaces, as after a device loss.
@@ -82,6 +86,18 @@ pub fn render_offscreen(font_dir: &std::path::Path, strip: Option<&AimStrip>, pa
         layers.push(aim_strip::StripWindow::render_offscreen(&graphics, strip)?);
     }
     Ok(layers)
+}
+
+/// The time `frames` redraws of the flight panel take offscreen (its cost per redraw).
+pub fn flight_draw_cost(font_dir: &std::path::Path, state: &FlightState, frames: u32) -> windows::core::Result<std::time::Duration> {
+    let graphics = render::Graphics::new(font_dir)?;
+    flight::FlightWindow::draw_cost(&graphics, state, frames)
+}
+
+/// The flight panel drawn offscreen where it would show, as at `now`.
+pub fn render_flight_offscreen(font_dir: &std::path::Path, state: &FlightState, now: std::time::Instant) -> windows::core::Result<Layer> {
+    let graphics = render::Graphics::new(font_dir)?;
+    flight::FlightWindow::render_offscreen(&graphics, state, now)
 }
 
 /// Development: reads the compositor clock for `seconds` and reports what it saw: whether its
@@ -529,6 +545,10 @@ impl Overlay {
     }
 
     /// Shows the V1 plan panel, or hides it with `None`.
+    pub fn show_flight(&self, state: Option<FlightState>) {
+        let _ = self.tx.send(Command::Flight(state));
+    }
+
     pub fn show_plan(&self, state: Option<PlanState>) {
         let _ = self.tx.send(Command::Plan(state));
     }
@@ -579,6 +599,7 @@ struct Latest {
     charges: Option<ChargeMarks>,
     drag: Option<DragMark>,
     plan: Option<PlanState>,
+    flight: Option<FlightState>,
     settings: Option<SettingsState>,
     consent: Option<ConsentState>,
 }
@@ -592,6 +613,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
     let mut charge_window = charge_marks::ChargeWindow::new(&graphics).expect("create charge marks window");
     let mut drag_window = map_marks::DragWindow::new(&graphics).expect("create drag window");
     let mut plan_window = plan::PlanWindow::new(&graphics).expect("create plan window");
+    let mut flight_window = flight::FlightWindow::new(&graphics).expect("create flight window");
     let mut settings_window = settings::SettingsWindow::new(&graphics).expect("create settings window");
     let mut consent_window = settings::SettingsWindow::new(&graphics).expect("create consent window");
     let mut pace = pace::Pace::new();
@@ -632,6 +654,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     .and_then(|()| charge_window.show(latest.charges.as_ref()))
                     .and_then(|()| drag_window.show(latest.drag.as_ref(), window::cursor()))
                     .and_then(|()| plan_window.show(latest.plan.as_ref()))
+                    .and_then(|()| flight_window.show(latest.flight.as_ref()))
                     .and_then(|()| settings_window.show(latest.settings.as_ref()))
                     .and_then(|()| consent_window.show_consent(latest.consent.as_ref()))
             } else {
@@ -642,6 +665,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     .and_then(|()| charge_window.show(None))
                     .and_then(|()| drag_window.show(None, window::cursor()))
                     .and_then(|()| plan_window.show(None))
+                    .and_then(|()| flight_window.show(None))
                     .and_then(|()| settings_window.show(None))
                     .and_then(|()| consent_window.show_consent(None))
             };
@@ -663,6 +687,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 charge_window.rebuild()?;
                 drag_window.rebuild(window::cursor())?;
                 plan_window.rebuild()?;
+                flight_window.rebuild()?;
                 settings_window.rebuild()?;
                 consent_window.rebuild()
             });
@@ -686,6 +711,9 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 pace.update(false);
             }
             follow_drags(&mut map_window, &mut drag_window, map_draws, &mut pace);
+            if let Err(error) = flight_window.tick(std::time::Instant::now()) {
+                log::warn!("overlay: {error}");
+            }
             keep_settings_on_top(&settings_window);
             keep_settings_on_top(&consent_window);
         }
@@ -693,6 +721,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
             redraws_logged = std::time::Instant::now();
             if let Some(line) = pace.take_report() {
                 log::info!("{line}");
+            }
+            let (n, took) = flight_window.take_draws();
+            if n > 0 {
+                log::info!("[overlay] flight panel redrawn (5 s): {n}, {:.2} ms each", took.as_secs_f64() * 1000.0 / f64::from(n));
             }
             let redraws = map_window.take_redraws();
             if !redraws.is_empty() {
@@ -732,6 +764,18 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 }
                 window::Mouse::Up(hwnd, _, _) if hwnd == plan_window.hwnd() => {
                     if let Some(action) = plan_window.release() {
+                        let _ = actions.send(action);
+                    }
+                    Ok(())
+                }
+                window::Mouse::Move(hwnd, x, y) if hwnd == flight_window.hwnd() => flight_window.hover(Some((x, y))),
+                window::Mouse::Leave(hwnd) if hwnd == flight_window.hwnd() => flight_window.hover(None),
+                window::Mouse::Down(hwnd, x, y) if hwnd == flight_window.hwnd() => {
+                    flight_window.press((x, y));
+                    Ok(())
+                }
+                window::Mouse::Up(hwnd, _, _) if hwnd == flight_window.hwnd() => {
+                    if let Some(action) = flight_window.release() {
                         let _ = actions.send(action);
                     }
                     Ok(())
@@ -777,6 +821,15 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => continue,
             }
+        } else if let Some(due) = flight_window.next_frame().filter(|_| open) {
+            // A flying shell's redraws keep their pace: the channel's wait wakes only on the system
+            // timer's 15.6 ms steps, a sleep on time.
+            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(1), Duration::from_millis(15)));
+            match rx.try_recv() {
+                Ok(command) => command,
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => continue,
+            }
         } else {
             match rx.recv_timeout(Duration::from_millis(15)) {
                 Ok(command) => command,
@@ -787,6 +840,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         // Only the newest state of each window matters.
         let (mut aim, mut panel, mut map, mut charges, mut drag, mut quit) = (None, None, None, None, None, false);
         let mut plan = None;
+        let mut flight = None;
         let mut settings = None;
         let mut consent = None;
         let mut rebuild = false;
@@ -798,6 +852,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 Command::Charges(s) => charges = Some(s),
                 Command::Drag(s) => drag = Some(s),
                 Command::Plan(s) => plan = Some(s),
+                Command::Flight(s) => flight = Some(s),
                 Command::Settings(s) => settings = Some(s),
                 Command::Consent(s) => consent = Some(s),
                 Command::Rebuild => rebuild = true,
@@ -826,6 +881,9 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         if let Some(s) = &plan {
             latest.plan.clone_from(s);
         }
+        if let Some(s) = &flight {
+            latest.flight.clone_from(s);
+        }
         if let Some(s) = &settings {
             latest.settings.clone_from(s);
         }
@@ -852,6 +910,11 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         // The plan panel before the map's marks: a V1 switch shows its panel first.
         if let Some(state) = plan
             && let Err(error) = plan_window.show(state.as_ref())
+        {
+            log::warn!("overlay: {error}");
+        }
+        if let Some(state) = flight
+            && let Err(error) = flight_window.show(state.as_ref())
         {
             log::warn!("overlay: {error}");
         }

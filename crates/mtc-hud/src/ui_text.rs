@@ -34,6 +34,9 @@ pub struct UiText {
     font_dir: PathBuf,
     /// Roblox's text size multiple (1: the default), from the angle readout's fit.
     factor: f32,
+    /// The cards' text size found on screen, a multiple of the configuration's table size
+    /// (`card_fit`).
+    card: f32,
     /// The configuration and multiple the reader last handed out is for.
     ready: Option<Key>,
     /// The configuration on screen and since when.
@@ -42,17 +45,57 @@ pub struct UiText {
     job: Option<(Key, Receiver<Result<TextReader, String>>)>,
     /// A configuration and multiple whose templates could not be drawn: not tried again.
     failed: Option<Key>,
+    /// Templates at other multiples of the cards' table size being drawn (`card_fit`), for this
+    /// configuration and Roblox text size.
+    others: Option<(Key, Receiver<Vec<(f32, TextReader)>>)>,
 }
 
 impl UiText {
     pub fn new(font_dir: PathBuf) -> Self {
-        Self { font_dir, factor: 1.0, ready: None, seen: None, job: None, failed: None }
+        Self { font_dir, factor: 1.0, card: 1.0, ready: None, seen: None, job: None, failed: None, others: None }
     }
 
     /// The game's text this many times its default size (Roblox's text size raised); templates are
     /// drawn again for it.
     pub fn set_factor(&mut self, factor: f32) {
         self.factor = factor;
+    }
+
+    /// The cards' text this many times the configuration's table size (`card_fit`); templates are
+    /// drawn again for it.
+    pub fn set_card_factor(&mut self, card: f32) {
+        self.card = card;
+    }
+
+    /// Starts drawing readers at each of `multiples` of the cards' table size for `layout`, to read
+    /// the cards with beside the reader in use (`card_fit`); one set per configuration.
+    pub fn draw_others(&mut self, layout: UiLayout, multiples: Vec<f32>) {
+        let key = (layout, milli(self.factor));
+        if self.others.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (font_dir, factor) = (self.font_dir.clone(), self.factor);
+        std::thread::spawn(move || {
+            let readers = multiples.into_iter().filter_map(|m| reader_for(&font_dir, layout, factor * m).ok().map(|r| (m, r))).collect();
+            let _ = tx.send(readers);
+        });
+        self.others = Some((key, rx));
+    }
+
+    /// The readers `draw_others` drew for `layout`, once (empty while drawing or for another one).
+    pub fn take_others(&mut self, layout: UiLayout) -> Vec<(f32, TextReader)> {
+        let Some((key, rx)) = &self.others else { return Vec::new() };
+        if key.0 != layout || key.1 != milli(self.factor) {
+            return Vec::new();
+        }
+        match rx.try_recv() {
+            Ok(readers) => {
+                log::info!("Loading cards: templates at {} other text sizes ready to compare", readers.len());
+                readers
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Whether the reader handed out is for `layout`.
@@ -63,7 +106,7 @@ impl UiText {
     /// Called every frame with the configuration on screen: a reader for it when one is ready
     /// and not yet handed out.
     pub fn poll(&mut self, layout: UiLayout) -> Option<TextReader> {
-        let key = (layout, milli(self.factor));
+        let key = (layout, milli(self.factor * self.card));
         if self.ready == Some(key) {
             return None;
         }
@@ -97,7 +140,7 @@ impl UiText {
         let held = self.seen.is_some_and(|(_, since)| since.elapsed() >= STABLE);
         if self.job.is_none() && held && self.failed != Some(key) {
             let (tx, rx) = channel();
-            let (font_dir, factor) = (self.font_dir.clone(), self.factor);
+            let (font_dir, factor) = (self.font_dir.clone(), self.factor * self.card);
             std::thread::spawn(move || {
                 let _ = tx.send(reader_for(&font_dir, layout, factor));
             });

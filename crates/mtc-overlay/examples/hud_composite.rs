@@ -11,6 +11,10 @@
 //! `--layout dpi,width,height,x,y` takes a frame of another display configuration (client size,
 //! DPI, client origin in the frame; gunner seat only): read and drawn through its placement at its
 //! scales, the loading menu as the HUD reads it there.
+//! `--flight fly|stack|unseen` adds the flight panel under the minimap with sample shots: one in
+//! flight; three cards (two shots on one spot, one flying, one landed off the prediction); one
+//! whose X was not seen.
+//! `--readout-lost` draws the strip as when the readout does not read (sand behind it).
 //! `--aim elevation,azimuth` fixes the selected target's angles (the strip and the panel's low arc),
 //! so a run of frames shows the gun being laid on one target.
 use std::path::Path;
@@ -140,6 +144,8 @@ fn main() {
             AimRow { axis: Axis::Azimuth, current: r.azimuth, target: aim.map_or(r.azimuth + 0.02, |(_, a)| a), tolerance: 0.05, label_y: al, value_y: av, beyond_reach: false },
         ],
         mirror: args.iter().any(|a| a == "--mirror"),
+        lost: args.iter().any(|a| a == "--readout-lost"),
+        stale: args.iter().any(|a| a == "--readout-grey"),
         scale: strip_scale,
     });
     if let Some(bg) = background {
@@ -157,6 +163,7 @@ fn main() {
         let settings = mtc_overlay::SettingsState {
             centre: (image.width as i32 / 2, (image.height as i32 + origin.1) / 2),
             pred: !impact,
+            flight: true,
             mode: if impact { mtc_overlay::ToleranceMode::Impact } else { mtc_overlay::ToleranceMode::Angle },
             angle: (0.05, 0.05),
             impact: (5.0, 3.0),
@@ -197,6 +204,26 @@ fn main() {
         let bottom = dots.iter().map(|d| d.y).fold(f32::MIN, f32::max) as i32 + 11;
         let marks = mtc_overlay::ChargeMarks { left, top, width: right - left, height: bottom - top, dots, scale: hud_scale };
         layers.push(mtc_overlay::render_charge_marks(&roblox_font_dir(), &marks).expect("render charge marks"));
+    }
+    if let Some(scenario) = args.iter().position(|a| a == "--flight").and_then(|i| args.get(i + 1)) {
+        let mini = placement.map_transform_to_frame(mtc_vision::map::MapTransform::fixed(mtc_vision::map::MapView::Mini, origin));
+        let now = std::time::Instant::now();
+        // `--flight-ahead <s>`: the same shots that much later.
+        let ahead = args.iter().position(|a| a == "--flight-ahead").and_then(|i| args.get(i + 1)).map_or(0.0, |v| v.parse::<f32>().expect("--flight-ahead <s>"));
+        let k = hud_scale as f32;
+        let state = mtc_overlay::FlightState {
+            right: (mini.left + mini.size).round() as i32,
+            top: (mini.top + mini.size + f64::from(mtc_overlay::FLIGHT_GAP * k)).round() as i32,
+            scale: k,
+            folded: args.iter().any(|a| a == "--flight-folded"),
+            cards: flight_cards(scenario, now),
+        };
+        layers.push(mtc_overlay::render_flight_offscreen(&roblox_font_dir(), &state, now + std::time::Duration::from_secs_f32(ahead)).expect("render flight panel"));
+        if args.iter().any(|a| a == "--bench") {
+            let frames = 300;
+            let took = mtc_overlay::flight_draw_cost(&roblox_font_dir(), &state, frames).expect("measure");
+            println!("flight panel: {:.3} ms a redraw ({frames} redraws offscreen)", took.as_secs_f64() * 1000.0 / f64::from(frames));
+        }
     }
     layers.append(&mut on_top);
     for layer in &layers {
@@ -280,4 +307,76 @@ fn charge_state(which: Option<&str>) -> PanelMenu {
         items.push(MenuItem { label: name.into(), kind: None, detail: None, current: manual && i == 2, pick: MenuPick::Charge(Some(i as u8)) });
     }
     PanelMenu { open: which == Some("open"), items, manual }
+}
+
+/// Sample ground along a line of fire (m from the gun, m above its ground).
+fn sample_ground(end: f32) -> Vec<(f32, f32)> {
+    let h = |x: f32| 22.0 * (x / 380.0).sin() + 9.0 * (x / 150.0 + 1.0).sin() - 0.012 * x;
+    (0..=160).map(|i| end * i as f32 / 160.0).map(|x| (x, h(x) - h(0.0))).collect()
+}
+
+/// A drag-free path at `v` m/s fired to come down `distance` m out on `ground` (the low or high
+/// arc), one point every 1/60 s: the shape the panel draws, for pictures.
+fn sample_path(v: f32, distance: f32, high: bool, ground: &[(f32, f32)]) -> (Vec<(f32, f32)>, f32) {
+    let g = 9.81;
+    let fly = |el: f32| {
+        let (vx, vy) = (v * el.cos(), v * el.sin());
+        let mut points = vec![(0.0, 0.0)];
+        for i in 1..20_000 {
+            let t = i as f32 / 60.0;
+            let (x, y) = (vx * t, vy * t - g * t * t / 2.0);
+            let h = ground.iter().find(|p| p.0 >= x).map_or(0.0, |p| p.1);
+            points.push((x, y));
+            if vy - g * t < 0.0 && y <= h {
+                return points;
+            }
+        }
+        points
+    };
+    let (mut lo, mut hi) = if high { (45f32.to_radians(), 85f32.to_radians()) } else { (0.5f32.to_radians(), 45f32.to_radians()) };
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        let far = fly(mid).last().unwrap().0 > distance;
+        if far != high { hi = mid } else { lo = mid }
+    }
+    let path = fly((lo + hi) / 2.0);
+    let time = (path.len() - 1) as f32 / 60.0;
+    (path, time)
+}
+
+fn sample_card(kind: &str, distance: f32, v: f32, high: bool, charge: Option<(&str, u8)>, shells: &[(f32, mtc_overlay::Landing)], now: std::time::Instant) -> mtc_overlay::FlightCard {
+    let ground = sample_ground(distance * 1.06);
+    let (path, time_s) = sample_path(v, distance, high, &ground);
+    let landing = path.last().copied().unwrap_or((distance, 0.0));
+    mtc_overlay::FlightCard {
+        distance_m: landing.0,
+        landing_m: landing.1,
+        charge: charge.map(|(n, i)| (n.to_owned(), i)),
+        kind: Some(kind.to_owned()),
+        ground,
+        path,
+        shells: shells
+            .iter()
+            .map(|&(share, landed)| mtc_overlay::FlightShell { fired_at: now - std::time::Duration::from_secs_f32(share * time_s), time_s, landed })
+            .collect(),
+    }
+}
+
+fn flight_cards(scenario: &str, now: std::time::Instant) -> Vec<mtc_overlay::FlightCard> {
+    use mtc_overlay::Landing::{Flying, Seen, Unseen};
+    match scenario {
+        "fly" => vec![sample_card("HE", 2140.0, 310.0, false, Some(("Medium", 1)), &[(0.45, Flying)], now)],
+        "stack" => vec![
+            sample_card("HE", 1630.0, 260.0, false, Some(("Low", 0)), &[(1.1, Seen { along_m: 12.0, across_m: -4.0, m_per_px: 15.2 }), (0.62, Flying)], now),
+            sample_card("PROXIMITY FUZE", 2870.0, 330.0, true, Some(("High", 2)), &[(0.22, Flying)], now),
+            sample_card("HE", 1210.0, 260.0, false, Some(("Low", 0)), &[(1.2, Seen { along_m: 34.0, across_m: 12.0, m_per_px: 15.2 })], now),
+        ],
+        // Every shell type in flight, three to a picture: `kinds1` .. `kinds4`.
+        k if k.starts_with("kinds") => {
+            let all = ["HE", "TIME FUZE", "PROXIMITY FUZE", "SMOKE", "CLUSTER", "INCENDIARY", "HESH", "Top Attack Shell", "ROCKET", "THERMOBARIC", "APFSDS", "HE"];
+            let page: usize = k[5..].parse().unwrap_or(1);
+            all.iter().skip((page - 1) * 3).take(3).enumerate().map(|(i, kind)| sample_card(kind, 1500.0 + 300.0 * i as f32, 280.0, i == 1, Some(("Medium", 1)), &[(0.4, Flying)], now)).collect()
+        }
+        _ => vec![sample_card("HE", 1900.0, 300.0, false, Some(("Medium", 1)), &[(1.6, Unseen)], now)],
+    }
 }

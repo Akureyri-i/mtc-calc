@@ -22,6 +22,7 @@ const ID_LOGS: usize = 1;
 const ID_LICENSES: usize = 2;
 const ID_QUIT: usize = 3;
 const ID_REPORT: usize = 4;
+const ID_REPORT_SHOTS: usize = 5;
 
 const LICENSES: &str = concat!(include_str!("../../../LICENSE"), "\n\n", include_str!("../../../THIRD_PARTY_NOTICES.md"));
 
@@ -124,7 +125,7 @@ fn menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(title.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         use mtc_overlay::lang::t;
-        for (id, text) in [(ID_REPORT, t("tray.report")), (ID_LOGS, t("tray.logs")), (ID_LICENSES, t("tray.licenses"))] {
+        for (id, text) in [(ID_REPORT, t("tray.report")), (ID_REPORT_SHOTS, t("tray.report_shots")), (ID_LOGS, t("tray.logs")), (ID_LICENSES, t("tray.licenses"))] {
             let text = wide(text);
             let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(text.as_ptr()));
         }
@@ -146,7 +147,13 @@ fn menu(hwnd: HWND) {
             }
             ID_REPORT => {
                 log::info!("Problem report asked for from the notification area icon");
-                crate::ask_report();
+                crate::ask_report(false);
+            }
+            // The player picks the screenshots here, for when the panel (and the settings behind
+            // its gear) never shows.
+            ID_REPORT_SHOTS => {
+                log::info!("Problem report with screenshots asked for from the notification area icon");
+                crate::ask_report(true);
             }
             ID_LICENSES => open_licenses(),
             ID_QUIT => {

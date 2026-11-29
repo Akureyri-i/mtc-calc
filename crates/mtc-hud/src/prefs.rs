@@ -45,6 +45,10 @@ pub struct Prefs {
     pub plan_targets_open: bool,
     /// The landing prediction shows.
     pub show_pred: bool,
+    /// The flight panel under the minimap shows.
+    pub show_flight: bool,
+    /// Its cards are folded to their text rows.
+    pub flight_folded: bool,
     pub tolerance_mode: ToleranceMode,
     /// Elevation and azimuth tolerance by angle (°).
     pub tolerance_angle: (f64, f64),
@@ -67,6 +71,15 @@ pub struct Prefs {
     /// The language of the calculator's own text; `None`: Windows' display language.
     #[serde(default)]
     pub language: Option<mtc_overlay::lang::Language>,
+    /// The angle readout's text scale (a multiple of the configuration's rule) and value-line
+    /// offset last fitted on screen, per display configuration ("2560x1440@96"): a run starts from
+    /// it instead of fitting again.
+    #[serde(default)]
+    pub readout_fits: Vec<(String, f32, i32)>,
+    /// The loading cards' text size found on screen (a multiple of the configuration's table
+    /// size), per display configuration, when not the table's (`card_fit`).
+    #[serde(default)]
+    pub card_text_fits: Vec<(String, f32)>,
     /// `DEFAULTS_VERSION` when the file was written (0: before it existed, so a file without it
     /// reads 0, not the new default's version).
     #[serde(default)]
@@ -83,6 +96,8 @@ impl Default for Prefs {
             report_screenshots: false,
             debug_map: false,
             language: None,
+            readout_fits: Vec::new(),
+            card_text_fits: Vec::new(),
             panel_gunner_offset: None,
             panel_loader_offset: None,
             panel_gunner: None,
@@ -90,6 +105,8 @@ impl Default for Prefs {
             plan_terrain_open: false,
             plan_targets_open: true,
             show_pred: true,
+            show_flight: true,
+            flight_folded: false,
             tolerance_mode: ToleranceMode::Impact,
             tolerance_angle: (DEFAULT_ANGLE, DEFAULT_ANGLE),
             tolerance_impact: (DEFAULT_IMPACT, DEFAULT_IMPACT),
@@ -99,6 +116,11 @@ impl Default for Prefs {
             defaults_version: DEFAULTS_VERSION,
         }
     }
+}
+
+/// The key a display configuration's remembered readout fit is kept under.
+pub fn layout_key(layout: &mtc_vision::layout::UiLayout) -> String {
+    format!("{}x{}@{}", layout.width, layout.height, layout.dpi)
 }
 
 fn path() -> Option<PathBuf> {
@@ -111,6 +133,37 @@ fn stepped(value: f64, steps: i32, (min, max, step): (f64, f64, f64)) -> f64 {
 }
 
 impl Prefs {
+    /// The readout fit remembered for a display configuration.
+    pub fn readout_fit(&self, layout: &mtc_vision::layout::UiLayout) -> Option<mtc_vision::aim::ReadoutFit> {
+        let key = layout_key(layout);
+        self.readout_fits.iter().find(|f| f.0 == key).map(|f| mtc_vision::aim::ReadoutFit { factor: f.1, dy: f.2, cost: 0 })
+    }
+
+    /// Remembers a readout fit for a display configuration (forgotten when it is the rule's own).
+    pub fn remember_readout_fit(&mut self, layout: &mtc_vision::layout::UiLayout, fit: mtc_vision::aim::ReadoutFit) {
+        let key = layout_key(layout);
+        self.readout_fits.retain(|f| f.0 != key);
+        if (fit.factor - 1.0).abs() > 0.01 || fit.dy != 0 {
+            self.readout_fits.push((key, fit.factor, fit.dy));
+        }
+    }
+
+    /// The cards' text size multiple remembered for a display configuration.
+    pub fn card_text_fit(&self, layout: &mtc_vision::layout::UiLayout) -> Option<f32> {
+        let key = layout_key(layout);
+        self.card_text_fits.iter().find(|f| f.0 == key).map(|f| f.1)
+    }
+
+    /// Remembers the cards' text size multiple for a display configuration (forgotten when it is
+    /// the table's own).
+    pub fn remember_card_text_fit(&mut self, layout: &mtc_vision::layout::UiLayout, factor: f32) {
+        let key = layout_key(layout);
+        self.card_text_fits.retain(|f| f.0 != key);
+        if (factor - 1.0).abs() > 0.005 {
+            self.card_text_fits.push((key, factor));
+        }
+    }
+
     pub fn load() -> Self {
         path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|json| serde_json::from_str::<Self>(&json).ok()).map_or_else(Self::default, Self::upgraded)
     }
@@ -141,6 +194,8 @@ impl Prefs {
     pub fn apply(&mut self, setting: Setting) {
         match setting {
             Setting::Pred(on) => self.show_pred = on,
+            Setting::Flight(on) => self.show_flight = on,
+            Setting::FlightFold(on) => self.flight_folded = on,
             Setting::Mode(mode) => self.tolerance_mode = mode,
             Setting::Rule(rule) => self.charge_rule = rule,
             Setting::Label(field, on) => self.map_labels.set(field, on),
@@ -182,6 +237,8 @@ impl Prefs {
         m.insert("tolerance_angle_deg", format!("{:.2}/{:.2}", self.tolerance_angle.0, self.tolerance_angle.1));
         m.insert("charge_rule", format!("{:?}", self.charge_rule));
         m.insert("show_prediction", self.show_pred.to_string());
+        m.insert("show_flight", self.show_flight.to_string());
+        m.insert("flight_folded", self.flight_folded.to_string());
         m.insert("map_labels", format!("{:?}", self.map_labels));
         m.insert("drag_offset_ms", self.drag_offset_ms.to_string());
         m.insert("panel_moved", (self.panel_gunner_offset.is_some() || self.panel_loader_offset.is_some()).to_string());
@@ -199,6 +256,7 @@ impl Prefs {
         SettingsState {
             centre,
             pred: self.show_pred,
+            flight: self.show_flight,
             mode: self.tolerance_mode,
             angle: self.tolerance_angle,
             impact: self.tolerance_impact,
@@ -264,6 +322,37 @@ mod tests {
         let p: Prefs = serde_json::from_str(r#"{"panel_locked": false, "plan_terrain_open": true}"#).expect("parse");
         assert!(!p.panel_locked && p.plan_terrain_open);
         assert!(p.show_pred && !p.map_labels.any() && p.tolerance_mode == ToleranceMode::Impact);
+    }
+
+    /// A readout fit is kept per display configuration, survives the file, and a fit back at the
+    /// rule's own size forgets the entry.
+    #[test]
+    fn a_card_text_fit_is_remembered_per_configuration() {
+        let mut p = Prefs::default();
+        let full = mtc_vision::layout::UiLayout { width: 2560, height: 1440, dpi: 144 };
+        let other = mtc_vision::layout::UiLayout { width: 2560, height: 1600, dpi: 144 };
+        p.remember_card_text_fit(&full, 1.17);
+        assert_eq!(p.card_text_fit(&full), Some(1.17));
+        assert_eq!(p.card_text_fit(&other), None);
+        p.remember_card_text_fit(&full, 1.0);
+        assert_eq!(p.card_text_fit(&full), None, "the table's own size is not kept");
+    }
+
+    #[test]
+    fn a_readout_fit_is_remembered_per_configuration() {
+        use mtc_vision::aim::ReadoutFit;
+        use mtc_vision::layout::UiLayout;
+        let full = UiLayout { width: 2560, height: 1440, dpi: 96 };
+        let other = UiLayout { width: 2560, height: 1440, dpi: 144 };
+        let mut p = Prefs::default();
+        p.remember_readout_fit(&full, ReadoutFit { factor: 1.275, dy: 3, cost: 17 });
+        let p: Prefs = serde_json::from_str(&serde_json::to_string(&p).expect("write")).expect("parse");
+        let fit = p.readout_fit(&full).expect("remembered");
+        assert!((fit.factor - 1.275).abs() < 1e-6 && fit.dy == 3);
+        assert!(p.readout_fit(&other).is_none());
+        let mut p = p;
+        p.remember_readout_fit(&full, ReadoutFit { factor: 1.0, dy: 0, cost: 5 });
+        assert!(p.readout_fit(&full).is_none() && p.readout_fits.is_empty());
     }
 
     /// A file from before the tolerance by impact was the default (angle mode written in it) takes

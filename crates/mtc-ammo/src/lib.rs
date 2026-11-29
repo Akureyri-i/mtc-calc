@@ -228,7 +228,38 @@ fn as_digits(text: &str) -> String {
 /// "420mm Rockot Launcher" and "420mm Pocket Launcher"; players picked the torpedo by hand there).
 const SCREEN_NAMES: &[(&str, &str)] = &[("420 mm Rocket Launcher", "TT-250 Tank Torpedo")];
 
+/// Lowercase letters the "mm" between a label's calibre and its model is misread as at some sizes
+/// ("152.4 roon2A64", "155 rnnhL62", "2D3nnro2A44", "203itnm 2A44" in the statistics).
+const UNIT_LOOKALIKES: &str = "mnrohit";
+
+/// A label with its unit misread (`UNIT_LOOKALIKES`, two to four of them, between a calibre with a
+/// digit in it and a model starting with a digit or a capital) written with " mm " there; any other
+/// text as it is.
+fn mend_unit(text: &str) -> std::borrow::Cow<'_, str> {
+    let t = text.trim_start();
+    let calibre_len = t.find(|c: char| !(c.is_ascii_digit() || ".ODIl|SBZ".contains(c))).unwrap_or(t.len());
+    let (calibre, rest) = t.split_at(calibre_len);
+    let rest = rest.trim_start();
+    let unit_len = rest.find(|c: char| !UNIT_LOOKALIKES.contains(c)).unwrap_or(rest.len());
+    let (unit, model) = rest.split_at(unit_len);
+    let model = model.trim_start();
+    let mended = calibre.chars().any(|c| c.is_ascii_digit())
+        && (2..=4).contains(&unit.chars().count())
+        && model.chars().next().is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+    if mended { std::borrow::Cow::Owned(format!("{calibre} mm {model}")) } else { std::borrow::Cow::Borrowed(text) }
+}
+
+/// The model a label ends with, without unit letters stuck to its front ("mm2A46M-1"), when it is
+/// at least three glyphs long.
+fn model_token(label: &str) -> Option<String> {
+    let last = mend_unit(label).split_whitespace().last()?.to_owned();
+    let start = last.find(|c: char| !UNIT_LOOKALIKES.contains(c)).unwrap_or(last.len());
+    let model = &last[start..];
+    (model.chars().count() >= 3 && model.chars().next().is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase())).then(|| model.to_owned())
+}
+
 fn calibre_and_model(text: &str) -> Option<(u32, String)> {
+    let text = &*mend_unit(text);
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if let [model, calibre] = tokens.as_slice()
         && let Some(digits) = calibre.strip_suffix("mm")
@@ -239,6 +270,15 @@ fn calibre_and_model(text: &str) -> Option<(u32, String)> {
     }
     let calibre: String = as_digits(text).trim_start().chars().take_while(char::is_ascii_digit).collect();
     let model = tokens.last()?.to_string();
+    // The game cuts a label that does not fit its box with "...": cut right after the calibre
+    // ("152.4 mm...") it names the calibre and no model.
+    if tokens.len() >= 2
+        && !calibre.is_empty()
+        && let Some(cut) = model.strip_suffix("...").or_else(|| model.strip_suffix('…'))
+        && cut.trim_end_matches('.').ends_with("mm")
+    {
+        return Some((calibre.parse().ok()?, String::new()));
+    }
     // The model is the token after "mm" ("227mm M269" has none between).
     if model.ends_with("mm") || calibre.is_empty() {
         return None;
@@ -521,36 +561,156 @@ impl AmmoData {
     /// calibre within one error more than `weapon_for_label` allows compete; the one with the most
     /// cards among its shells wins, then the closest model.
     pub fn weapon_for_label_and_cards(&self, label: &str, cards: &[&str]) -> Option<&str> {
-        let Some((calibre, model)) = calibre_and_model(label) else { return self.named_whole(label) };
+        self.weapon_for_menu(label, cards, cards.len())
+    }
+
+    /// `weapon_for_label_and_cards` with the number of cards the menu shows (`shown`, read names or
+    /// not): weapons the names leave tied are told apart by how many cards each shows, when only
+    /// one of them shows that many.
+    /// Whether any of the card names fits a shell of a weapon the label can name, within the read
+    /// tolerance (a garbled read fits none).
+    pub fn cards_fit_label(&self, label: &str, cards: &[&str]) -> bool {
+        self.label_weapons(label).into_iter().any(|w| {
+            let shells = self.shells(w);
+            cards
+                .iter()
+                .map(|card| card.trim_end_matches(['.', ' ']).trim())
+                .any(|card| shells.iter().any(|s| prefix_distance(&s.name, card) <= allowed_errors(card)))
+        })
+    }
+
+    pub fn weapon_for_menu(&self, label: &str, cards: &[&str], shown: usize) -> Option<&str> {
+        let Some((calibre, model)) = calibre_and_model(label) else { return self.named_whole(label).or_else(|| self.weapon_by_model_alone(label)) };
+        if model.is_empty() {
+            return self.weapon_of_calibre_by_cards(calibre, cards, shown);
+        }
+        if !self.names().any(|(text, _)| calibre_and_model(text).is_some_and(|(c, _)| c == calibre)) {
+            return self.weapon_by_model_alone(label);
+        }
         let allowed = allowed_errors(&model) + 1;
-        let mut scored: Vec<(usize, usize, &str)> = self
+        // Per candidate: the cards that fit its shells within the read tolerance, how far they are
+        // from them in all (the tolerance lets "3OF61" fit the 2A64's 3OF45 too: the closer
+        // weapon is the one), and how far the label's model is.
+        let mut scored: Vec<(usize, usize, usize, &str)> = self
             .names()
             .filter_map(|(text, name)| {
                 let shells = self.shells(name);
                 let (c, m) = calibre_and_model(text)?;
                 let distance = prefix_distance(&m, &model) + m.chars().count().saturating_sub(model.chars().count());
-                let hits = cards
+                let fits: Vec<usize> = cards
                     .iter()
                     .map(|card| card.trim_end_matches(['.', ' ']).trim())
-                    .filter(|card| shells.iter().any(|s| prefix_distance(&s.name, card) <= allowed_errors(card)))
-                    .count();
-                (c == calibre).then_some((hits, distance, name))
+                    .filter_map(|card| shells.iter().map(|s| prefix_distance(&s.name, card)).min().filter(|&d| d <= allowed_errors(card)))
+                    .collect();
+                (c == calibre).then_some((fits.len(), fits.iter().sum(), distance, name))
             })
             .collect();
-        scored.sort_by_key(|&(hits, distance, name)| (name, distance, std::cmp::Reverse(hits)));
-        scored.dedup_by_key(|s| s.2);
+        scored.sort_by_key(|&(hits, near, distance, name)| (name, distance, std::cmp::Reverse(hits), near));
+        scored.dedup_by_key(|s| s.3);
         // Cards that fit another weapon of the calibre and none of a candidate's shells say it is not
         // that weapon: a label misread short fits one by its model's prefix alone ("155 mm L" for
         // "155 mm M284" took the L62 over the M284's own M107 and M110 cards at 100 %, 1366x768).
         // Cards that fit no weapon (shells the data lacks) leave the label to decide.
         let cards_fit = scored.iter().any(|s| s.0 > 0);
-        scored.retain(|&(hits, distance, _)| distance <= allowed && (hits > 0 || !cards_fit));
-        scored.sort_by_key(|&(hits, distance, _)| (std::cmp::Reverse(hits), distance));
+        scored.retain(|&(hits, _, distance, _)| distance <= allowed && (hits > 0 || !cards_fit));
+        scored.sort_by_key(|&(hits, near, distance, _)| (std::cmp::Reverse(hits), near, distance));
+        let key = |s: &(usize, usize, usize, &str)| (s.0, s.1, s.2);
         match scored.as_slice() {
             [] => None,
-            [only] => Some(only.2),
-            [best, next, ..] => ((best.0, best.1) != (next.0, next.1)).then_some(best.2),
+            [only] => Some(only.3),
+            [best, next, ..] if key(best) != key(next) => Some(best.3),
+            [best, ..] => self.single_by_card_count(scored.iter().take_while(|s| key(s) == key(best)).map(|s| s.3), shown),
         }
+    }
+
+    /// The weapon of `calibre` whose shells the cards name most closely, for a label cut to the
+    /// calibre ("152.4 mm..."): the read tolerance lets a card fit a look-alike shell of another
+    /// weapon (`3OF45` and `3OF61`), so the total edit distance decides, every card counting, and
+    /// only a single closest weapon is named.
+    fn weapon_of_calibre_by_cards(&self, calibre: u32, cards: &[&str], shown: usize) -> Option<&str> {
+        let cards: Vec<&str> = cards.iter().map(|c| c.trim_end_matches(['.', ' ']).trim()).filter(|c| !c.is_empty()).collect();
+        if cards.is_empty() {
+            return None;
+        }
+        let mut scored: Vec<(usize, &str)> = Vec::new();
+        for (text, name) in self.names() {
+            if calibre_and_model(text).is_none_or(|(c, _)| c != calibre) || scored.iter().any(|s| s.1 == name) {
+                continue;
+            }
+            let shells = self.shells(name);
+            let total: Option<usize> = cards
+                .iter()
+                .map(|card| shells.iter().map(|s| prefix_distance(&s.name, card)).min().filter(|&d| d <= allowed_errors(card)))
+                .sum();
+            if let Some(total) = total {
+                scored.push((total, name));
+            }
+        }
+        scored.sort_by_key(|s| s.0);
+        match scored.as_slice() {
+            [] => None,
+            [only] => Some(only.1),
+            [best, next, ..] if best.0 < next.0 => Some(best.1),
+            [best, ..] => self.single_by_card_count(scored.iter().take_while(|s| s.0 == best.0).map(|s| s.1), shown),
+        }
+    }
+
+    /// The weapon a label names by its model alone, when its calibre is not read or names no weapon
+    /// ("158 rnrnM185", "mm L62": the calibre misread or cut off at the box's left): the one weapon
+    /// of the data whose model is closest within the read tolerance, the model at least three
+    /// glyphs long ("M2" is a machine gun's and a mortar's), after a misread calibre or unit only:
+    /// what stands before it is digits, their look-alikes and the unit's ("9M120", a missile's
+    /// name, is not a 9 mm M120; "M8 Rockot Launcher" is not the torpedo's "Launcher").
+    fn weapon_by_model_alone(&self, label: &str) -> Option<&str> {
+        let mended = mend_unit(label);
+        let mut tokens: Vec<&str> = mended.split_whitespace().collect();
+        let last = tokens.pop()?;
+        let stuck = last.find(|c: char| !UNIT_LOOKALIKES.contains(c)).unwrap_or(0);
+        let before = tokens.concat() + &last[..stuck];
+        if before.is_empty() || !before.chars().all(|c| c.is_ascii_digit() || ".ODIl|SBZ".contains(c) || UNIT_LOOKALIKES.contains(c)) {
+            return None;
+        }
+        let model = model_token(label)?;
+        let mut scored: Vec<(usize, &str)> = self
+            .names()
+            .filter_map(|(text, name)| {
+                let (_, m) = calibre_and_model(text)?;
+                let distance = prefix_distance(&m, &model) + m.chars().count().saturating_sub(model.chars().count());
+                (distance <= allowed_errors(&model)).then_some((distance, name))
+            })
+            .collect();
+        scored.sort_unstable();
+        scored.dedup_by_key(|s| s.1);
+        match scored.as_slice() {
+            [] => None,
+            [only] => Some(only.1),
+            [best, next, ..] => (best.0 < next.0).then_some(best.1),
+        }
+    }
+
+    /// The cards a weapon's menu shows, as the data lists its shells: one per shell name without
+    /// its charge and kind ("M107 VT" apart from "M107"; the smoke and the top-attack DM702A1
+    /// apart). A mortar shows each charge as a card of its own and is counted short, so the count
+    /// only breaks ties, never rules a weapon out.
+    fn card_count(&self, weapon: &str) -> usize {
+        let mut seen: Vec<(String, &str)> = Vec::new();
+        for shell in self.shells(weapon) {
+            let key = (shell.base_name(), shell.kind.as_str());
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        seen.len()
+    }
+
+    /// Of weapons the names leave tied, the only one showing `shown` cards.
+    fn single_by_card_count<'a>(&self, tied: impl Iterator<Item = &'a str>, shown: usize) -> Option<&'a str> {
+        if shown == 0 {
+            return None;
+        }
+        let mut fitting = tied.filter(|weapon| self.card_count(weapon) == shown);
+        let first = fitting.next()?;
+        fitting.next().is_none().then_some(first)
     }
 
     /// The weapon a label without a calibre names: one of the weapons the data names without a
@@ -578,7 +738,8 @@ impl AmmoData {
     /// `weapon_for_label` allows (a conversion's weapon is a letter apart from the original's).
     pub fn label_weapons(&self, label: &str) -> Vec<&str> {
         let Some((calibre, model)) = calibre_and_model(label) else { return self.named_whole(label).into_iter().collect() };
-        let allowed = allowed_errors(&model) + 1;
+        // Cut to the calibre alone: every weapon of it.
+        let allowed = if model.is_empty() { usize::MAX } else { allowed_errors(&model) + 1 };
         let mut out: Vec<&str> = self
             .names()
             .filter(|(text, _)| {
@@ -929,6 +1090,76 @@ mod tests {
         assert!(!cut_off_label("00171ffY5k??????", "152.4 mm 2A64"));
     }
 
+    /// Labels as read at sizes where the unit or the calibre comes out wrong (from the statistics):
+    /// the unit's look-alike letters taken for "mm", a calibre misread or cut off left to the model
+    /// alone when it is the data's only one.
+    #[test]
+    fn misread_units_and_calibres() {
+        let shell = r#"[{"name":"X","type":"HE","velocity":300,"ballistics":{"gravity":9.81,"lifetime":45}}]"#;
+        let names = ["152mm 2A64", "152mm 2A64M", "155mm M185", "155mm M284", "155mm L62", "203mm 2A44", "12.7mm M2", "60mm M2", "125mm 2A46M-1", "7.2 in T37", "120mm M120", "9M120 Ataka"];
+        let json = format!(r#"{{"data":{{"game":{{"data":{{{}}}}}}}}}"#, names.iter().map(|n| format!(r#""{n}":{shell}"#)).collect::<Vec<_>>().join(","));
+        let d = AmmoData::from_json(&json).expect("json");
+        let w = |label: &str| d.weapon_for_menu(label, &[], 0);
+        for (label, weapon) in [
+            ("152.4 roon2A64", "152mm 2A64"),
+            ("152.4 onrn2A64", "152mm 2A64"),
+            ("152.4 onon2A64", "152mm 2A64"),
+            ("152.4 roro2A64", "152mm 2A64"),
+            ("155 rnrnM185", "155mm M185"),
+            ("155nnmM185", "155mm M185"),
+            ("155 rnnhL62", "155mm L62"),
+            ("155 rnnnL62", "155mm L62"),
+            ("2D3nnro2A44", "203mm 2A44"),
+            ("203itnm 2A44", "203mm 2A44"),
+            ("158 rnrnM185", "155mm M185"),
+            ("1nm L62", "155mm L62"),
+            ("mm L62", "155mm L62"),
+            ("im M185", "155mm M185"),
+            ("155 mm M284", "155mm M284"),
+            ("7.2 in T37", "7.2 in T37"),
+        ] {
+            assert_eq!(w(label), Some(weapon), "{label}");
+        }
+        for label in ["9M120", ".50 Cal M2", "xk .", "60 mm M2 X", "152.4 mm...", "M8 Rockot Launcher", "Orn0ane Mcirtar"] {
+            assert_ne!(w(label), Some("155mm M185"), "{label}");
+        }
+        assert_eq!(w(".50 Cal M2"), None, "M2 is two weapons'");
+        assert_eq!(w("9M120"), None, "not the 120 mm mortar");
+        assert_eq!(w("xk ."), None);
+    }
+
+    /// Cards cut too short to tell the 152 mm weapons' HE shells apart: the number of cards decides
+    /// when only one weapon shows that many; a mortar showing each charge as a card is not ruled
+    /// out by its count.
+    #[test]
+    fn the_card_count_breaks_a_tie_of_names() {
+        let shell = |name: &str, kind: &str| format!(r#"{{"name":"{name}","type":"{kind}","velocity":300,"ballistics":{{"gravity":9.81,"lifetime":45}}}}"#);
+        let weapon = |name: &str, shells: &[(&str, &str)]| {
+            let list: Vec<String> = shells.iter().flat_map(|&(n, k)| ["Low", "Medium", "High"].map(|c| shell(&format!("{n} {c} Charge"), k))).collect();
+            format!(r#""{name}":[{}]"#, list.join(","))
+        };
+        let json = format!(
+            r#"{{"data":{{"game":{{"data":{{{},{},{},{}}}}}}}}}"#,
+            weapon("152mm 2A64", &[("3OF45", "HE"), ("3OF45 Proxy", "PROXIMITY FUZE")]),
+            weapon("152mm 2A64M", &[("3OF61", "HE"), ("3OF61 Proxy", "PROXIMITY FUZE"), ("3VO28", "CLUSTER")]),
+            weapon("152mm M-69", &[("3BK20", "HEAT-FS"), ("3BM16", "APFSDS"), ("3OF31", "HE")]),
+            weapon("60mm M2", &[("M49A2", "HE")]),
+        );
+        let d = AmmoData::from_json(&json).expect("json");
+        assert_eq!(d.card_count("152mm 2A64"), 2);
+        assert_eq!(d.card_count("152mm 2A64M"), 3);
+        assert_eq!(d.weapon_for_menu("152.4 mm...", &["3OF...", "3OF..."], 2), Some("152mm 2A64"));
+        assert_eq!(d.weapon_for_menu("152.4 mm...", &["3OF...", "3OF..."], 3), None, "two weapons show three cards");
+        assert_eq!(d.weapon_for_menu("152.4 mm...", &["3OF..."], 2), Some("152mm 2A64"), "a card not read still counts");
+        assert_eq!(d.weapon_for_menu("152.4 mm...", &["3OF45", "3OF45 Proxy"], 3), Some("152mm 2A64"), "names decide before the count");
+        assert_eq!(d.weapon_for_menu("60 mm M2", &["M49A2 Low Charge", "M49A2 Medium Charge", "M49A2 High Charge"], 3), Some("60mm M2"));
+        // A garbled card (the menu fading in) fits no shell of the label's weapons; real ones do.
+        assert!(!d.cards_fit_label("152.4 mm 2A64", &["IIlllll?"]));
+        assert!(!d.cards_fit_label("152.4 mm 2A64", &["ur1i?d1r?????"]));
+        assert!(d.cards_fit_label("152.4 mm 2A64", &["3VO28", "3OF61"]));
+        assert!(d.cards_fit_label("152.4 mm 2A64", &["3OF4..."]));
+    }
+
     #[test]
     fn cards_tell_a_converted_weapon_apart() {
         let d = AmmoData::from_json(
@@ -941,9 +1172,24 @@ mod tests {
         )
         .expect("json");
         assert_eq!(d.weapon_for_label_and_cards("152.4 mm 2A64", &["3vO28", "3OF61"]), Some("152mm 2A64M"));
+        // One card read: "3OF61" fits the 2A64's 3OF45 within the tolerance too; the 2A64M's own
+        // is closer (a 2S33 flipped to the 2A64 and back in a live game).
+        assert_eq!(d.weapon_for_label_and_cards("152.4 mm 2A64", &["3OF61"]), Some("152mm 2A64M"));
+        assert_eq!(d.weapon_for_label_and_cards("152.4 mm 2A64", &["3OF45"]), Some("152mm 2A64"));
         assert_eq!(d.weapon_for_label_and_cards("152.4 mm 2A64", &["3OF45 Proxy", "3OF45"]), Some("152mm 2A64"));
         assert_eq!(d.weapon_for_label_and_cards("152.4 mm 2A64", &[]), Some("152mm 2A64"));
         assert_eq!(d.weapon_for_label_and_cards("152.4 mm 2A64M", &[]), Some("152mm 2A64M"));
+        // Cut to the calibre ("152.4 mm..." with the text size raised): the cards alone decide,
+        // and without cards nothing is named.
+        assert_eq!(d.weapon_for_label_and_cards("152.4 mm...", &["3OF45 Proxy", "3OF45"]), Some("152mm 2A64"));
+        assert_eq!(d.weapon_for_label_and_cards("152.4 mm...", &["3VO28"]), Some("152mm 2A64M"));
+        // Both cards also fit the other weapon's 3OF61 within the read tolerance: the closer one wins.
+        assert_eq!(d.weapon_for_label_and_cards("152.4 mm...", &["3OF45...", "3OF45"]), Some("152mm 2A64"));
+        assert_eq!(d.weapon_for_label_and_cards("152.4 mm...", &[]), None);
+        assert_eq!(d.weapon_for_label("152.4 mm..."), None);
+        assert_eq!(d.label_weapons("152.4 mm..."), vec!["152mm 2A64", "152mm 2A64M"], "the cards are compared with both");
+        // Still the weapon in use when it was named in full before.
+        assert!(cut_off_label("152.4 mm...", "152.4 mm 2A64"));
     }
 
     #[test]

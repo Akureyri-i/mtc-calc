@@ -67,6 +67,7 @@ MTC Calculator is an artillery calculator for [Multicrew Tank Combat](https://ww
 
 - Recognises the current map and your gun position; open the full map once and it is set.
 - Shows the predicted landing point on the map and detects where each shell actually lands.
+- After each shot, a panel under the minimap shows the shell flying along its path over the terrain with the seconds until it lands, then how far from the predicted point it came down. It can be turned off in the settings.
 - If the shell, charge or gun is recognised wrongly or not at all, click the SHELL or CHARGE row on the panel and choose it yourself. The choice stays with that ammo slot; choose Auto to go back to what is recognised.
 - In a squad with several members placing markers, the top of the plan panel shows the number of markers per letter; click a letter to follow those markers, or click any member's marker on the full map to select it.
 - Works on a private server's debug map: turn on "Private server debug map" in the settings.
@@ -135,7 +136,7 @@ If shots still land far off after these checks, please create a problem report a
 <details>
 <summary><b>How do I turn on the shell flight shown in the promotional video?</b></summary>
 <br>
-The shell flight in the video was made separately; the calculator does not show it. The plan panel and gunner panel show each target's flight time.
+It shows on its own: after each shot, while the full map is closed, the flight panel under the minimap shows the shell flying along its path over the terrain and the seconds until it lands. It is turned on or off in the settings with *Shell flight panel*.
 </details>
 
 <details>
@@ -147,12 +148,12 @@ Windows shows this for programs that are not signed with a paid certificate, and
 <details>
 <summary><b>How do I report a problem?</b></summary>
 <br>
-Open the settings (the gear on the panel), click <i>Create report</i> in the Problem report row, and attach the selected zip file to a GitHub issue. If the panel does not appear, right-click the calculator's icon in the notification area and choose <i>Create problem report</i>. If the problem is something you can see, tick <i>Screenshots</i>: the report then includes the parts of the screen the calculator reads and pictures from recent moments it failed to recognise something; player names in the seat menu are blacked out.
+Open the settings (the gear on the panel), click <i>Create report</i> in the Problem report row, and attach the selected zip file to a GitHub issue. If the panel does not appear, right-click the calculator's icon in the notification area and choose <i>Create problem report</i>, or <i>Create problem report with screenshots</i> if the problem is something you can see. From the settings, tick <i>Screenshots</i> for the same. With screenshots the report includes the parts of the screen the calculator reads and pictures from recent moments it failed to recognise something; player names in the seat menu are blacked out.
 </details>
 
 ## Known issues
 
-- On desert maps (Dustbowl II) the gunner panel and aim strip can flicker: the angle readout over bright sand is sometimes not recognised. If it happens to you, please create a problem report with *Screenshots* ticked.
+- On desert maps (Dustbowl II) the angle readout over bright sand is sometimes not recognised; the gunner panel then keeps the last angles in grey. If it happens often, please create a problem report with *Screenshots* ticked.
 - Some shells land 100–250 m from the predicted point although they were fired at the solution. The cause is not known yet; a problem report and a screen recording of the landing help.
 - Trees and small houses are only marked as MAY HIT; flat shots with a low charge can hit them.
 - Target marks jitter a little while you drag the full map.

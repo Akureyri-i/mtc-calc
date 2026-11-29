@@ -37,7 +37,7 @@ use crate::window;
 /// Window size at 150 % display scaling (physical pixels; `SettingsState::scale` times this on
 /// screen).
 pub const WIDTH: i32 = 880;
-const HEIGHT: i32 = 1044;
+const HEIGHT: i32 = 1100;
 const PAD: f32 = 32.0;
 const HEADER_H: f32 = 64.0;
 /// A section's caption, with the space above it.
@@ -145,6 +145,10 @@ pub enum Stepper {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Setting {
     Pred(bool),
+    /// The flight panel under the minimap.
+    Flight(bool),
+    /// The flight panel's cards folded to their text rows (its own button, not this window).
+    FlightFold(bool),
     Mode(ToleranceMode),
     /// One step down (−1) or up (+1).
     Step(Stepper, i32),
@@ -165,6 +169,8 @@ pub struct SettingsState {
     /// Screen position of the game window's client centre: the window shows centred on it.
     pub centre: (i32, i32),
     pub pred: bool,
+    /// The flight panel under the minimap is shown.
+    pub flight: bool,
     pub mode: ToleranceMode,
     /// Elevation and azimuth tolerance by angle (°).
     pub angle: (f64, f64),
@@ -641,6 +647,10 @@ impl SettingsWindow {
         rule(&self.surface, y);
         self.named(y, SHORT_ROW_H, t("settings.pred"), None, right - 240.0);
         self.cells(right - 240.0, y + SHORT_ROW_H / 2.0, 120.0, &[(t("settings.show"), state.pred, PanelAction::Set(Setting::Pred(true))), (t("settings.hide"), !state.pred, PanelAction::Set(Setting::Pred(false)))], false)?;
+        y += SHORT_ROW_H;
+        rule(&self.surface, y);
+        self.named(y, SHORT_ROW_H, t("settings.flight"), None, right - 240.0);
+        self.cells(right - 240.0, y + SHORT_ROW_H / 2.0, 120.0, &[(t("settings.show"), state.flight, PanelAction::Set(Setting::Flight(true))), (t("settings.hide"), !state.flight, PanelAction::Set(Setting::Flight(false)))], false)?;
         y += SHORT_ROW_H;
         rule(&self.surface, y);
         self.named(y, SHORT_ROW_H, t("settings.labels"), None, right);

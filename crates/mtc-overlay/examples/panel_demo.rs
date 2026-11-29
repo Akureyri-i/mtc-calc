@@ -62,7 +62,7 @@ fn main() {
             AimRow { axis: Axis::Elevation, current: 12.34, target: 12.98, tolerance: 0.05, label_y, value_y: 1285, beyond_reach: false },
             AimRow { axis: Axis::Azimuth, current: 297.80, target: 297.77, tolerance: 0.05, label_y: 1317, value_y: 1341, beyond_reach: false },
         ],
-        mirror: false,
+        mirror: false, lost: false, stale: false,
         scale: 1.0,
     }));
     let started = Instant::now();

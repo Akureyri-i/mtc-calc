@@ -1278,8 +1278,10 @@ impl AimReader {
         let area = Area::from_view(view, x0, ay, (x1 - x0) as usize, ah as usize);
         let az = self.az_score(&area, self.centre(c), c.y as f32);
         let shadow = self.last_corrected.then(|| self.corrected(&area));
-        if az >= AZ_MIN
-            && let Some(r) = self.decode_at(&area, shadow.as_ref(), client_origin.1, c)
+        // At the last place the digits are read whatever the "Azimuth" label scores: on bright
+        // sand the small grey label washes out while the white digits still read. The decode's
+        // own checks keep wrong readings out.
+        if let Some(r) = self.decode_at(&area, shadow.as_ref(), client_origin.1, c)
         {
             return Some(AimResult::Read(r));
         }
@@ -1334,7 +1336,7 @@ impl AimReader {
                 if let Some(r) = self.decode_at(&area, Some(&shadow), oy, c) {
                     self.last = Some(c);
                     self.last_corrected = true;
-                    return AimResult::Read(r);
+                        return AimResult::Read(r);
                 }
             }
         }

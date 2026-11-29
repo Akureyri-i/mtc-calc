@@ -40,6 +40,12 @@ const SEARCH_ELSEWHERE: i32 = 4;
 /// screen.
 const PING_SEARCH_X_ELSEWHERE: i32 = 16;
 const PING_MIN_SCORE: f32 = 0.5;
+/// Rows (at the HUD scale) above and below its rule the Ping icon is looked for along the band
+/// under the full map (`CueReader::find_ping`).
+const PING_BAND_ROWS: f64 = 8.0;
+/// Steps the band is searched at before refining around its best peaks, and how many peaks.
+const PING_BAND_STEP: i32 = 2;
+const BAND_PEAKS: usize = 4;
 const M_KEY_MIN_SCORE: f32 = 0.5;
 /// Off the reference the M is text drawn at the configuration's stepped size: on recorded gameplay
 /// the box scored 0.547-0.99 on 1686 minimap frames and at most 0.34 elsewhere; midway.
@@ -256,33 +262,70 @@ impl CueTemplate {
     /// Development: the best masked NCC within ±`radius` px of the nominal position and its
     /// offset from it, over windows with the usual spread floor.
     fn best_within(&self, views: &[FrameView], client_origin: (i32, i32), radius: i32) -> (f32, i32, i32) {
-        let (x, y) = (self.x + client_origin.0 - radius, self.y + client_origin.1 - radius);
-        let Some(view) = views.iter().find(|v| v.covers(x, y, self.width + 2 * radius, self.height + 2 * radius)) else {
+        self.best_over(views, client_origin, (-radius, radius), (-radius, radius), 1)
+    }
+
+    /// The best masked NCC over offsets `xs` × `ys` (inclusive) from the nominal position and that
+    /// offset, over windows with the usual spread floor: every `step` px, then every px around
+    /// the best.
+    fn best_over(&self, views: &[FrameView], client_origin: (i32, i32), xs: (i32, i32), ys: (i32, i32), step: i32) -> (f32, i32, i32) {
+        let (x, y) = (self.x + client_origin.0 + xs.0, self.y + client_origin.1 + ys.0);
+        let Some(view) = views.iter().find(|v| v.covers(x, y, self.width + xs.1 - xs.0, self.height + ys.1 - ys.0)) else {
             return (0.0, 0, 0);
         };
         let n = self.points.len() as f32;
         let min_var = ((MIN_SPREAD_SHARE * self.spread()).powi(2) * n).max(1.0);
-        let mut best = (f32::MIN, 0, 0);
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                let (ox, oy) = (self.x + client_origin.0 + dx, self.y + client_origin.1 + dy);
-                let (mut sum, mut sum_sq, mut cross) = (0.0f32, 0.0f32, 0.0f32);
-                for &(px, py, t) in &self.points {
-                    let v = view.luma(ox + px, oy + py);
-                    sum += v;
-                    sum_sq += v * v;
-                    cross += v * t;
+        let at = |dx: i32, dy: i32| -> Option<f32> {
+            let (ox, oy) = (self.x + client_origin.0 + dx, self.y + client_origin.1 + dy);
+            let (mut sum, mut sum_sq, mut cross) = (0.0f32, 0.0f32, 0.0f32);
+            for &(px, py, t) in &self.points {
+                let v = view.luma(ox + px, oy + py);
+                sum += v;
+                sum_sq += v * v;
+                cross += v * t;
+            }
+            let var = sum_sq - sum * sum / n;
+            (var > min_var).then(|| cross / (var.sqrt() * self.norm))
+        };
+        let step = step.max(1);
+        let mut coarse: Vec<(f32, i32, i32)> = Vec::new();
+        for dy in (ys.0..=ys.1).step_by(step as usize) {
+            for dx in (xs.0..=xs.1).step_by(step as usize) {
+                if let Some(score) = at(dx, dy) {
+                    coarse.push((score, dx, dy));
                 }
-                let var = sum_sq - sum * sum / n;
-                if var > min_var {
-                    let score = cross / (var.sqrt() * self.norm);
-                    if score > best.0 {
+            }
+        }
+        if step == 1 {
+            return coarse.into_iter().fold((f32::MIN, 0, 0), |b, c| if c.0 > b.0 { c } else { b });
+        }
+        // The best few peaks a template's width apart, each refined: a coarse grid can miss the
+        // icon's own peak and land on a look-alike (the other mouse icon in the hint row).
+        coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut peaks: Vec<(f32, i32, i32)> = Vec::new();
+        for c in coarse {
+            if peaks.iter().all(|p| (p.1 - c.1).abs() >= self.width) {
+                peaks.push(c);
+                if peaks.len() == BAND_PEAKS {
+                    break;
+                }
+            }
+        }
+        let mut best = (f32::MIN, 0, 0);
+        for (_, bx, by) in peaks {
+            for dy in (by - step + 1).max(ys.0)..=(by + step - 1).min(ys.1) {
+                for dx in (bx - step + 1).max(xs.0)..=(bx + step - 1).min(xs.1) {
+                    if let Some(score) = at(dx, dy).filter(|&s| s > best.0) {
                         best = (score, dx, dy);
                     }
                 }
             }
         }
         best
+    }
+
+    fn moved(&self, (dx, dy): (i32, i32)) -> Self {
+        Self { x: self.x + dx, y: self.y + dy, ..self.clone() }
     }
 }
 
@@ -358,6 +401,11 @@ impl HintBoxes {
         }
     }
 
+    fn moved(&self, (dx, dy): (i32, i32)) -> Self {
+        let m = |(x, y, w, h): (i32, i32, i32, i32)| (x + dx, y + dy, w, h);
+        Self { ping_word: m(self.ping_word), text: m(self.text), ground: self.ground.map(m), ..*self }
+    }
+
     /// Whether the hint text is translucent, `None` when the frame cannot tell.
     fn dimmed(&self, views: &[FrameView], client_origin: (i32, i32)) -> Option<bool> {
         let lumas = |(x, y, w, h): (i32, i32, i32, i32)| -> Option<Vec<f32>> {
@@ -411,6 +459,12 @@ pub struct CueReader {
     hint_add: CueTemplate,
     hint_remove: CueTemplate,
     hint_boxes: HintBoxes,
+    /// How far the hint row was found off its rule on screen (`set_hint_shift`), applied to the
+    /// Ping icon, the marker hints and the brightness boxes.
+    hint_shift: (i32, i32),
+    /// The band under the full map the Ping icon is looked for along (`find_ping`): client x from
+    /// and to, and rows above and below the rule; `None` on the reference.
+    ping_band: Option<(i32, i32, i32)>,
     /// Scope surround probes (client px): the column, its first and last row, the step.
     probe_x: i32,
     probe_rows: (i32, i32, i32),
@@ -439,6 +493,8 @@ impl CueReader {
             hint_add: CueTemplate::from(file.hint_add),
             hint_remove: CueTemplate::from(file.hint_remove),
             hint_boxes,
+            hint_shift: (0, 0),
+            ping_band: None,
             probe_x: SCOPE_PROBE_X,
             probe_rows: (SCOPE_PROBE_Y.0, SCOPE_PROBE_Y.1, SCOPE_PROBE_STEP),
             scope_row: scope_map_row((c.x, c.y, c.size)),
@@ -488,6 +544,9 @@ impl CueReader {
         let samples = (SCOPE_PROBE_Y.1 - SCOPE_PROBE_Y.0) / SCOPE_PROBE_STEP;
         let share = f64::from(SCOPE_PROBE_X) / (1280.0 - 667.0);
         let hint_boxes = HintBoxes::at((ping.x, ping.y), (hint_add.x, hint_add.y), s);
+        // The band: under the full map from its left edge to its right, a few px above and below.
+        let rows = (PING_BAND_ROWS * s).round() as i32;
+        let ping_band = Some((fl.round() as i32, right.round() as i32, rows));
         Self {
             ping,
             ping_overflow: None,
@@ -497,6 +556,8 @@ impl CueReader {
             hint_add,
             hint_remove,
             hint_boxes,
+            hint_shift: (0, 0),
+            ping_band,
             probe_x: (share * (w / 2.0 - h / 2.0)).round() as i32,
             probe_rows: (first, last, ((last - first) / samples).max(1)),
             scope_row: scope_map_row(placement.map_container(MapView::Scope)),
@@ -521,6 +582,64 @@ impl CueReader {
             pushed.search_x = OVERFLOW_SEARCH_X;
             pushed
         });
+    }
+
+    /// Moves the hint row (the Ping icon, the marker hints and the boxes the hint's brightness is
+    /// measured in) by `shift` px from where the rules put it: where `find_ping` found the icon on
+    /// this client. The rules put it a fixed way right of the full map's right edge, which does
+    /// not hold on every client (a 2560 x 1440 screen at 100 % draws it 160 px further left).
+    pub fn set_hint_shift(&mut self, shift: (i32, i32)) {
+        let d = (shift.0 - self.hint_shift.0, shift.1 - self.hint_shift.1);
+        if d == (0, 0) {
+            return;
+        }
+        self.ping = self.ping.moved(d);
+        self.ping_overflow = self.ping_overflow.as_ref().map(|t| t.moved(d));
+        self.hint_add = self.hint_add.moved(d);
+        self.hint_remove = self.hint_remove.moved(d);
+        self.hint_boxes = self.hint_boxes.moved(d);
+        self.hint_shift = shift;
+    }
+
+    pub fn hint_shift(&self) -> (i32, i32) {
+        self.hint_shift
+    }
+
+    /// The frame rectangle under the full map the Ping icon is looked for along (`find_ping`),
+    /// for region read-back; `None` on the reference (its row was measured there).
+    pub fn ping_band(&self, client_origin: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        let (left, right, rows) = self.ping_band?;
+        let top = self.ping.y - self.hint_shift.1 - rows;
+        Some((left + client_origin.0, top + client_origin.1, right - left, self.ping.height + 2 * rows))
+    }
+
+    /// Offsets from `t`'s rule place that keep it inside the band.
+    fn band_offsets(&self, t: &CueTemplate) -> Option<((i32, i32), (i32, i32))> {
+        let (left, right, rows) = self.ping_band?;
+        let x = t.x - self.hint_shift.0;
+        Some(((left - x, right - x - t.width), (-rows, rows)))
+    }
+
+    /// The Ping icon looked for along the whole band under the full map: its best score there and
+    /// where, as a hint row shift (`set_hint_shift`). `None` on the reference.
+    pub fn find_ping(&self, views: &[FrameView], client_origin: (i32, i32)) -> Option<(f32, (i32, i32))> {
+        let (xs, ys) = self.band_offsets(&self.ping)?;
+        let rule = self.ping.moved((-self.hint_shift.0, -self.hint_shift.1));
+        let (score, dx, dy) = rule.best_over(views, client_origin, xs, ys, PING_BAND_STEP);
+        Some((score, (dx, dy)))
+    }
+
+    /// Development: the marker hints' scores where they are read ("Add marker", "Remove marker").
+    pub fn hint_scores(&self, views: &[FrameView], client_origin: (i32, i32)) -> (f32, f32) {
+        (self.hint_add.score(views, client_origin), self.hint_remove.score(views, client_origin))
+    }
+
+    /// Development: the marker hints' best scores along the band and their offsets from where the
+    /// rules put them.
+    pub fn hint_offsets(&self, views: &[FrameView], client_origin: (i32, i32)) -> Option<[(f32, i32, i32); 2]> {
+        let back = (-self.hint_shift.0, -self.hint_shift.1);
+        let (a, r) = (self.band_offsets(&self.hint_add)?, self.band_offsets(&self.hint_remove)?);
+        Some([self.hint_add.moved(back).best_over(views, client_origin, a.0, a.1, 1), self.hint_remove.moved(back).best_over(views, client_origin, r.0, r.1, 1)])
     }
 
     /// Frame rectangles the cues read, for region read-back: the V1 hint row (Ping icon and
@@ -670,6 +789,22 @@ mod tests {
         assert!(dark(&larger) > dark(&asset) * 5 / 4, "{} vs {}", dark(&larger), dark(&asset));
         let w = asset.width as usize;
         assert!((0..w).all(|x| larger.gray[x] == asset.gray[x] && larger.gray[w * (w - 1) + x] == asset.gray[w * (w - 1) + x]));
+    }
+
+    /// Moving the hint row moves where the Ping icon is read and the band it is looked along
+    /// stays put; moving it back restores the rule's place.
+    #[test]
+    fn the_hint_row_moves_as_a_whole() {
+        let layout = crate::layout::UiLayout { width: 2560, height: 1440, dpi: 96 };
+        let mut cues = CueReader::with_layout(&layout);
+        let (ping, band) = (cues.regions((0, 0))[0], cues.ping_band((0, 0)).expect("band off the reference"));
+        cues.set_hint_shift((-168, -1));
+        let (moved, band_after) = (cues.regions((0, 0))[0], cues.ping_band((0, 0)).expect("band"));
+        assert_eq!((moved.0, moved.1), (ping.0 - 168, ping.1 - 1));
+        assert_eq!(band, band_after);
+        cues.set_hint_shift((0, 0));
+        assert_eq!(cues.regions((0, 0))[0], ping);
+        assert!(CueReader::new().ping_band((0, 0)).is_none(), "the reference's row was measured");
     }
 
     /// In the sight M opens the scope map: a Ping score there neither shows V1 nor hides V2.

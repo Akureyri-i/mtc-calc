@@ -2,7 +2,7 @@
 //!
 //! Statistics, sent only when the player has agreed: a line per shot and one record per run.
 //! They hold plain numbers only: no screenshots, no player names, no key presses, no file paths,
-//! and the day is the only time. Each kind of record carries its own random id made at start, so
+//! and the only times are the day and, per shot, the seconds since start. Each kind of record carries its own random id made at start, so
 //! the two kinds cannot be joined and no run can be joined to another. The records wait in a file
 //! (`pending.jsonl`) that a sender thread posts every `SEND_EVERY` and at exit, and that "View
 //! data" opens; nothing is written while the player has not agreed.
@@ -18,13 +18,17 @@ use serde::Serialize;
 
 /// Bumped when what is collected grows, so the startup question comes back for players who
 /// agreed to an earlier version.
-pub const RECORD_VERSION: u32 = 3;
+pub const RECORD_VERSION: u32 = 4;
 /// Where the statistics go: the receiver on our own domain (`tools/diag/worker.js`; workers.dev
 /// is blocked in mainland China). `MTC_DIAG_URL` overrides it, for a local test receiver.
 const ENDPOINT: Option<&str> = Some("https://stats.mtc-calc.dev/");
 pub const SEND_EVERY: Duration = Duration::from_secs(600);
 /// The waiting file is kept under this size (the oldest lines go).
 const PENDING_MAX_BYTES: u64 = 1 << 20;
+/// One post stays within what the receiver takes (`tools/diag/worker.js`: 256 KB, 500 lines); the
+/// waiting lines go in as many posts as they need.
+const POST_MAX_BYTES: usize = 200 * 1024;
+const POST_MAX_LINES: usize = 400;
 
 /// The folder of the waiting statistics and of problem reports.
 pub fn dir() -> Option<PathBuf> {
@@ -75,14 +79,17 @@ pub struct ShotRecord {
     pub across_m: Option<f64>,
     pub late_s: Option<f64>,
     /// "screen": confirmed on screen; "backfill": a press the screen did not confirm, joined to
-    /// its X afterwards.
+    /// its X afterwards; "press": such a press with a weapon fired from a pod or belt that no X
+    /// joined (a round whose X went unseen, or a press that fired nothing).
     pub recorded: &'static str,
     /// "x": its X seen; "x_far": an X off the prediction near its line of fire (`x`, `along_m`
     /// and the rest from it); "no_x"; "no_x_under_icon": predicted under an objective icon;
     /// "no_prediction".
     pub outcome: &'static str,
-    /// The shot's number in this run.
+    /// The record's number in this run (in the order shots settle, not as fired).
     pub n: u32,
+    /// When it was fired: seconds since the calculator started.
+    pub fired_s: f64,
     /// How far the readout moved over the 2 s before the shot (degrees).
     pub elevation_moved: Option<f64>,
     pub azimuth_moved: Option<f64>,
@@ -105,7 +112,9 @@ pub struct ShotRecord {
 
 /// A pick the player made by hand in the shell list: what ("shell", "charge", "gun"), the gun, the
 /// slot (1-based), the pick (`None`: back to what is read), what was read and the slot's card text
-/// (for a gun: the weapon label read).
+/// (for a gun: the weapon label read); the seat the loading UI showed then ("gunner", "loader")
+/// and where the shell read came from ("card": its card's name, "data": the only shell flying so
+/// at the charge, "bar": the ammo bar's icon, as with a teammate loading).
 #[derive(Clone, Debug, Serialize)]
 pub struct ManualPick {
     pub what: &'static str,
@@ -114,6 +123,8 @@ pub struct ManualPick {
     pub picked: Option<String>,
     pub read: Option<String>,
     pub card: Option<String>,
+    pub seat: Option<&'static str>,
+    pub source: Option<&'static str>,
 }
 
 /// Picks by hand kept per run record.
@@ -150,6 +161,18 @@ pub struct ConfigRecord {
     /// The angle readout's text scale found on screen (times the rule's), its value-line offset (px)
     /// and the decode's cost, when the rule read it poorly.
     pub readout_fit: Option<[f64; 3]>,
+    /// The loading cards' text size found on screen (times the configuration's table size), when
+    /// not the table's.
+    pub card_text: Option<f64>,
+    /// The whole picture found off where the window geometry puts the client (px), the bottom group
+    /// off its rule (rows at the reference geometry) and the full map's hint row off its rule (px),
+    /// when they were.
+    pub picture_offset: Option<[i32; 2]>,
+    pub bottom_shift: Option<i32>,
+    pub hint_shift: Option<[i32; 2]>,
+    /// Elements that should have shown and were not found for a while (`missing::MissingWatch`):
+    /// how many times, by element.
+    pub missing: BTreeMap<&'static str, u32>,
 }
 
 /// Counted over the run.
@@ -206,6 +229,10 @@ pub struct RunRecord {
     pub manual_picks: Vec<ManualPick>,
     pub settings: BTreeMap<&'static str, String>,
     pub panics: u32,
+    /// The map data is carried inside the program (the build with the `bundle` feature).
+    pub bundled_maps: bool,
+    /// What the map data downloads did (`mtc_maps::DownloadSummary`).
+    pub downloads: mtc_maps::DownloadSummary,
 }
 
 static PANICS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -227,6 +254,16 @@ pub enum Event {
     Countdown((i32, i32, i32, i32)),
     /// The readout's text scale (times the rule's), value-line offset and decode cost found on screen.
     ReadoutFit(f32, i32, u32),
+    /// The cards' text size settled on at this configuration (times the table size).
+    CardText(f32),
+    /// The picture found off the window geometry (px).
+    PictureOffset((i32, i32)),
+    /// The bottom group found off its rule (rows, reference geometry).
+    BottomShift(i32),
+    /// The full map's hint row found off its rule (px).
+    HintShift((i32, i32)),
+    /// An element that should show not found for a while (its name).
+    Missing(&'static str),
     ManualPick(ManualPick),
 }
 
@@ -327,11 +364,12 @@ impl Diag {
                 Event::SeatRead(own) => self.seat_read(own),
                 Event::Container(full, diff) => self.container_found(full, diff),
                 Event::Countdown(interior) => self.countdown_found(interior),
-                Event::ReadoutFit(factor, dy, cost) => {
-                    if let Some(i) = self.counts.current_config {
-                        self.counts.configs[i].readout_fit = Some([f64::from(factor), f64::from(dy), f64::from(cost)]);
-                    }
-                }
+                Event::ReadoutFit(factor, dy, cost) => self.with_config(|c| c.readout_fit = Some([f64::from(factor), f64::from(dy), f64::from(cost)])),
+                Event::CardText(factor) => self.with_config(|c| c.card_text = Some((f64::from(factor) * 100.0).round() / 100.0)),
+                Event::PictureOffset(o) => self.with_config(|c| c.picture_offset = Some([o.0, o.1])),
+                Event::BottomShift(rows) => self.with_config(|c| c.bottom_shift = Some(rows)),
+                Event::HintShift(s) => self.with_config(|c| c.hint_shift = Some([s.0, s.1])),
+                Event::Missing(element) => self.with_config(|c| *c.missing.entry(element).or_default() += 1),
                 Event::ManualPick(pick) => {
                     if self.counts.manual_picks.len() < MANUAL_PICKS_KEPT {
                         self.counts.manual_picks.push(pick);
@@ -367,6 +405,13 @@ impl Diag {
     }
 
     /// A map container found on screen for the configuration on screen (less the rule's).
+    /// Changes the record of the configuration the run is in.
+    fn with_config(&mut self, change: impl FnOnce(&mut ConfigRecord)) {
+        if let Some(i) = self.counts.current_config {
+            change(&mut self.counts.configs[i]);
+        }
+    }
+
     pub fn container_found(&mut self, full_map: bool, diff: [f64; 3]) {
         if let Some(i) = self.counts.current_config {
             let c = &mut self.counts.configs[i];
@@ -451,6 +496,8 @@ impl Diag {
             manual_picks: self.counts.manual_picks.clone(),
             settings,
             panics: PANICS.load(std::sync::atomic::Ordering::Relaxed),
+            bundled_maps: cfg!(feature = "bundle"),
+            downloads: mtc_maps::download_summary(),
         }
     }
 
@@ -478,7 +525,7 @@ impl Diag {
         let run = serde_json::to_string_pretty(&self.run_record(settings)).ok()?;
         let state = if self.sharing { "Sharing is on: these are sent every 10 minutes and when the calculator closes." } else { "Sharing is off: nothing is written or sent. This is what would be sent." };
         let shots = if waiting.is_empty() { "(none waiting)".to_owned() } else { waiting };
-        let text = format!("{state}\nOne line per shot, then this run's record. Plain numbers only: no screenshots, no player names, no key presses, no file paths; the day is the only time.\n\n== Shots waiting ==\n{shots}\n\n== This run ==\n{run}\n");
+        let text = format!("{state}\nOne line per shot, then this run's record. Plain numbers only: no screenshots, no player names, no key presses, no file paths; the only times are the day and, per shot, the seconds since the calculator started.\n\n== Shots waiting ==\n{shots}\n\n== This run ==\n{run}\n");
         let path = dir.join("to-send.txt");
         std::fs::write(&path, text).ok()?;
         Some(path)
@@ -507,16 +554,32 @@ impl Diag {
         let handle = std::thread::Builder::new()
             .name("diag-send".to_owned())
             .spawn(move || {
-                let body = format!("{waiting}{run}\n");
+                let mut lines: Vec<String> = waiting.lines().map(str::to_owned).collect();
+                lines.push(run.clone());
                 let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(20)).build();
-                match agent.post(&url).set("Content-Type", "application/x-ndjson").send_string(&body) {
-                    Ok(_) => log::info!("Statistics: sent {} lines", body.lines().count()),
-                    Err(error) => {
-                        log::info!("Statistics: not sent ({error}), trying again later");
-                        let lines: Vec<String> = waiting.lines().map(str::to_owned).collect();
-                        let _guard = lock.lock();
-                        append_capped(&path, &lines);
+                let (mut sent, mut kept) = (0, Vec::new());
+                for post in posts(lines) {
+                    // After a failed post the rest waits for the next time.
+                    if kept.is_empty() {
+                        let body = post.join("\n") + "\n";
+                        match agent.post(&url).set("Content-Type", "application/x-ndjson").send_string(&body) {
+                            Ok(_) => {
+                                sent += post.len();
+                                continue;
+                            }
+                            Err(error) => log::info!("Statistics: not sent ({error}), trying again later"),
+                        }
                     }
+                    kept.extend(post);
+                }
+                if sent > 0 {
+                    log::info!("Statistics: sent {sent} lines");
+                }
+                // The run record is made afresh each time.
+                kept.retain(|l| *l != run);
+                if !kept.is_empty() {
+                    let _guard = lock.lock();
+                    append_capped(&path, &kept);
                 }
             })
             .ok();
@@ -529,6 +592,26 @@ impl Diag {
             }
         }
     }
+}
+
+/// `lines` split into posts within `POST_MAX_LINES` and `POST_MAX_BYTES`, in order.
+fn posts(lines: Vec<String>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut size = 0;
+    for line in lines {
+        let len = line.len() + 1;
+        match out.last_mut() {
+            Some(post) if post.len() < POST_MAX_LINES && size + len <= POST_MAX_BYTES => {
+                size += len;
+                post.push(line);
+            }
+            _ => {
+                size = len;
+                out.push(vec![line]);
+            }
+        }
+    }
+    out
 }
 
 /// Appends lines to the waiting file, dropping its oldest half when it grows past the cap.
@@ -604,6 +687,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waiting_lines_go_in_posts_the_receiver_takes() {
+        // 1 MB of 700-byte lines (a full waiting file): six posts within both limits, in order.
+        let lines: Vec<String> = (0..1500).map(|i| format!("{i:06}{}", "x".repeat(694))).collect();
+        let sent = posts(lines.clone());
+        assert!(sent.iter().all(|p| p.len() <= POST_MAX_LINES && p.iter().map(|l| l.len() + 1).sum::<usize>() <= POST_MAX_BYTES), "{:?}", sent.iter().map(Vec::len).collect::<Vec<_>>());
+        assert_eq!(sent.concat(), lines);
+        assert_eq!(sent.len(), 6);
+        // A few lines: one post.
+        assert_eq!(posts(vec!["a".into(), "b".into()]), vec![vec!["a".to_owned(), "b".to_owned()]]);
+    }
+
+    #[test]
     fn the_waiting_file_keeps_its_newest_half_past_the_cap() {
         let dir = std::env::temp_dir().join(format!("mtc-diag-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -666,7 +761,7 @@ mod tests {
             weapon: Some("155mm M284".into()), shell: Some("M107 Low Charge".into()), charge: Some("Low Charge".into()), launch: Some("measured".into()),
             elevation: Some(14.96), azimuth: Some(187.49), sure: true, gun: Some([0.7965, 0.3184]), gun_view: Some("V3"), gun_px_per_m: Some(0.077),
             predicted: Some([0.742, 0.742]), predicted_m: Some(1415.4), predicted_s: Some(8.7), x: Some([0.742, 0.742]), x_px_per_m: Some(0.077),
-            along_m: Some(1.9), across_m: Some(-7.1), late_s: Some(0.1), recorded: "screen", outcome: "x", n: 1,
+            along_m: Some(1.9), across_m: Some(-7.1), late_s: Some(0.1), recorded: "screen", outcome: "x", n: 1, fired_s: 12.3,
             elevation_moved: Some(0.0), azimuth_moved: Some(0.02), seat_changes: 0, driver_entries: 0, gun_updates: 1, gun_moved_m: Some(0.4),
             solution_gun_off_m: Some(1.2), gun_age: Some(2), target: Some([0.742, 0.741]), aim_elevation: Some(14.97), aim_azimuth: Some(187.5),
         });

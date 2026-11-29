@@ -130,6 +130,13 @@ const WEAPON_BOX_REACH: i32 = 3;
 const WEAPON_BOX_HEIGHT: i32 = 36;
 const WEAPON_BOX_SEARCH: (i32, i32) = (860, 1720);
 const MIN_WEAPON_BOX_WIDTH: i32 = 60;
+/// Rows above and below its rule the weapon box is looked for when it is not near it
+/// (`find_weapon_box_row`): the whole bottom group drawn higher or lower than its rule.
+pub const WEAPON_BOX_FIND_REACH: i32 = 40;
+/// The box's bottom frame line this many rows from `WEAPON_BOX_HEIGHT` below its top line, over at
+/// least this share of the top line's span.
+const WEAPON_BOX_BOTTOM_SLACK: i32 = 2;
+const WEAPON_BOX_BOTTOM_SPAN: f32 = 0.8;
 /// Loader's weapon label: centred in the strip under the cards or the simplified bar (client y);
 /// dimmer under the simplified bar. On foot the strip is `DISMOUNTED_SHIFT - LOADER_SHIFT` lower.
 const LOADER_LABEL: (i32, i32, i32, i32) = (1000, 1294, 1560, 1314);
@@ -776,34 +783,71 @@ fn digit_calibre(text: String, number: impl FnOnce() -> Option<u32>) -> String {
     }
 }
 
+/// The weapon box's frame colour. Amber, saturated: resampled from 100-125 % the 1 px line spreads
+/// over two rows at about 60 % (red 150-180, red minus blue 120-150), at 150 % on 2560x1334 (226,
+/// 174, 70).
+fn is_weapon_frame(p: [u8; 3]) -> bool {
+    p[0] > 150 && i32::from(p[0]) - i32::from(p[2]) > 100
+}
+
+/// The longest run of frame colour at least `MIN_WEAPON_BOX_WIDTH` long on row `y` between `x0`
+/// and `x1` (left, right).
+fn frame_run(view: &FrameView, y: i32, x0: i32, x1: i32) -> Option<(i32, i32)> {
+    if !view.covers(x0, y, x1 - x0, 1) {
+        return None;
+    }
+    let mut best: Option<(i32, i32)> = None;
+    let mut start = None;
+    for x in x0..=x1 {
+        match (x < x1 && is_weapon_frame(view.px(x, y)), start) {
+            (true, None) => start = Some(x),
+            (false, Some(a)) => {
+                if x - a >= MIN_WEAPON_BOX_WIDTH && best.is_none_or(|(l, r)| x - a > r - l) {
+                    best = Some((a, x));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
 /// The text rect inside the gunner's yellow-framed weapon box above the bar, when it shows.
 pub fn weapon_box(view: &FrameView, client_origin: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let (ox, oy) = client_origin;
     let (sx0, sx1) = (WEAPON_BOX_SEARCH.0 + ox, WEAPON_BOX_SEARCH.1 + ox);
-    // Amber, saturated: resampled from 100-125 % the 1 px line spreads over two rows at about 60 %
-    // (red 150-180, red minus blue 120-150), at 150 % on 2560x1334 (226, 174, 70).
-    let is_frame = |p: [u8; 3]| p[0] > 150 && i32::from(p[0]) - i32::from(p[2]) > 100;
     // The box's top frame line: the longest yellow run on the row (±1).
     let mut best: Option<(i32, i32, i32)> = None;
     for y in oy + WEAPON_BOX_TOP - WEAPON_BOX_REACH..=oy + WEAPON_BOX_TOP + WEAPON_BOX_REACH {
-        if !view.covers(sx0, y, sx1 - sx0, 1) {
-            continue;
-        }
-        let mut start = None;
-        for x in sx0..=sx1 {
-            match (x < sx1 && is_frame(view.px(x, y)), start) {
-                (true, None) => start = Some(x),
-                (false, Some(a)) => {
-                    if x - a >= MIN_WEAPON_BOX_WIDTH && best.is_none_or(|(_, l, r)| x - a > r - l) {
-                        best = Some((y, a, x));
-                    }
-                    start = None;
-                }
-                _ => {}
-            }
+        if let Some((l, r)) = frame_run(view, y, sx0, sx1)
+            && best.is_none_or(|(_, bl, br)| r - l > br - bl)
+        {
+            best = Some((y, l, r));
         }
     }
     best.map(|(y, l, r)| (l + 3, y + 3, r - 2, y + WEAPON_BOX_HEIGHT - 2))
+}
+
+/// How many rows the gunner's weapon box sits below (positive) or above where `client_origin`
+/// puts it, looked for within `WEAPON_BOX_FIND_REACH`: a top frame line with the bottom one
+/// `WEAPON_BOX_HEIGHT` under it over the same span (the loaded slot's yellow frame on the loader's
+/// bar is 59 rows high). The longest such box; `None` when none shows.
+pub fn find_weapon_box_row(view: &FrameView, client_origin: (i32, i32)) -> Option<i32> {
+    let (ox, oy) = client_origin;
+    let (sx0, sx1) = (WEAPON_BOX_SEARCH.0 + ox, WEAPON_BOX_SEARCH.1 + ox);
+    let rule = oy + WEAPON_BOX_TOP;
+    let mut best: Option<(i32, i32)> = None;
+    for y in rule - WEAPON_BOX_FIND_REACH..=rule + WEAPON_BOX_FIND_REACH {
+        let Some((l, r)) = frame_run(view, y, sx0, sx1) else { continue };
+        let closed = (y + WEAPON_BOX_HEIGHT - WEAPON_BOX_BOTTOM_SLACK..=y + WEAPON_BOX_HEIGHT + WEAPON_BOX_BOTTOM_SLACK).any(|by| {
+            frame_run(view, by, sx0, sx1).is_some_and(|(bl, br)| (br.min(r) - bl.max(l)) as f32 >= WEAPON_BOX_BOTTOM_SPAN * (r - l) as f32)
+        });
+        if closed && best.is_none_or(|(_, width)| r - l > width) {
+            best = Some((y - rule, r - l));
+        }
+    }
+    best.map(|(dy, _)| dy)
 }
 
 /// The gunner's weapon box compared whole with each of `candidates` (`TextReader::match_label`):

@@ -1098,7 +1098,7 @@ impl PlanWindow {
 /// arc drawn if higher: a low arc stays visibly lower than a high one. The log's scale makes its
 /// slope at the knee the linear part's, so arcs bend there without a kink (five mappings were
 /// compared on sample profiles: square-root arches, kinked asinh, clipped, and this).
-struct HeightScale {
+pub(crate) struct HeightScale {
     floor: f32,
     knee: f32,
     top: f32,
@@ -1110,7 +1110,7 @@ struct HeightScale {
 }
 
 impl HeightScale {
-    fn new(ground_min: f32, ground_max: f32, apex: f32, distance_m: f32, span: f32) -> Self {
+    pub(crate) fn new(ground_min: f32, ground_max: f32, apex: f32, distance_m: f32, span: f32) -> Self {
         let relief = (ground_max - ground_min).max(PROFILE_MIN_RELIEF_M).max(PROFILE_MIN_RELIEF_SHARE * distance_m);
         let floor = ground_min - 0.25 * relief;
         let knee = ground_max + 0.6 * relief;
@@ -1137,7 +1137,7 @@ impl HeightScale {
         Self { floor, knee, top, linear, span, soft: (lo + hi) / 2.0 }
     }
 
-    fn px(&self, h: f32) -> f32 {
+    pub(crate) fn px(&self, h: f32) -> f32 {
         if h <= self.knee {
             self.linear * (h - self.floor) / (self.knee - self.floor)
         } else {

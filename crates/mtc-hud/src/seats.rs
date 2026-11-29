@@ -42,6 +42,12 @@ impl SeatWatch {
         Self::default()
     }
 
+    /// The menu read last (within a read interval, while it shows) puts the player in the gunner
+    /// seat.
+    pub fn gunner_now(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.own_known && m.mine() == Some(SeatKind::Gunner))
+    }
+
     /// How many times the player's own seat changed, and became the driver's, so far.
     pub fn seat_changes(&self) -> (u32, u32) {
         (self.changes, self.driver_entries)

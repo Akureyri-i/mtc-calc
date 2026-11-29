@@ -92,10 +92,10 @@ fn strips() -> Vec<(&'static str, AimStrip)> {
         ]
     };
     vec![
-        ("strip_off", AimStrip { right: 1180, rows: rows(0.64, -1.27, false), mirror: false, scale: 1.0 }),
-        ("strip_on", AimStrip { right: 1180, rows: rows(0.02, -0.03, false), mirror: false, scale: 1.0 }),
-        ("strip_beyond", AimStrip { right: 1180, rows: rows(6.07, 0.40, true), mirror: false, scale: 1.0 }),
-        ("strip_mirror", AimStrip { right: 1180, rows: rows(0.64, -1.27, false), mirror: true, scale: 1.0 }),
+        ("strip_off", AimStrip { right: 1180, rows: rows(0.64, -1.27, false), mirror: false, lost: false, stale: false, scale: 1.0 }),
+        ("strip_on", AimStrip { right: 1180, rows: rows(0.02, -0.03, false), mirror: false, lost: false, stale: false, scale: 1.0 }),
+        ("strip_beyond", AimStrip { right: 1180, rows: rows(6.07, 0.40, true), mirror: false, lost: false, stale: false, scale: 1.0 }),
+        ("strip_mirror", AimStrip { right: 1180, rows: rows(0.64, -1.27, false), mirror: true, lost: false, stale: false, scale: 1.0 }),
     ]
 }
 

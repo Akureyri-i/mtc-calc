@@ -22,7 +22,9 @@ your PC unless you turn on statistics or send a problem report yourself.
 ## Logs
 
 Every run writes a log to `%LOCALAPPDATA%\MTC Calculator\logs`: what it recognised and how long
-each step took. The newest 10 logs are kept, at most 50 MB and 30 days; older ones are deleted.
+each step took. Folders under your user profile are written as `%LOCALAPPDATA%`, `%USERPROFILE%` and
+the like, and your Windows user name as `%USERNAME%`, so a log file can be shared as it is. The
+newest 10 logs are kept, at most 50 MB and 30 days; older ones are deleted.
 Open the folder from Settings, *Log files*, *Open folder*, or with *Open log folder* in the menu of
 the calculator's icon in the notification area.
 
@@ -31,12 +33,14 @@ the calculator's icon in the notification area.
 On first use, and later to check for updates, the calculator downloads:
 
 - map pictures and heightmaps from `maps.artillery-calculator.com`, the map service of the original
-  artillery calculator, and its copy on `data.mtc-calc.dev`, the first time each map is used and
-  only for files not already on your computer;
+  artillery calculator, the first time each map is used and only for files not already on your
+  computer;
 - weapon and ammunition data from `data.multicrew.wiki`, the MTC wiki's data service;
 - terrain layers from `data.mtc-calc.dev`, run by this project.
 
-These requests carry nothing about you or your games. Like any website, the services see your IP
+When Windows is set to use a proxy (as the "system proxy" mode of many VPN clients does), the map
+pictures, heightmaps and terrain layers are downloaded through it, and directly if it cannot be
+reached. These requests carry nothing about you or your games. Like any website, the services see your IP
 address.
 
 ## Statistics (optional)
@@ -48,24 +52,29 @@ developers have not tested.
   *Send* or tick *Don't ask again*. Change it at any time in Settings, *DIAGNOSTICS*,
   *Share statistics*.
 - **What is sent**, every 10 minutes and when you quit, to `stats.mtc-calc.dev`:
-  - one record per shot: the map, weapon, shell and charge, the angles you fired at, the gun's
+  - one record per shot: the map, weapon, shell and charge, the angles you fired at, when you
+    fired (seconds since the calculator started), the gun's
     and the impact's positions on the map, the predicted and the actual landing, and how sure the
     calculator was of each reading; how much the angle readout moved in the 2 seconds before the
     shot; since the previous shot, how many times you changed seat or sat in the driver's seat,
     how many times you pressed UPDATE GUN and how far the gun moved; how far the gun position the
     firing solution used was from where the gun was, and how many shots ago it was set; the
-    selected target's position and the angles the solution gave for it;
-  - one record per run: the calculator and Windows versions, the graphics card's maker and whether it
-    is dedicated or integrated, the number of CPU threads, the window size and display scaling, how well it found things on screen, its CPU
+    selected target's position and the angles the solution gave for it. With rocket launchers,
+    automatic grenade launchers and other weapons that fire several rounds per loading, a press of
+    the fire key that no landing was seen for is recorded too (the same, with no landing);
+  - one record per run: the calculator's version and build, the Windows version, the graphics card's maker and whether it
+    is dedicated or integrated, the number of CPU threads, the window size and display scaling, how well it found things on screen (how far from where expected, how often something was not found for a while), the text sizes it settled on for the angle readout and the ammo cards, its CPU
     and memory use, how often it could read the angles, the weapons and maps it recognised, weapon
-    names it could not match (the game's text), the shells, charges and guns you picked by hand and
-    what it had read for them, counts of loads, shots and seat menu reads, your settings, and how
-    many times it crashed.
+    names it could not match (the game's text), the shells, charges and guns you picked by hand,
+    what it had read for them, your seat then and what its reading was based on, counts of loads, shots and seat menu reads, how the map data downloads
+    went (how many files were missing, arrived or failed, how fast, how often a connection stalled,
+    whether a proxy was used), your settings, and how many times it crashed.
 - **What is never sent:** screenshots, any player's name, chat, key presses, file paths, your
   computer's or your account's name, or the time of day.
 - **Records cannot be traced to you.** Each kind of record carries its own random number made at
   start, so shots cannot be matched to runs, runs cannot be matched to each other, and nothing
-  connects them to you. The only date is the day.
+  connects them to you. The only time in them is the day, and when each shot was fired in
+  seconds since the calculator started, not the time of day.
 - **On the server** (a Cloudflare Worker with a database, run by this project) each record is kept
   with its day only. Your IP address is used briefly to limit how often requests are accepted and is
   not stored, nor is the time a record arrived. Records older than 12 months are deleted
@@ -86,8 +95,11 @@ as one zip beside it, with:
 - `records.jsonl`: this run's statistics records, whether or not sharing is on (left out when no
   game window was being read);
 - `log.txt`: the last 10 minutes of the log, with folder paths replaced by placeholders;
-- only if *Screenshots* is ticked and the game window is being read: pictures of the parts of the
-  screen the calculator reads, with the names in the seat menu blacked out, and the pictures it
+- only if *Screenshots* is ticked, or the report is made with *Create problem report with
+  screenshots* from the notification area icon, and the game window is being read: pictures of the
+  parts of the screen the calculator reads (the angle readout, the loading area, the map view it
+  recognised, the hint row under the full map, the minimap's M key, the seat menu), with the names
+  in the seat menu blacked out, and the pictures it
   kept of recent moments it failed to read the angle readout, the map view or a loading (only those
   parts: the angle readout, the hint row under the map and the minimap's M key, the loading area).
   Each is named with the second of the log it was taken at.

@@ -15,7 +15,8 @@ use mtc_ammo::{AmmoData, ChargeLevel, Shell, same_ballistics};
 use mtc_overlay::{MenuItem, MenuPick, PanelMenu};
 use mtc_vision::FrameView;
 use mtc_vision::bar::{BarLayout, BarReader};
-use mtc_vision::loading::{CardCharge, Charge, CountdownBox, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_progress_in, countdown_shown_in, find_countdown, gunner_bar_bags, gunner_bar_highlight, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_label_among};
+use crate::card_fit::CardHealth;
+use mtc_vision::loading::{CardCharge, CardText, Charge, CountdownBox, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_progress_in, countdown_shown_in, find_countdown, gunner_bar_bags, gunner_bar_highlight, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_label_among};
 
 /// The loader layout counts as on screen this long after it was last seen (ms): three reads.
 const LOADER_SEEN_MS: u64 = 600;
@@ -23,15 +24,41 @@ use mtc_vision::loading_state::{Loaded, LoadingEvent, LoadingFrame, LoadingTrack
 use mtc_vision::text::TextReader;
 
 const READ_INTERVAL_MS: u64 = 200;
+/// The gunner's bar or menu seen within this counts as the gunner still in the seat (five reads:
+/// a game notice or the menu covers the bar for a moment).
+const GUNNER_SEEN_MS: u64 = 1_000;
 /// Off the reference configuration the countdown bar is read where it was found on screen
 /// (`find_countdown`) once this many finds agree within `COUNTDOWN_AGREE_PX` (at 100 % scaling
 /// and 1920x1080, the same box on 44 of 46 countdown frames, the rest within 3 px).
 const COUNTDOWN_AGREE: usize = 3;
 const COUNTDOWN_AGREE_PX: i32 = 3;
-/// After F (the fire key) the bar and the menu are read on every frame this long (ms) for the
-/// screen to confirm the shot: the game shows a key's effect 45 ms after the press (median; at
-/// most 63 ms over 146 presses), and the menu then stays up for at least a frame.
+/// A press of F (the fire key) is matched to a shot the screen shows within this long (ms): the
+/// slot can read lit for 0.8–1.4 s after the shot (Centurion AVRE; 0.65 s now and then on the
+/// 2S33).
 const FIRE_CONFIRM_MS: u64 = 1_500;
+/// After a press the slot, the menu and the countdown are probed on every frame this long (ms),
+/// the rest of the loading UI only at its usual interval: the game shows a shot 70–190 ms after
+/// its press.
+const PROBE_MS: u64 = 400;
+/// The screen shows a shot at least and (lag aside) at most this long (ms) after its press: a
+/// key's effect shows 45 ms after it (median of 146 presses), a shot 70–190 ms after (three
+/// recorded at 20 frames a second).
+const SHOWN_AFTER_MS: (u64, u64) = (30, 150);
+/// A number key's loading shows its countdown at most this long (ms) after the key: 140–190 ms over
+/// four recorded loadings (the first reading taken for it can be a frame of the bars changing over,
+/// before its countdown shows).
+const LOAD_SHOWN_WITHIN_MS: u64 = 400;
+/// After a shot, a countdown run up this far (0–1) from its lowest reading since, which was below
+/// `RELOAD_FROM`, is the next shell's loading: the completed countdown reads full and its run-out
+/// bar empty, neither runs.
+const RELOAD_RUN: f64 = 0.1;
+const RELOAD_FROM: f64 = 0.5;
+/// The menu read this long (ms) with no countdown is settled: its card reads tell the text size
+/// (it fades in over 0.3 s at a shot and out over 0.5 s as a loading starts).
+const SETTLED_MENU_MS: u64 = 400;
+/// A press with the countdown short of this (0–1) does nothing: the gun fires from a moment
+/// before the countdown shows it done (0.1–0.3 s by eye), not seconds before.
+const EARLY_PROGRESS: f64 = 0.8;
 /// A press made with V1 or V2 open waits for the screen until `FIRE_CONFIRM_MS` after the view is
 /// back on V3 (the loading menu shows only there), at most this long (ms): the X then confirms it
 /// (`take_unconfirmed`).
@@ -102,12 +129,26 @@ fn charge_word(c: ChargeLevel) -> &'static str {
 const RAN_OUT_MARGIN_MS: u64 = 500;
 /// A new loaded slot or charge on the gunner's bar is taken after this many reads in a row.
 const BAR_SWITCH_READS: u32 = 2;
-/// The bar showing no lit slot this many reads in a row (200 ms apart) after a loading: fired.
+/// The bar showing no lit slot this many reads in a row, over at least a read interval, after a
+/// loading: fired.
 const FIRED_READS: u32 = 2;
 /// The slot read lit for longer than this (ms) counts as a shell loaded: sitting down in the seat
 /// shows the slot of the shell picked for a moment before the menu or the loading takes over,
 /// while a loaded gun is laid for seconds before it fires.
 const ARM_LIT_MS: u64 = 1_500;
+
+/// An F press waiting for the screen: when (ms), until when it may be matched (`PENDING` while V1
+/// or V2 is open), and whether the gun could not fire then: the countdown well short of its end
+/// (`EARLY_PROGRESS`). Such a press is not probed for, not reported unconfirmed, and is a shot's
+/// press only when no other fits. (Not the menu up: it pops up as the gunner sits down, loaded or
+/// not. Not the wait for the next shell after a shot: a shell loaded from the loader seat can go
+/// unseen. Presses in both were shots their X recorded afterwards.)
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    at: u64,
+    until: u64,
+    cannot_fire: bool,
+}
 
 /// What the gunner's bar shows loaded: the slot and its charge, and the type of shell its icon
 /// stands for (`None` when not read).
@@ -122,6 +163,8 @@ struct CardRead {
     name: String,
     velocity: Option<u32>,
     charge: SlotCharge,
+    /// The name matched a shell the weapon has (not read glyph by glyph).
+    matched: bool,
 }
 
 /// The shell being loaded or loaded last, resolved in the ammunition data.
@@ -176,7 +219,13 @@ pub struct LoadingPipeline {
     last_weapon_read: Option<u64>,
     cards: Vec<Option<CardRead>>,
     layout: Option<(MenuSeat, usize)>,
-    last_read: Option<u64>,
+    /// The last full read (ms); between full reads after a press only the slot, the menu and the
+    /// countdown are probed.
+    last_full_read: Option<u64>,
+    /// The countdown's progress at the last read that showed it (ms, 0–1).
+    last_progress: Option<(u64, f64)>,
+    /// A loading started before its slot showed: the slot is taken when it does.
+    slot_pending: bool,
     /// The view came back to V3 then (ms): read every frame for `BACK_ON_V3_MS`, until the menu.
     back_on_v3: Option<u64>,
     /// M went down on V3 with the menu open then (ms): the region is read every frame until the
@@ -212,9 +261,15 @@ pub struct LoadingPipeline {
     /// lit slot.
     fired: bool,
     fired_reads: u32,
-    /// The last read with the slot lit and the first read since without (ms): the shot fell
-    /// between them.
+    /// The last read with the slot lit and the first read since that showed it dark or showed the
+    /// menu (ms): the shot's press came before the latter (`timed_by_key`). And the first of the
+    /// dark reads counted for `FIRED_READS`.
     last_lit_ms: Option<u64>,
+    unlit_since: Option<u64>,
+    /// The last spell of the slot not lit that ended with it lit again: the last lit read before
+    /// it, its first read and the lit read that ended it (ms). A loading keyed in at once is taken
+    /// as one only a few reads later, when the slot is lit again.
+    dark_spell: Option<(u64, u64, u64)>,
     first_dark_ms: Option<u64>,
     /// The gunner's bar showed a lit (loaded) slot since the last shot: loaded as far as the bar
     /// tells, with no menu or countdown on this screen (with a player in the loader seat the
@@ -230,12 +285,13 @@ pub struct LoadingPipeline {
     reload_seen: bool,
     /// When the slot first read lit in the current run of lit reads.
     lit_run_from: Option<u64>,
-    /// F presses (ms) the screen has not matched to a shot yet, each with the time (ms) it may be
-    /// matched until: `FIRE_CONFIRM_MS` after it, or after the view is back on V3 for a press made
-    /// on V1 or V2 (`PENDING` until then; the menu shows only once the map closes, so shots fired
-    /// on V1 went unrecorded otherwise). Presses while the gun is loading do nothing, the first
-    /// after it is loaded fires.
-    fire_keys: Vec<(u64, u64)>,
+    /// F presses the screen has not matched to a shot yet, each matched until `FIRE_CONFIRM_MS`
+    /// after it, or after the view is back on V3 for a press made on V1 or V2 (`PENDING` until
+    /// then; the menu shows only once the map closes, so shots fired on V1 went unrecorded
+    /// otherwise). Presses while the gun is loading do nothing, the first after it can fire does.
+    fire_keys: Vec<Press>,
+    /// Number-key (loading) presses in the last `FIRE_CONFIRM_MS` (ms).
+    load_keys: Vec<u64>,
     /// V1 or V2 is open (between `left_v3` and `back_on_v3`).
     away: bool,
     /// Presses the screen did not confirm with the gun loaded (ms): shots if their X shows where
@@ -246,6 +302,28 @@ pub struct LoadingPipeline {
     keys_live: bool,
     /// A shot not yet taken by the shot log: between these reads (ms).
     shot: Option<(u64, u64)>,
+    /// The last shot was timed by an F press (not between screen reads).
+    shot_keyed: bool,
+    /// The latest time the last shot recorded may have been fired (ms).
+    last_shot_ms: Option<u64>,
+    /// The last card read against a known weapon's shells, not yet taken (`card_fit`). Only of a
+    /// menu up for `SETTLED_MENU_MS` with no countdown (one fading in or out reads faint).
+    text_health: Option<CardHealth>,
+    /// Readers at other multiples of the cards' table size, to read cards left unread with too
+    /// (`card_fit`).
+    others: Vec<(f32, TextReader)>,
+    /// Cards not read against the weapon's shells are read again each interval (while the cards'
+    /// text size is being decided), the last time then.
+    retry_unread: bool,
+    last_retry: Option<u64>,
+    /// When the menu on screen was first read (ms).
+    menu_since: Option<u64>,
+    /// Where the current shell came from: "card" (its card's name), "data" (the only shell flying
+    /// so at the charge), "bar" (the ammo bar's icon).
+    shell_source: Option<&'static str>,
+    /// The lowest countdown reading since the last shot: a countdown running up from it is the
+    /// next shell's loading.
+    reload_low: Option<f64>,
     /// The open bar's layout as last read, with the readout label x it was read at: the bar
     /// collapsed under the full map keeps its columns.
     open_bar: Option<(i32, BarLayout)>,
@@ -260,6 +338,14 @@ pub struct LoadingPipeline {
     menu: Option<(Menu, u64)>,
     /// The weapon label names an artillery weapon (tank guns get no HUD).
     artillery: bool,
+    /// When the gunner's bar (its header, at the readout's place) or the gunner's loading menu was
+    /// last seen.
+    gunner_seen: Option<u64>,
+    /// The HUD holds the gunner's panel through a readout dropout: the weapon's label is read at
+    /// every read too, and one naming another weapon (the vehicle's machine gun, another vehicle)
+    /// ends it at once. (The label shows at other seats too, so it does not tell the seat.)
+    label_watch: bool,
+    label_other: bool,
     /// A different loader slot count seen, and in how many reads in a row: the panel's place
     /// changes only when it holds (a vehicle interior behind the bar can flicker the count).
     loader_pending: Option<(usize, u32)>,
@@ -281,6 +367,17 @@ pub struct LoadingPipeline {
     weapon_by_hand: bool,
     /// The current shell with the player's picks over what was read (`apply_manual`).
     chosen: Option<ShellPick>,
+}
+
+/// The weapon's label as read while watched (`label_watch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchedLabel {
+    /// The current weapon's.
+    Current,
+    /// Another weapon's (the vehicle's machine gun, another vehicle).
+    Other,
+    /// None read: covered by a game notice, under the loading menu, or not there.
+    Unread,
 }
 
 /// A new loader slot count is taken after this many reads in a row.
@@ -465,7 +562,9 @@ impl LoadingPipeline {
             failed: false,
             cards: Vec::new(),
             layout: None,
-            last_read: None,
+            last_full_read: None,
+            last_progress: None,
+            slot_pending: false,
             back_on_v3: None,
             m_on_v3: None,
             menu_on_leave: None,
@@ -483,6 +582,8 @@ impl LoadingPipeline {
             fired: false,
             fired_reads: 0,
             last_lit_ms: None,
+            unlit_since: None,
+            dark_spell: None,
             first_dark_ms: None,
             lit_since_shot: false,
             menu_was_shown: false,
@@ -490,16 +591,29 @@ impl LoadingPipeline {
             reload_seen: false,
             lit_run_from: None,
             fire_keys: Vec::new(),
+            load_keys: Vec::new(),
             away: false,
             unconfirmed: Vec::new(),
             keys_live: false,
             shot: None,
+            shot_keyed: false,
+            last_shot_ms: None,
+            text_health: None,
+            others: Vec::new(),
+            retry_unread: false,
+            last_retry: None,
+            menu_since: None,
+            shell_source: None,
+            reload_low: None,
             open_bar: None,
             last_selected: Vec::new(),
             current: None,
             loader: None,
             menu: None,
             artillery: false,
+            gunner_seen: None,
+            label_watch: false,
+            label_other: false,
             loader_pending: None,
             charge_unread: Vec::new(),
             loaded_at: None,
@@ -524,6 +638,13 @@ impl LoadingPipeline {
         // readout fit) are read again with these.
         self.cards.clear();
         self.last_text = None;
+    }
+
+    /// The bottom group moved on screen (`bottom::BottomLocator`): the countdown bar, found in its
+    /// region by position, is looked for again.
+    pub fn forget_places(&mut self) {
+        self.countdown_box = None;
+        self.countdown_finds.clear();
     }
 
     /// Where the countdown bar is read on this view: the reference's place there, else as found
@@ -551,6 +672,27 @@ impl LoadingPipeline {
             crate::diag::note(crate::diag::Event::Countdown(found.interior));
         }
         Some(found)
+    }
+
+    /// The menu read at `now_ms` as one line (development, `--log-cards`): per card the charge
+    /// column, the bag count and the name and velocity read.
+    pub fn menu_line(&self, now_ms: u64) -> Option<String> {
+        let (menu, at) = self.menu.as_ref().filter(|(_, at)| *at == now_ms)?;
+        let cards: Vec<String> = menu
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(i, card)| {
+                let charge = match card.charge {
+                    CardCharge::Selected(c) => format!("{c:?}"),
+                    CardCharge::None => "none".to_owned(),
+                    CardCharge::Hidden => "hidden".to_owned(),
+                };
+                let read = self.cards.get(i).and_then(Option::as_ref).map_or("-".to_owned(), |c| format!("{} {}", c.name, c.velocity.map_or("-".to_owned(), |v| v.to_string())));
+                format!("#{} {charge} bags {} \"{read}\"", i + 1, card.bags)
+            })
+            .collect();
+        Some(format!("{:.1} s {:?} weapon {}: {}", *at as f64 / 1000.0, menu.seat, self.weapon.as_deref().unwrap_or("-"), cards.join(" | ")))
     }
 
     /// The card menu on screen now (read within two read intervals), with the weapon and each
@@ -599,6 +741,44 @@ impl LoadingPipeline {
     /// The weapon's elevation range where it was checked against the readout.
     pub fn elevation_range(&self) -> Option<(f64, f64)> {
         self.weapon.as_deref().and_then(mtc_ammo::elevation_limits)
+    }
+
+    /// Reads the weapon's label at every read while on (`label_watch`).
+    pub fn watch_label(&mut self, on: bool) {
+        self.label_watch = on;
+        if !on {
+            self.label_other = false;
+        }
+    }
+
+    /// While watched, the label last read names another weapon than the current one.
+    pub fn label_names_other(&self) -> bool {
+        self.label_other
+    }
+
+    /// What the weapon's label on screen says against the current weapon.
+    fn watched_label(&self, view: &FrameView, origin: (i32, i32)) -> WatchedLabel {
+        let (Some(ammo), Some(current)) = (&self.ammo, self.vehicle_label.as_deref()) else { return WatchedLabel::Unread };
+        let Some(label) = read_weapon_label_among(view, origin, &self.reader, &self.labels) else { return WatchedLabel::Unread };
+        let weapon = ammo.weapon_for_label(&label);
+        if mtc_ammo::same_weapon_label(current, &label) || mtc_ammo::cut_off_label(&label, current) || weapon.is_some_and(|w| ammo.weapon_for_label(current) == Some(w)) {
+            WatchedLabel::Current
+        } else if weapon.is_some() {
+            WatchedLabel::Other
+        } else {
+            WatchedLabel::Unread
+        }
+    }
+
+    /// The weapon decided names an artillery weapon.
+    pub fn is_artillery(&self) -> bool {
+        self.artillery
+    }
+
+    /// The gunner's bar or loading menu was on screen a moment ago: the player is in the gunner
+    /// seat, whether or not the angle readout reads.
+    pub fn gunner_seen(&self, now_ms: u64) -> bool {
+        self.gunner_seen.is_some_and(|t| now_ms.saturating_sub(t) <= GUNNER_SEEN_MS)
     }
 
     /// The weapon decided (the data's name).
@@ -661,9 +841,9 @@ impl LoadingPipeline {
     pub fn back_on_v3(&mut self, now_ms: u64) {
         self.back_on_v3 = Some(now_ms);
         self.away = false;
-        for (_, until) in &mut self.fire_keys {
-            if *until == PENDING {
-                *until = now_ms + FIRE_CONFIRM_MS;
+        for p in &mut self.fire_keys {
+            if p.until == PENDING {
+                p.until = now_ms + FIRE_CONFIRM_MS;
             }
         }
         if let Some((menu, _)) = self.menu_on_leave.take() {
@@ -680,8 +860,35 @@ impl LoadingPipeline {
     /// F, the fire key, went down at `key_ms` (Roblox in front): the shot it may be is confirmed by
     /// the screen within `FIRE_CONFIRM_MS`, timed at the key.
     pub fn fire_key(&mut self, key_ms: u64) {
-        self.fire_keys.retain(|&(_, until)| until >= key_ms);
-        self.fire_keys.push((key_ms, if self.away { PENDING } else { key_ms + FIRE_CONFIRM_MS }));
+        self.fire_keys.retain(|p| p.until >= key_ms);
+        let early = self.last_progress.is_some_and(|(t, p)| key_ms.saturating_sub(t) <= 2 * READ_INTERVAL_MS && p < EARLY_PROGRESS);
+        let cannot_fire = early;
+        self.fire_keys.push(Press { at: key_ms, until: if self.away { PENDING } else { key_ms + FIRE_CONFIRM_MS }, cannot_fire });
+    }
+
+    /// A number key (loading a slot) went down at `key_ms` (Roblox in front): a loading keyed in
+    /// the moment the shell left shows no shot of its own, only its countdown; the shot came
+    /// before this key.
+    pub fn load_key(&mut self, key_ms: u64) {
+        self.load_keys.retain(|&k| key_ms.saturating_sub(k) <= FIRE_CONFIRM_MS);
+        self.load_keys.push(key_ms);
+    }
+
+    /// The last card read against a known weapon's shells since the last call.
+    pub fn take_text_health(&mut self) -> Option<CardHealth> {
+        self.text_health.take()
+    }
+
+    /// Readers at other multiples of the cards' table size to read cards left unread with too
+    /// (none: stop comparing), and whether cards left unread are read again each interval.
+    pub fn compare_card_sizes(&mut self, others: Option<Vec<(f32, TextReader)>>, retry_unread: bool) {
+        if let Some(others) = others {
+            self.others = others;
+        }
+        if !retry_unread {
+            self.others.clear();
+        }
+        self.retry_unread = retry_unread;
     }
 
     /// Presses the screen did not confirm with the gun loaded, since the last call (ms).
@@ -694,22 +901,63 @@ impl LoadingPipeline {
         k <= now_ms && now_ms <= until && (until != PENDING || now_ms - k <= AWAY_PENDING_MAX_MS)
     }
 
-    /// The frame region to read back now, if any.
-    pub fn wanted(&self, origin: (i32, i32), now_ms: u64) -> Option<(i32, i32, i32, i32)> {
-        let eager = self.back_on_v3.is_some_and(|t| now_ms.saturating_sub(t) < BACK_ON_V3_MS)
+    /// Whether the next read is a full one: a read interval since the last, or the menu wanted on
+    /// every frame (back on V3, M on V3).
+    fn full_due(&self, now_ms: u64) -> bool {
+        self.back_on_v3.is_some_and(|t| now_ms.saturating_sub(t) < BACK_ON_V3_MS)
             || self.m_on_v3.is_some_and(|t| now_ms.saturating_sub(t) < BACK_ON_V3_MS)
-            || self.fire_keys.iter().any(|&(k, until)| now_ms.saturating_sub(k) < FIRE_CONFIRM_MS || (until != PENDING && now_ms <= until));
-        if !eager && self.last_read.is_some_and(|t| now_ms.saturating_sub(t) < READ_INTERVAL_MS) {
+            || self.last_full_read.is_none_or(|t| now_ms.saturating_sub(t) >= READ_INTERVAL_MS)
+    }
+
+    /// The frame region to read back now, if any: for a full read, or right after a press that
+    /// may fire for a probe.
+    pub fn wanted(&self, origin: (i32, i32), now_ms: u64) -> Option<(i32, i32, i32, i32)> {
+        let probing = self.fire_keys.iter().any(|p| !p.cannot_fire && p.until != PENDING && p.at <= now_ms && now_ms - p.at < PROBE_MS);
+        if !probing && !self.full_due(now_ms) {
             return None;
         }
         let (x, y, w, h) = mtc_vision::loading::LOADING_REGION;
         Some((origin.0 + x, origin.1 + y, w, h))
     }
 
+    /// The gunner's bar on this read: its layout, the lit slot on it, and whether a lit slot shows
+    /// (the open bar without the menu, which hides the highlight, or under the full map the
+    /// collapsed bar in the open bar's columns; `None`: not on screen).
+    fn read_slot(&mut self, view: &FrameView, origin: (i32, i32), label_x: Option<i32>, menu_shown: bool, full_map: bool) -> (Option<BarLayout>, Option<usize>, Option<Option<usize>>) {
+        let layout = label_x.and_then(|x| self.bar.layout(view, origin, x));
+        let gunner_slot = layout.as_ref().and_then(|l| gunner_bar_highlight(view, origin, l));
+        if let (Some(x), Some(l)) = (label_x, layout) {
+            self.open_bar = Some((x, l));
+        }
+        let lit = if full_map {
+            self.open_bar.filter(|(x, _)| label_x == Some(*x)).and_then(|(_, l)| gunner_strip_highlight(view, origin, &l))
+        } else if !menu_shown {
+            layout.map(|_| gunner_slot)
+        } else {
+            None
+        };
+        (layout, gunner_slot, lit)
+    }
+
+    /// Whether the countdown shows, and how far it has run.
+    fn read_countdown(&mut self, view: &FrameView, origin: (i32, i32), now_ms: u64) -> (bool, Option<f64>) {
+        let countdown_bar = self.countdown_bar(view, origin);
+        let countdown = countdown_bar.is_some_and(|bar| countdown_shown_in(view, origin, &bar));
+        let progress = countdown_bar.filter(|_| countdown).and_then(|bar| countdown_progress_in(view, origin, &bar));
+        self.last_progress = progress.map(|p| (now_ms, p));
+        (countdown, progress)
+    }
+
     /// One read-back (or full) frame. `label_x`: where the angle readout's label is (gunner
-    /// seat), for the bar layout. `full_map`: V1 is open (the bar is collapsed, its label moved).
-    pub fn process(&mut self, view: &FrameView, origin: (i32, i32), label_x: Option<i32>, full_map: bool, now_ms: u64) {
-        self.last_read = Some(now_ms);
+    /// seat), for the bar layout. `held_x`: where it last was while the HUD holds the gunner's
+    /// panel through a dropout: the bar is looked for there only to tell the gunner is still in the
+    /// seat (`gunner_seen`), nothing else is read from it. `full_map`: V1 is open (the bar is
+    /// collapsed, its label moved).
+    pub fn process(&mut self, view: &FrameView, origin: (i32, i32), label_x: Option<i32>, held_x: Option<i32>, full_map: bool, now_ms: u64) {
+        let full = self.full_due(now_ms);
+        if full {
+            self.last_full_read = Some(now_ms);
+        }
         // The data a background retry got on a first start (`retry_ammo_data`).
         if self.ammo.is_none()
             && let Some(data) = self.ammo_arrived.lock().ok().and_then(|mut slot| slot.take())
@@ -720,31 +968,31 @@ impl LoadingPipeline {
         }
         // A press the screen did not confirm while the gun read loaded may be a shot missed; only
         // for artillery (a tank's or a machine gun's F printed it 558 times in one match).
-        if let Some(&(k, until)) = self.fire_keys.iter().rev().find(|&&(k, until)| !Self::open(k, until, now_ms) && k <= now_ms)
+        if let Some(p) = self.fire_keys.iter().rev().find(|p| !p.cannot_fire && !Self::open(p.at, p.until, now_ms) && p.at <= now_ms).copied()
             && !self.awaiting_load
             && self.artillery
         {
-            let when = if until == PENDING || until > k + FIRE_CONFIRM_MS { " (pressed on the full or scope map, waited until back on the minimap view)".to_owned() } else { String::new() };
-            log::info!("F with no shot confirmed on screen within {FIRE_CONFIRM_MS} ms{when} ({:.1} s): recorded later if an X matches the prediction", k as f64 / 1000.0);
-            self.unconfirmed.push(k);
+            let when = if p.until == PENDING || p.until > p.at + FIRE_CONFIRM_MS { " (pressed on the full or scope map, waited until back on the minimap view)".to_owned() } else { String::new() };
+            log::info!("F with no shot confirmed on screen within {FIRE_CONFIRM_MS} ms{when} ({:.1} s): recorded later if an X matches the prediction", p.at as f64 / 1000.0);
+            self.unconfirmed.push(p.at);
         }
-        self.fire_keys.retain(|&(k, until)| Self::open(k, until, now_ms) || k > now_ms);
+        self.fire_keys.retain(|p| Self::open(p.at, p.until, now_ms) || p.at > now_ms);
         let menu = read_menu(view, origin);
-        let loader_bar = read_loader_bar(view, origin);
-        let layout = label_x.and_then(|x| self.bar.layout(view, origin, x));
-        let gunner_slot = layout.as_ref().and_then(|l| gunner_bar_highlight(view, origin, l));
-        if let (Some(x), Some(l)) = (label_x, layout) {
-            self.open_bar = Some((x, l));
+        if !full {
+            // A probe between full reads: only what tells a shot.
+            let (_, _, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
+            let (countdown, progress) = self.read_countdown(view, origin, now_ms);
+            self.shot_by_menu(menu.is_some(), false, None, now_ms);
+            self.shot_by_slot(menu.is_some(), lit, countdown, progress, false, full_map, now_ms);
+            return;
         }
-        // Whether the gunner's bar shows a lit slot: the open bar without the menu (which hides
-        // the highlight), or under the full map the collapsed bar in the open bar's columns.
-        let lit = if full_map {
-            self.open_bar.filter(|(x, _)| label_x == Some(*x)).and_then(|(_, l)| gunner_strip_highlight(view, origin, &l))
-        } else if menu.is_none() {
-            layout.map(|_| gunner_slot)
-        } else {
-            None
-        };
+        let loader_bar = read_loader_bar(view, origin);
+        let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
+        self.label_other = self.label_watch && !full_map && self.watched_label(view, origin) == WatchedLabel::Other;
+        let held_bar = label_x.is_none() && held_x.is_some_and(|x| self.bar.layout(view, origin, x).is_some());
+        if layout.is_some() || held_bar || menu.as_ref().is_some_and(|m| m.seat == MenuSeat::Gunner) {
+            self.gunner_seen = Some(now_ms);
+        }
         // The loaded slot's charge from its capsule (1 bag Low, 2 Medium, 3 High). A weapon whose
         // shells have no charges shows no capsule or a single bag (TOS-1A none, M270 and BM-21
         // one), which says nothing of a charge.
@@ -770,9 +1018,7 @@ impl LoadingPipeline {
             let kind = self.icons.read_among(view, origin, l, slot, kinds.as_deref()).map(|m| m.kind);
             Some(BarShell { loaded: Loaded { slot, charge }, kind })
         });
-        let countdown_bar = self.countdown_bar(view, origin);
-        let countdown = countdown_bar.is_some_and(|bar| countdown_shown_in(view, origin, &bar));
-        let progress = countdown_bar.filter(|_| countdown).and_then(|bar| countdown_progress_in(view, origin, &bar));
+        let (countdown, progress) = self.read_countdown(view, origin, now_ms);
         let frame = LoadingFrame { t_ms: now_ms, menu: menu.as_ref(), countdown, progress, gunner_slot, loader_bar: loader_bar.as_ref() };
         let events = self.tracker.observe(&frame);
         // A countdown hidden before its end (the full map opened over it, the bar collapsed): once
@@ -834,9 +1080,11 @@ impl LoadingPipeline {
                 self.menu_restored = false;
             }
         }
+        self.menu_since = menu.as_ref().map(|_| self.menu_since.unwrap_or(now_ms));
         if let Some(menu) = &menu {
             self.charge_unread = menu.cards.iter().map(|card| card.charge == CardCharge::Hidden && !(1..=3).contains(&card.bags)).collect();
-            self.read_texts(view, origin, menu, now_ms);
+            let settled = !countdown && self.menu_since.is_some_and(|t| now_ms.saturating_sub(t) >= SETTLED_MENU_MS);
+            self.read_texts(view, origin, menu, settled, now_ms);
             self.last_selected.resize(menu.cards.len(), None);
             for (slot, &charge) in self.tracker.charges().iter().enumerate() {
                 if matches!(charge, SlotCharge::Selected(_)) && slot < self.last_selected.len() {
@@ -852,35 +1100,12 @@ impl LoadingPipeline {
         if due && !full_map {
             self.read_weapon(view, origin, now_ms);
         }
-        // A shot by how the game shows it: with no loader in his seat the loading menu pops up the
-        // moment the shell leaves (nothing is loaded) and the player picks the next one at once,
-        // often within the second, so the lit slot may never read dark;
-        // with a loader the menu never shows, the slot goes dark until he has loaded; on the full
-        // map the gunner cannot load, so the collapsed bar's slot stays dark. So after a lit slot
-        // (or a loading seen through), whichever comes first is the shot: the menu popping up, a
-        // loading starting, or the slot dark on two reads in a row (below).
-        let loaded_before = self.tracker.loaded().is_some() || self.ran_out || self.lit_since_shot;
-        let menu_popped = menu.is_some() && !self.menu_was_shown;
-        self.menu_was_shown = menu.is_some();
         let started = events.iter().any(|e| matches!(e, LoadingEvent::Started { .. }));
-        if loaded_before && !self.awaiting_load && (menu_popped || started) {
-            let what = if menu_popped { "loading menu popped up" } else { "loading started" };
-            let dark = self.first_dark_ms.filter(|&t| self.fired_reads > 0 && t <= now_ms).unwrap_or(now_ms);
-            let by_screen = (self.last_lit_ms.filter(|&t| t <= dark).unwrap_or(dark), now_ms);
-            self.lit_since_shot = false;
-            let keys = self.no_key_note(by_screen, now_ms);
-            match self.timed_by_key(by_screen, now_ms) {
-                Some(shot) => {
-                    self.shot = Some(shot);
-                    self.fired = true;
-                    self.fired_reads = 0;
-                    self.awaiting_load = true;
-                    self.reload_seen = false;
-                    log::info!("Fired: {what}{}", self.key_note(now_ms));
-                }
-                None => log::info!("{what} with no F pressed before: no shot recorded (seat or vehicle change, or a menu opened){keys}"),
-            }
-        }
+        let spent = events.iter().find_map(|e| match e {
+            LoadingEvent::Spent { since_ms, .. } => Some(*since_ms),
+            _ => None,
+        });
+        self.shot_by_menu(menu.is_some(), started, spent, now_ms);
         // A loading started: whatever was fired, the next shell is coming.
         if started {
             self.fired = false;
@@ -890,18 +1115,15 @@ impl LoadingPipeline {
                 LoadingEvent::Started { slot } => {
                     // Another loading: a charge picked by hand was for the shot before.
                     self.manual_charge = None;
+                    self.slot_pending = slot.is_none();
                     match slot {
-                        Some(s) => {
-                            let charge = self.tracker.charges().get(s).copied().unwrap_or(SlotCharge::Unknown);
-                            let loaded = self.with_shown_charge(Loaded { slot: s, charge });
-                            let known = self.charge_read(s) || loaded.charge == SlotCharge::None;
-                            log::info!("Loading: slot {}{}", s + 1, if known { "" } else { " (its charge not read for this loading)" });
-                            self.failed |= !known;
-                            self.note_loading(loaded, known);
-                            self.pick(loaded, known);
-                        }
+                        Some(s) => self.loading_slot(s),
                         None => log::info!("Loading"),
                     }
+                }
+                LoadingEvent::Spent { loaded, .. } => {
+                    let slot = loaded.map(|l| format!(" (slot {})", l.slot + 1)).unwrap_or_default();
+                    log::info!("Loading{slot} ended before the slot showed loaded: fired the moment it could");
                 }
                 LoadingEvent::Loaded(loaded) => {
                     self.fired = false;
@@ -917,76 +1139,14 @@ impl LoadingPipeline {
                 }
             }
         }
-        if self.awaiting_load {
-            // A menu after the shot: the gunner reloads, and seeing that takes his countdown.
-            if menu.is_some() {
-                self.reload_seen = false;
-            }
-            if countdown {
-                self.reload_seen = true;
-            }
+        // The slot of a loading that started before it showed.
+        if self.slot_pending
+            && let Some(Some(l)) = self.tracker.loading()
+        {
+            self.slot_pending = false;
+            self.loading_slot(l.slot);
         }
-        let loaded_before = (self.tracker.loaded().is_some() || self.ran_out || self.lit_since_shot) && !started;
-        match lit {
-            Some(Some(_)) => {
-                // Lit with no menu and no countdown after the reload was seen: the next shell is
-                // in. Its loading's end may not show as an end (sparse recordings, or the full map
-                // over it; waiting for it once missed a shot). The slot reads lit under the menu
-                // that pops at the shot and in the moment between picking the shell and the
-                // countdown (which once counted three loadings again), and a menu read during the
-                // loading is not another shot.
-                if self.awaiting_load && self.reload_seen && !countdown && menu.is_none() {
-                    self.awaiting_load = false;
-                }
-                self.fired_reads = 0;
-                if !self.awaiting_load {
-                    self.fired = false;
-                    self.last_lit_ms = Some(now_ms);
-                    let from = *self.lit_run_from.get_or_insert(now_ms);
-                    if now_ms.saturating_sub(from) >= ARM_LIT_MS {
-                        self.lit_since_shot = true;
-                    }
-                }
-            }
-            Some(None) if self.awaiting_load => {
-                // Dark with no menu: a loader's reload (on the full map the collapsed bar is dark
-                // whatever is loaded).
-                if !full_map && menu.is_none() {
-                    self.reload_seen = true;
-                }
-                self.lit_run_from = None;
-            }
-            Some(None) if loaded_before && !countdown && !self.fired => {
-                self.lit_run_from = None;
-                self.fired_reads += 1;
-                if self.fired_reads == 1 {
-                    self.first_dark_ms = Some(now_ms);
-                }
-                if self.fired_reads >= FIRED_READS {
-                    // `fired` either way: one decision per dark spell.
-                    self.fired = true;
-                    self.fired_reads = 0;
-                    self.lit_since_shot = false;
-                    let dark = self.first_dark_ms.unwrap_or(now_ms);
-                    let by_screen = (self.last_lit_ms.filter(|&t| t <= dark).unwrap_or(dark), dark);
-                    let keys = self.no_key_note(by_screen, now_ms);
-                    match self.timed_by_key(by_screen, now_ms) {
-                        Some(shot) => {
-                            self.awaiting_load = true;
-                            self.reload_seen = false;
-                            self.shot = Some(shot);
-                            log::info!("Fired: no lit slot on the ammo bar, waiting for the next loading{}", self.key_note(now_ms));
-                        }
-                        None => log::info!("No lit slot on the ammo bar with no F pressed before: no shot recorded{keys}"),
-                    }
-                }
-            }
-            Some(None) => {
-                self.fired_reads = 0;
-                self.lit_run_from = None;
-            }
-            None => self.fired_reads = 0,
-        }
+        self.shot_by_slot(menu.is_some(), lit, countdown, progress, started, full_map, now_ms);
         // What the gunner's bar shows loaded is what will be fired: a teammate's loading (no menu
         // on this screen, often no countdown either) or a charge the menu did not show.
         let confirmed = match (bar_loaded.filter(|_| menu.is_none()), self.bar_pending) {
@@ -1024,11 +1184,198 @@ impl LoadingPipeline {
                         log::info!("Ammo bar: slot {} · {} · icon {} (shell not decided)", loaded.slot + 1, charge_name(loaded.charge), bar.kind.unwrap_or("not recognised"));
                         self.failed = true;
                         self.current = None;
+                        self.shell_source = None;
                     }
                 }
             }
         }
         self.apply_manual();
+    }
+
+    /// A loading of slot `s` (0-based): its shell becomes the current one.
+    fn loading_slot(&mut self, s: usize) {
+        let charge = self.tracker.charges().get(s).copied().unwrap_or(SlotCharge::Unknown);
+        let loaded = self.with_shown_charge(Loaded { slot: s, charge });
+        let known = self.charge_read(s) || loaded.charge == SlotCharge::None;
+        log::info!("Loading: slot {}{}", s + 1, if known { "" } else { " (its charge not read for this loading)" });
+        self.failed |= !known;
+        self.note_loading(loaded, known);
+        self.pick(loaded, known);
+    }
+
+    /// A shot by how the game shows it: with no loader in his seat the loading menu pops up the
+    /// moment the shell leaves (nothing is loaded) and the player picks the next one at once,
+    /// often within the second, so the lit slot may never read dark; with a loader the menu never
+    /// shows, the slot goes dark until he has loaded; on the full map the gunner cannot load, so
+    /// the collapsed bar's slot stays dark. So after a lit slot (or a loading seen through),
+    /// whichever comes first is the shot: the menu popping up, a loading starting (here), or the
+    /// slot dark on `FIRED_READS` reads (`shot_by_slot`). A loading the tracker ended with its shell
+    /// gone (`spent`: when that loading began) is a shot whatever else was seen, unless one was
+    /// recorded since it began (a shell loaded from the loader seat can go unseen, and the wait for
+    /// it then held back the shots after).
+    fn shot_by_menu(&mut self, menu_shown: bool, started: bool, spent: Option<u64>, now_ms: u64) {
+        let loaded_before = self.tracker.loaded().is_some() || self.ran_out || self.lit_since_shot;
+        let menu_popped = menu_shown && !self.menu_was_shown;
+        self.menu_was_shown = menu_shown;
+        if menu_shown && self.last_lit_ms.is_some() {
+            self.unlit_since.get_or_insert(now_ms);
+        }
+        let spent = spent.filter(|&since| self.last_shot_ms.is_none_or(|t| t < since));
+        // The menu popping up after F: a shot, whatever the wait for the next shell or a loaded gun
+        // seen says (fired on the full map, the shell loaded from the loader seat, the vehicle just
+        // taken over). The menu popping up as the gunner sits down has no F, and a press a shot was
+        // recorded for is spent.
+        let keyed_pop = menu_popped && self.fire_keys.iter().any(|p| !p.cannot_fire && Self::open(p.at, p.until, now_ms));
+        if (loaded_before && !self.awaiting_load && (menu_popped || started)) || spent.is_some() || keyed_pop {
+            let what = match (menu_popped, started) {
+                (true, _) => "loading menu popped up",
+                (false, true) => "loading started",
+                (false, false) => "loading ended under the menu",
+            };
+            let (lit, change, before) = if menu_popped || !started {
+                (self.last_lit_ms, self.unlit_since.unwrap_or(now_ms), None)
+            } else {
+                // A loading keyed in the moment the shell left, taken as one a few reads later:
+                // the slot dark since the last countdown's last reading (when it started over from
+                // that), up to the new loading lighting it, tells the shot; failing that it came
+                // before the key that started the loading (the slot may never read dark).
+                let before = self.tracker.restarted_after();
+                let after_last = |t: u64| before.is_none_or(|b| t >= b);
+                let shown = self.tracker.started_ms().min(now_ms);
+                if let Some(dark) = self.unlit_since.filter(|&t| after_last(t)) {
+                    (self.last_lit_ms, dark, before)
+                } else if let Some((lit, dark, _)) = self.dark_spell.filter(|&(_, d, end)| after_last(d) && d <= shown + LOAD_SHOWN_WITHIN_MS && end + LOAD_SHOWN_WITHIN_MS >= shown) {
+                    (Some(lit), dark, before)
+                } else {
+                    let key = self.load_keys.iter().rev().find(|&&k| k <= shown && k + LOAD_SHOWN_WITHIN_MS >= shown).copied();
+                    let change = key.unwrap_or(shown);
+                    let lit = [before, self.last_lit_ms].into_iter().flatten().filter(|&t| t <= change).max();
+                    (lit, change, before)
+                }
+            };
+            let by_screen = (lit.filter(|&t| t <= change).unwrap_or(change), change);
+            // A loading that shows only now (its countdown hidden on the full map, or read
+            // sparsely) after a shot already recorded from the dark slot is that shot's reload.
+            if self.last_shot_ms.is_some_and(|t| t >= before.unwrap_or(by_screen.0)) && started && !menu_popped && spent.is_none() {
+                return;
+            }
+            self.lit_since_shot = false;
+            let keys = self.no_key_note(by_screen, now_ms);
+            match self.timed_by_key(by_screen, now_ms) {
+                Some(shot) => {
+                    self.shot = Some(shot);
+                    self.last_shot_ms = Some(shot.1);
+                    self.fired = true;
+                    self.fired_reads = 0;
+                    self.awaiting_load = true;
+                    self.reload_seen = false;
+                    self.reload_low = None;
+                    log::info!("Fired: {what}{}", self.key_note(now_ms));
+                    // The loading this shell came from is over: the next countdown is the reload.
+                    if menu_popped && self.tracker.spend() {
+                        log::info!("Loading ended with the shot");
+                    }
+                }
+                None => log::info!("{what} with no F pressed before: no shot recorded (seat or vehicle change, or a menu opened){keys}"),
+            }
+        }
+    }
+
+    /// The shot by the gunner's bar: the lit slot dark on `FIRED_READS` reads after it was lit for
+    /// a loaded or loading shell. And when the next shell is coming after a shot.
+    #[allow(clippy::too_many_arguments)]
+    fn shot_by_slot(&mut self, menu_shown: bool, lit: Option<Option<usize>>, countdown: bool, progress: Option<f64>, started: bool, full_map: bool, now_ms: u64) {
+        if self.awaiting_load {
+            // A menu after the shot: the gunner reloads, and seeing that takes his countdown.
+            if menu_shown {
+                self.reload_seen = false;
+            }
+            if countdown {
+                self.reload_seen = true;
+            }
+            // The next shell's countdown running, from whichever seat it is loaded (a player
+            // loading in the loader seat and firing from the gunner's full map never shows the
+            // gunner's bar lit).
+            if let Some(p) = progress {
+                let low = self.reload_low.map_or(p, |l| l.min(p));
+                self.reload_low = Some(low);
+                if low < RELOAD_FROM && p >= low + RELOAD_RUN {
+                    self.awaiting_load = false;
+                }
+            }
+        }
+        if lit == Some(None) && self.last_lit_ms.is_some() {
+            self.unlit_since.get_or_insert(now_ms);
+        }
+        let loaded_before = (self.tracker.loaded().is_some() || self.ran_out || self.lit_since_shot) && !started;
+        match lit {
+            Some(Some(_)) => {
+                // Lit after the reload was seen: the next shell is coming or in (the slot lights
+                // from the countdown's start and stays lit until the shot; a player firing the
+                // moment he can never shows it lit without the countdown, and waiting for that once
+                // lost every later shot). The slot reads lit under the menu that pops at the shot
+                // and in the moment between picking the shell and the countdown (which once
+                // counted three loadings again): the reload counts from its countdown on.
+                if self.awaiting_load && self.reload_seen {
+                    self.awaiting_load = false;
+                }
+                self.fired_reads = 0;
+                if let Some(dark) = self.unlit_since.take() {
+                    self.dark_spell = Some((self.last_lit_ms.unwrap_or(dark), dark, now_ms));
+                }
+                if !self.awaiting_load {
+                    self.fired = false;
+                    self.last_lit_ms = Some(now_ms);
+                    let from = *self.lit_run_from.get_or_insert(now_ms);
+                    // With the countdown on screen the slot is lit for a loading, not for a moment
+                    // as the gunner sits down.
+                    if countdown || now_ms.saturating_sub(from) >= ARM_LIT_MS {
+                        self.lit_since_shot = true;
+                    }
+                }
+            }
+            Some(None) if self.awaiting_load => {
+                // Dark with no menu: a loader's reload (on the full map the collapsed bar is dark
+                // whatever is loaded).
+                if !full_map && !menu_shown {
+                    self.reload_seen = true;
+                }
+                self.lit_run_from = None;
+            }
+            Some(None) if loaded_before && !countdown && !self.fired => {
+                self.lit_run_from = None;
+                self.fired_reads += 1;
+                if self.fired_reads == 1 {
+                    self.first_dark_ms = Some(now_ms);
+                }
+                let dark = self.first_dark_ms.unwrap_or(now_ms);
+                if self.fired_reads >= FIRED_READS && now_ms.saturating_sub(dark) >= READ_INTERVAL_MS {
+                    // `fired` either way: one decision per dark spell.
+                    self.fired = true;
+                    self.fired_reads = 0;
+                    self.lit_since_shot = false;
+                    let change = self.unlit_since.unwrap_or(dark);
+                    let by_screen = (self.last_lit_ms.filter(|&t| t <= change).unwrap_or(change), change);
+                    let keys = self.no_key_note(by_screen, now_ms);
+                    match self.timed_by_key(by_screen, now_ms) {
+                        Some(shot) => {
+                            self.awaiting_load = true;
+                            self.reload_seen = false;
+                            self.reload_low = None;
+                            self.shot = Some(shot);
+                            self.last_shot_ms = Some(shot.1);
+                            log::info!("Fired: no lit slot on the ammo bar, waiting for the next loading{}", self.key_note(now_ms));
+                        }
+                        None => log::info!("No lit slot on the ammo bar with no F pressed before: no shot recorded{keys}"),
+                    }
+                }
+            }
+            Some(None) => {
+                self.fired_reads = 0;
+                self.lit_run_from = None;
+            }
+            None => self.fired_reads = 0,
+        }
     }
 
     /// The current shell is the bar's: its slot, at its charge, of its icon's type.
@@ -1062,6 +1409,7 @@ impl LoadingPipeline {
         };
         let name = pick.shell.name.clone();
         self.current = Some(pick);
+        self.shell_source = Some("bar");
         Some(name)
     }
 
@@ -1161,6 +1509,7 @@ impl LoadingPipeline {
         self.last_text = None;
         self.reported_charges.clear();
         self.current = None;
+        self.shell_source = None;
         self.tracker = LoadingTracker::default();
         self.loader = None;
         self.loader_pending = None;
@@ -1185,17 +1534,31 @@ impl LoadingPipeline {
         self.chosen = None;
     }
 
-    /// The shot of a screen change: at the first F press within `FIRE_CONFIRM_MS` before it and not
-    /// before the slot last read lit (less a read interval: the slot goes dark as the gun fires), or
-    /// failing that the last press within `FIRE_CONFIRM_MS` (F is the only key that fires, and the
-    /// slot may stay lit after the shot: 0.8–1.4 s on the Centurion AVRE and now and then 0.65 s
-    /// on the 2S33, going by where those shots' X appeared); the key's time is the shot's. With no
-    /// press, none when presses come through (`keys_live`), else between the screen's reads. Every
-    /// press up to now is spent.
+    /// The shot of a screen change (`by_screen`: the last read with the slot lit, the first read
+    /// since without): at the first F press that the change can follow (`SHOWN_AFTER_MS`: a
+    /// player pressing again and again fires with the first press the gun takes), or failing that
+    /// the last press before the change within `FIRE_CONFIRM_MS` (F is the only key that fires,
+    /// and the slot may stay lit after the shot: 0.8–1.4 s on the Centurion AVRE and now and then
+    /// 0.65 s on the 2S33, going by where those shots' X appeared); presses with the countdown
+    /// well short of its end only when no other fits. The key's time is the shot's. With no press,
+    /// none when presses come through (`keys_live`), else between the screen's reads. Every press
+    /// up to now is spent.
     fn timed_by_key(&mut self, by_screen: (u64, u64), now_ms: u64) -> Option<(u64, u64)> {
-        let recent: Vec<u64> = self.fire_keys.iter().filter(|&&(k, until)| Self::open(k, until, now_ms)).map(|&(k, _)| k).collect();
-        let key = recent.iter().copied().find(|&k| k + READ_INTERVAL_MS >= by_screen.0).or_else(|| recent.last().copied());
-        self.fire_keys.retain(|&(k, _)| k > now_ms);
+        let (lit, change) = by_screen;
+        let (soonest, latest) = SHOWN_AFTER_MS;
+        self.shot_keyed = false;
+        let open: Vec<Press> = self.fire_keys.iter().filter(|p| Self::open(p.at, p.until, now_ms)).copied().collect();
+        let before = |p: &&Press| p.at + soonest <= change;
+        let key = open
+            .iter()
+            .filter(|p| !p.cannot_fire)
+            .find(|p| before(p) && p.at + latest > lit)
+            .or_else(|| open.iter().filter(|p| !p.cannot_fire).filter(before).last())
+            .or_else(|| open.iter().filter(before).last())
+            .or_else(|| open.last())
+            .map(|p| p.at);
+        self.fire_keys.retain(|p| p.at > now_ms);
+        self.shot_keyed = key.is_some();
         match key {
             Some(k) => Some((k, k)),
             None if self.keys_live => None,
@@ -1208,18 +1571,18 @@ impl LoadingPipeline {
     /// that came too early for the rule (a shot fired between two loading reads once went
     /// unrecorded although the recorder logged three F presses).
     fn no_key_note(&self, by_screen: (u64, u64), now_ms: u64) -> String {
-        let recent: Vec<String> = self.fire_keys.iter().filter(|&&(k, until)| Self::open(k, until, now_ms)).map(|&(k, _)| format!("{} ms ago", now_ms - k)).collect();
-        let earliest = (by_screen.0.saturating_sub(READ_INTERVAL_MS) as i64 - now_ms as i64).unsigned_abs();
+        let recent: Vec<String> = self.fire_keys.iter().filter(|p| Self::open(p.at, p.until, now_ms)).map(|p| format!("{} ms ago", now_ms - p.at)).collect();
+        let earliest = (by_screen.0.saturating_sub(SHOWN_AFTER_MS.1) as i64 - now_ms as i64).unsigned_abs();
         if recent.is_empty() {
             format!("; no F in these {FIRE_CONFIRM_MS} ms")
         } else {
-            format!("; F received: {}, a shot counts from {earliest} ms ago at the earliest (last lit less one read interval)", recent.join(", "))
+            format!("; F received: {}, a shot counts from {earliest} ms ago at the earliest (last lit less {} ms)", recent.join(", "), SHOWN_AFTER_MS.1)
         }
     }
 
     fn key_note(&self, now_ms: u64) -> String {
         match self.shot {
-            Some((a, b)) if a == b => format!(" (confirmed on screen {} ms after F)", now_ms.saturating_sub(a)),
+            Some((a, _)) if self.shot_keyed => format!(" (confirmed on screen {} ms after F)", now_ms.saturating_sub(a)),
             _ => " (no F received, recorded from the screen)".to_owned(),
         }
     }
@@ -1230,7 +1593,7 @@ impl LoadingPipeline {
         let (Some(ammo), Some(label)) = (&self.ammo, &self.weapon_label) else { return };
         let names: Vec<&str> = self.cards.iter().flatten().map(|c| c.name.as_str()).collect();
         let c = crate::stats::cycles();
-        let decided = ammo.weapon_for_label_and_cards(label, &names);
+        let decided = ammo.weapon_for_menu(label, &names, self.cards.len());
         let cycles = crate::stats::cycles().saturating_sub(c);
         self.cost[2].0 += cycles;
         self.cost[2].1 += 1;
@@ -1243,6 +1606,14 @@ impl LoadingPipeline {
         };
         // A gun picked by hand stands while this label is on screen.
         if self.weapon_by_hand {
+            return;
+        }
+        // No card read yet, or none that fits a shell of a weapon the label can name (the menu
+        // fading in after a shot reads as one garbled card for a frame): a label that can name the
+        // weapon in use keeps it (a converted weapon shows the original's label, and its cards
+        // decided it before).
+        let cards_fit = !names.is_empty() && ammo.cards_fit_label(label, &names);
+        if !cards_fit && self.weapon.as_deref().is_some_and(|w| w != weapon && ammo.label_weapons(label).contains(&w)) {
             return;
         }
         if self.weapon.as_deref() != Some(weapon) {
@@ -1266,7 +1637,7 @@ impl LoadingPipeline {
     }
 
     /// Card text when the cards first show or a card's charge changed since it was read.
-    fn read_texts(&mut self, view: &FrameView, origin: (i32, i32), menu: &Menu, now_ms: u64) {
+    fn read_texts(&mut self, view: &FrameView, origin: (i32, i32), menu: &Menu, settled: bool, now_ms: u64) {
         let layout = (menu.seat, menu.cards.len());
         if self.layout.is_some_and(|(_, n)| n != layout.1) {
             // Other cards (another weapon, or a frame caught mid-fade): read them again.
@@ -1276,11 +1647,21 @@ impl LoadingPipeline {
         self.layout = Some(layout);
         self.cards.resize_with(menu.cards.len(), || None);
         let charges = self.tracker.charges().to_vec();
+        let known = self.weapon.is_some();
+        let due = |t: Option<u64>| t.is_none_or(|t| now_ms.saturating_sub(t) >= TEXT_INTERVAL_MS);
+        // A card not read yet or whose charge changed, or any while the weapon is not decided.
         let stale = self.cards.iter().zip(&charges).any(|(c, &now)| c.as_ref().is_none_or(|c| c.charge != now && now != SlotCharge::Unknown));
-        if !stale && self.weapon.is_some() || self.last_text.is_some_and(|t| now_ms.saturating_sub(t) < TEXT_INTERVAL_MS) {
+        // While the cards' text size is being decided (`card_fit`), a card not read against the
+        // weapon's shells (its name or VEL value) is read again each interval, on a clock of its
+        // own so a charge change is still read at once.
+        let unread = self.retry_unread && known && self.cards.iter().flatten().any(|c| !c.matched || c.velocity.is_none());
+        if (stale || !known) && due(self.last_text) {
+            self.last_text = Some(now_ms);
+        } else if unread && due(self.last_retry) {
+            self.last_retry = Some(now_ms);
+        } else {
             return;
         }
-        self.last_text = Some(now_ms);
         let c = crate::stats::cycles();
         // Card names compared with the names the cards can show: the decided weapon's shells, or
         // those of every weapon the label can name (a conversion's cards decide between them).
@@ -1291,11 +1672,33 @@ impl LoadingPipeline {
         };
         let weapons: Vec<&str> = weapons.iter().map(String::as_str).collect();
         let ammo = self.ammo.as_ref();
-        let texts = read_card_texts_among(view, origin, menu, &self.reader, &|| ammo.map_or_else(Vec::new, |a| a.card_velocities(&weapons)), &|velocity| ammo.map_or_else(Vec::new, |a| a.card_texts(&weapons, velocity)));
+        let velocities = || ammo.map_or_else(Vec::new, |a| a.card_velocities(&weapons));
+        let candidates = |velocity| ammo.map_or_else(Vec::new, |a| a.card_texts(&weapons, velocity));
+        let texts = read_card_texts_among(view, origin, menu, &self.reader, &velocities, &candidates);
+        // A card reads when its name matched a shell of the weapon and its VEL value read.
+        let reads = |texts: &[CardText]| texts.iter().filter(|t| t.matched.is_some() && t.velocity.is_some()).count();
+        let read = reads(&texts);
+        let named = texts.iter().filter(|t| t.matched.is_some()).count();
+        let valued = texts.iter().filter(|t| t.velocity.is_some()).count();
+        // VEL values read at this size but no name matched the decided weapon's shells: the cards
+        // are another weapon's (a conversion decided before its cards read), no measure of the size.
+        let maybe_other = known && named == 0 && valued * 2 >= texts.len();
+        if settled && !weapons.is_empty() && ammo.is_some() && !maybe_other {
+            // Cards left unread: the same cards with the templates at the other sizes too (about 20 ms
+            // each, as reading fails slowly at a wrong size).
+            let others = if read < texts.len() { self.others.iter().map(|(m, reader)| (*m, reads(&read_card_texts_among(view, origin, menu, reader, &velocities, &candidates)))).collect() } else { Vec::new() };
+            self.text_health = Some(CardHealth { cards: texts.len(), read, others });
+        }
         self.count(0, c);
         for ((slot, text), &charge) in self.cards.iter_mut().zip(texts).zip(&charges) {
+            // A card read against the weapon's shells with its VEL value stays until its charge
+            // changes: the read again is for the cards that did not read.
+            if slot.as_ref().is_some_and(|c| c.matched && c.velocity.is_some() && (c.charge == charge || charge == SlotCharge::Unknown)) {
+                continue;
+            }
+            let matched = text.matched.is_some();
             if let Some(name) = text.name.filter(|n| n.len() >= 2) {
-                *slot = Some(CardRead { name, velocity: text.velocity, charge });
+                *slot = Some(CardRead { name, velocity: text.velocity, charge, matched });
             }
         }
     }
@@ -1368,6 +1771,7 @@ impl LoadingPipeline {
         if self.current.as_ref() != Some(&pick) {
             self.current = Some(pick);
         }
+        self.shell_source = Some(if self.cards.get(loaded.slot).is_some_and(Option::is_some) { "card" } else { "data" });
         true
     }
 
@@ -1461,6 +1865,19 @@ impl LoadingPipeline {
         self.apply_manual();
     }
 
+    /// The seat the loading UI showed at the last read: the menu's, else the gunner's bar seen
+    /// lately, else the loader's layout.
+    fn seat(&self) -> Option<&'static str> {
+        let now = self.last_full_read?;
+        let recent = |t: u64, within: u64| now.saturating_sub(t) <= within;
+        match &self.menu {
+            Some((menu, at)) if recent(*at, 2 * READ_INTERVAL_MS) => Some(if menu.seat == MenuSeat::Gunner { "gunner" } else { "loader" }),
+            _ if self.gunner_seen.is_some_and(|t| recent(t, GUNNER_SEEN_MS)) => Some("gunner"),
+            _ if self.loader.is_some_and(|(_, t)| recent(t, LOADER_SEEN_MS)) => Some("loader"),
+            _ => None,
+        }
+    }
+
     /// The shell picked for the slot the picks go to (`None`: as read again).
     fn set_manual_shell(&mut self, shell: Option<String>) {
         let slot = self.pick_slot();
@@ -1472,7 +1889,7 @@ impl LoadingPipeline {
         }
         let at = slot.map_or("the next slot loaded".to_owned(), |s| format!("slot {}", s + 1));
         log::info!("Shell picked by hand: {} for {at} (read {}, card {})", shell.as_deref().unwrap_or("Auto"), read.as_deref().unwrap_or("nothing"), card.as_deref().unwrap_or("not read"));
-        crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "shell", weapon: self.weapon.clone(), slot: slot.map(|s| s as u32 + 1), picked: shell, read, card }));
+        crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "shell", weapon: self.weapon.clone(), slot: slot.map(|s| s as u32 + 1), picked: shell, read, card, seat: self.seat(), source: self.shell_source }));
     }
 
     /// This shot's charge picked (`None`: as read again).
@@ -1482,20 +1899,21 @@ impl LoadingPipeline {
         self.manual_charge = charge.map(|c| (slot, c));
         log::info!("Charge picked by hand: {} (read {})", charge.map_or("Auto", charge_word), read.map_or("nothing", charge_word));
         let picked = charge.map(|c| charge_word(c).to_owned());
-        crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "charge", weapon: self.weapon.clone(), slot: slot.map(|s| s as u32 + 1), picked, read: read.map(|c| charge_word(c).to_owned()), card: None }));
+        crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "charge", weapon: self.weapon.clone(), slot: slot.map(|s| s as u32 + 1), picked, read: read.map(|c| charge_word(c).to_owned()), card: None, seat: self.seat(), source: self.shell_source }));
     }
 
     /// The gun picked by hand: its cards read and its shells listed from now on, until another
     /// weapon's label is read.
     fn set_manual_weapon(&mut self, weapon: &str) {
         log::info!("Gun picked by hand: {weapon} (recognised {}, label {})", self.weapon.as_deref().unwrap_or("none"), self.weapon_label.as_deref().unwrap_or("not read"));
-        crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "gun", weapon: Some(weapon.to_owned()), slot: None, picked: Some(weapon.to_owned()), read: self.weapon.clone(), card: self.weapon_label.clone() }));
+        crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "gun", weapon: Some(weapon.to_owned()), slot: None, picked: Some(weapon.to_owned()), read: self.weapon.clone(), card: self.weapon_label.clone(), seat: self.seat(), source: None }));
         if self.weapon.as_deref() != Some(weapon) {
             // The other gun's shells, cards and bar reading go: read again as this gun's.
             self.manual.clear();
             self.manual_next = None;
             self.manual_charge = None;
             self.current = None;
+            self.shell_source = None;
             self.cards.clear();
             self.last_selected.clear();
             self.last_text = None;
@@ -1703,7 +2121,7 @@ mod tests {
             return;
         }
         p.weapon = Some("L9A1 165mm".into());
-        p.cards = vec![Some(CardRead { name: "AP".into(), velocity: Some(239), charge: SlotCharge::None })];
+        p.cards = vec![Some(CardRead { name: "AP".into(), velocity: Some(239), charge: SlotCharge::None, matched: false })];
         let none = Loaded { slot: 0, charge: SlotCharge::None };
         assert_eq!(p.candidates(none).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["L33A1"], "card read wrong");
         p.cards = vec![None];
@@ -1781,9 +2199,36 @@ mod tests {
             p.fire_key(k);
         }
         assert_eq!(p.timed_by_key((51_000, 51_100), 51_100), Some((50_600, 50_600)));
+        // F pressed every 150 ms through the loading's end (a 2S33 in a recording): the slot read
+        // lit at 870 ms, dark at 940 ms, so the press at 840 ms, not the one at 720 ms before it.
+        for k in [55_570, 55_720, 55_840, 55_870] {
+            p.fire_key(k);
+        }
+        assert_eq!(p.timed_by_key((55_870, 55_940), 55_940), Some((55_840, 55_840)));
         // A press older than `FIRE_CONFIRM_MS` is no shot.
         p.fire_key(60_000);
         assert_eq!(p.timed_by_key((61_600, 61_700), 61_700), None);
+    }
+
+    #[test]
+    fn a_press_well_before_the_countdown_ends_is_a_shot_only_if_no_other_fits() {
+        let mut p = LoadingPipeline::new();
+        p.keys_live();
+        p.last_progress = Some((10_000, 0.5));
+        p.fire_key(10_100);
+        assert!(p.fire_keys[0].cannot_fire);
+        assert!(p.wanted((0, 0), 10_150).is_some(), "a full read is due");
+        p.last_full_read = Some(10_150);
+        assert!(p.wanted((0, 0), 10_200).is_none(), "an early press is not probed for");
+        // The countdown near its end: probed for, and the shot's press over the early one.
+        p.last_progress = Some((14_600, 0.95));
+        p.fire_key(14_700);
+        assert!(p.wanted((0, 0), 14_750).is_some());
+        assert_eq!(p.timed_by_key((14_700, 14_800), 14_800), Some((14_700, 14_700)));
+        // Only an early press: still the shot's.
+        p.last_progress = Some((20_000, 0.5));
+        p.fire_key(20_100);
+        assert_eq!(p.timed_by_key((20_150, 20_300), 20_300), Some((20_100, 20_100)));
     }
 
     #[test]

@@ -24,6 +24,8 @@ fn strip(elevation: f64, azimuth: f64) -> AimStrip {
             AimRow { axis: Axis::Azimuth, current: azimuth, target: 56.78, tolerance: 0.05, label_y: 1317, value_y: 1341, beyond_reach: false },
         ],
         mirror: false,
+        lost: false,
+        stale: false,
         scale: 1.0,
     }
 }

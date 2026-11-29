@@ -47,7 +47,7 @@ fn show(overlay: &Overlay, k: i32) {
             AimRow { axis: Axis::Elevation, current: 10.0, target: 10.5 + f64::from(k), tolerance: 0.05, label_y: OFF + 500, value_y: OFF + 523, beyond_reach: false },
             AimRow { axis: Axis::Azimuth, current: 200.0, target: 201.0, tolerance: 0.05, label_y: OFF + 556, value_y: OFF + 579, beyond_reach: false },
         ],
-        mirror: false,
+        mirror: false, lost: false, stale: false,
         scale: 1.0,
     }));
     overlay.show_map(Some(MapMarks { left: OFF, top: OFF, size: 882, small: false, marks: vec![mark.clone()], coarse_m: 5.0, blast: None, planning: None, follow: None, pred: None, scale: 1.0 }));

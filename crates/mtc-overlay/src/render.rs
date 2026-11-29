@@ -236,6 +236,12 @@ fn bitmap_properties(options: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OP
     }
 }
 
+/// A drawing kept in a bitmap of a surface's device (`Surface::keep`); made again after a device loss.
+pub struct Kept {
+    bitmap: ID2D1Bitmap1,
+    size: (u32, u32),
+}
+
 impl Surface {
     /// A surface drawing into `width` × `height` premultiplied BGRA pixels in memory.
     pub fn offscreen(graphics: &Rc<Graphics>, width: u32, height: u32) -> windows::core::Result<Self> {
@@ -826,6 +832,86 @@ impl Surface {
             self.context.DrawBitmap(&bitmap, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         }
         Ok(())
+    }
+
+    /// Premultiplied BGRA pixels, `width` × `height`, kept as a bitmap of the surface's device
+    /// (for `draw_turned`); made again after a device loss.
+    pub fn picture(&self, bgra: &[u8], width: u32, height: u32) -> windows::core::Result<Kept> {
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_NONE;
+        unsafe {
+            let size = D2D_SIZE_U { width, height };
+            let bitmap = self.context.CreateBitmap(size, Some(bgra.as_ptr().cast()), width * 4, &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE))?;
+            Ok(Kept { bitmap, size: (width, height) })
+        }
+    }
+
+    /// A kept picture with its point `anchor` (picture px) at `at` (surface px before the scale),
+    /// `scale` surface px a picture px, turned `degrees` clockwise on screen about `at`.
+    pub fn draw_turned(&self, kept: &Kept, anchor: (f32, f32), at: (f32, f32), scale: f32, degrees: f32) {
+        use windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (m11, m12, m21, m22) = (scale * cos, scale * sin, -scale * sin, scale * cos);
+        let m31 = at.0 - (anchor.0 * m11 + anchor.1 * m21);
+        let m32 = at.1 - (anchor.0 * m12 + anchor.1 * m22);
+        unsafe {
+            let mut t = Matrix3x2::default();
+            self.context.GetTransform(&mut t);
+            let turned = Matrix3x2 {
+                M11: m11 * t.M11 + m12 * t.M21,
+                M12: m11 * t.M12 + m12 * t.M22,
+                M21: m21 * t.M11 + m22 * t.M21,
+                M22: m21 * t.M12 + m22 * t.M22,
+                M31: m31 * t.M11 + m32 * t.M21 + t.M31,
+                M32: m31 * t.M12 + m32 * t.M22 + t.M32,
+            };
+            self.context.SetTransform(&turned);
+            let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: kept.size.0 as f32, bottom: kept.size.1 as f32 };
+            self.context.DrawBitmap(&kept.bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            self.context.SetTransform(&t);
+        }
+    }
+
+    /// Draws `draw` into a new bitmap `size` px big (at the surface's scale, its top-left the
+    /// bitmap's), to draw again with `draw_kept` without redrawing it. Not between `begin` and `end`.
+    pub fn keep(&self, size: (u32, u32), draw: impl FnOnce(&Self) -> windows::core::Result<()>) -> windows::core::Result<Kept> {
+        unsafe {
+            let previous = self.context.GetTarget()?;
+            let bitmap = self.context.CreateBitmap(D2D_SIZE_U { width: size.0.max(1), height: size.1.max(1) }, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
+            self.context.SetTarget(&bitmap);
+            self.context.BeginDraw();
+            self.context.Clear(Some(&rgba(0, 0, 0, 0.0)));
+            let k = self.scale.get();
+            self.context.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
+            let drawn = draw(self);
+            self.context.SetTransform(&Matrix3x2::identity());
+            let ended = self.context.EndDraw(None, None);
+            self.context.SetTarget(&previous);
+            drawn?;
+            ended?;
+            Ok(Kept { bitmap, size })
+        }
+    }
+
+    /// A drawing kept by `keep`, its top-left at `at` (surface px before the scale, as other drawings).
+    pub fn draw_kept(&self, kept: &Kept, at: (f32, f32)) {
+        use windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        unsafe {
+            let mut transform = Matrix3x2::default();
+            self.context.GetTransform(&mut transform);
+            self.context.SetTransform(&Matrix3x2::identity());
+            let (x, y) = (transform.M11 * at.0 + transform.M31, transform.M22 * at.1 + transform.M32);
+            let dest = D2D_RECT_F { left: x.round(), top: y.round(), right: x.round() + kept.size.0 as f32, bottom: y.round() + kept.size.1 as f32 };
+            self.context.DrawBitmap(&kept.bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            self.context.SetTransform(&transform);
+        }
+    }
+
+    /// A straight line, without the path geometry `polyline` builds.
+    pub fn line(&self, a: (f32, f32), b: (f32, f32), color: D2D1_COLOR_F, width: f32) {
+        unsafe {
+            self.brush.SetColor(&color);
+            self.context.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, &self.brush, width, None);
+        }
     }
 
     pub fn fill_rect(&self, rect: D2D_RECT_F, color: D2D1_COLOR_F) {

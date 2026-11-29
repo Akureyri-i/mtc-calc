@@ -153,6 +153,20 @@ pub struct Prediction {
     pub time_s: f64,
 }
 
+/// One shot's flight for the flight panel: the ground along its line of fire a little past where
+/// it comes down and the shell's path there (one point every 1/60 s from launch), in metres from
+/// the gun and above the gun's ground, and the charge it flies at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlightPath {
+    pub distance_m: f64,
+    pub landing_m: f64,
+    pub ground: Vec<(f64, f64)>,
+    pub path: Vec<(f64, f64)>,
+    pub charge: Option<ChargeLevel>,
+    /// The shell's data `type` ("HE").
+    pub kind: String,
+}
+
 /// The selected target's terrain profile: the ground along the line from the gun and the
 /// arcs over it, in metres from the gun and above the gun's ground.
 #[derive(Clone, Debug, PartialEq)]
@@ -411,6 +425,31 @@ impl FireControl {
         self.launch().impact(&pick.shell.projectile(), elevation, along)
             .map(|(x, time_s)| Prediction { map: at(x), distance_m: x, time_s })
             .filter(|p| (0.0..=1.0).contains(&p.map.0) && (0.0..=1.0).contains(&p.map.1))
+    }
+
+    /// The flight of the loaded shell fired from `gun` at `reading` that comes down at `landing`
+    /// (`landing_from` with the same gun and reading), over the ground the landing was found on.
+    pub fn flight_path(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), landing: &Prediction) -> Option<FlightPath> {
+        let (map, pick) = (self.map?, self.shell.as_ref().filter(|p| p.charge_known)?);
+        let guard = self.heights.lock().expect("heights lock");
+        let heights = match &guard.1 {
+            Heights::Loading => return None,
+            heights => heights,
+        };
+        let ground = |p: (f64, f64)| match heights {
+            Heights::Ready(Some(h), terrain) => terrain.as_ref().unwrap_or(h).height_m(p.0, p.1),
+            _ => 0.0,
+        };
+        let (du, dv) = (azimuth.to_radians().sin(), -azimuth.to_radians().cos());
+        let size = map.size_m();
+        let at = |x: f64| ((gun.0 + du * x / size).clamp(0.0, 1.0), (gun.1 + dv * x / size).clamp(0.0, 1.0));
+        let base = ground(gun);
+        let end = landing.distance_m * 1.06;
+        let line: Vec<(f64, f64)> = (0..=120).map(|i| end * f64::from(i) / 120.0).map(|x| (x, ground(at(x)) - base)).collect();
+        let landing_m = ground(landing.map) - base;
+        let mut path = self.launch().trajectory(&pick.shell.projectile(), elevation, landing.distance_m, 500.0);
+        path.push((landing.distance_m, landing_m));
+        Some(FlightPath { distance_m: landing.distance_m, landing_m, ground: line, path, charge: pick.loaded_charge(), kind: pick.shell.kind.clone() })
     }
 
     /// Where the loaded shell lands fired now, as last worked out.
@@ -684,6 +723,9 @@ impl FireControl {
                 let cached = mtc_maps::heightmap_path(map).is_file();
                 (if cached { Ok(()) } else { mtc_maps::download(map, mtc_maps::HEIGHTMAP_FILE).map(drop) }).and_then(|()| mtc_maps::load_heightmap(map))
             };
+            if map.heightmap.is_some() && !mtc_maps::heightmap_path(map).is_file() {
+                mtc_maps::note_missing(mtc_maps::Kind::Heightmap, 1);
+            }
             let mut result = attempt_load();
             let mut attempt = 0;
             let heightmap = loop {

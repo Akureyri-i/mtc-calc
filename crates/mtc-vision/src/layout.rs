@@ -247,6 +247,9 @@ pub struct Placement {
     pub layout: UiLayout,
     /// Map containers found on screen at this configuration (`Located::NONE`: the rules).
     pub located: Located,
+    /// The bottom group (angle readout, ammo bar, loading UI) found this many px (reference
+    /// geometry) off where its rule puts it.
+    pub bottom_shift: (i32, i32),
 }
 
 impl Placement {
@@ -259,7 +262,7 @@ impl Placement {
     }
 
     pub fn new(origin: (i32, i32), layout: UiLayout) -> Self {
-        Self { origin, layout, located: Located::NONE }
+        Self { origin, layout, located: Located::NONE, bottom_shift: (0, 0) }
     }
 
     /// A map view's container in the client (left, top, side): as found on screen, else by rule.
@@ -290,7 +293,14 @@ impl Placement {
     /// The client origin the bottom group's recognizers work at: the frame's own at the reference
     /// (read as captured), else `VIRTUAL_ORIGIN` (read from `bottom_remap`).
     pub fn bottom_origin(&self) -> (i32, i32) {
-        if self.is_reference() { self.origin } else { Self::VIRTUAL_ORIGIN }
+        if self.is_reference() { (self.origin.0 + self.bottom_shift.0, self.origin.1 + self.bottom_shift.1) } else { Self::VIRTUAL_ORIGIN }
+    }
+
+    /// The reference geometry's bottom group onto this client: the rule's, moved by
+    /// `bottom_shift`.
+    fn bottom_similarity(&self) -> Similarity {
+        let b = self.layout.bottom();
+        Similarity { tx: b.tx + b.s * f64::from(self.bottom_shift.0), ty: b.ty + b.s * f64::from(self.bottom_shift.1), ..b }
     }
 
     /// A point the bottom group's recognizers gave (at `bottom_origin`), in frame coordinates.
@@ -299,7 +309,7 @@ impl Placement {
             return (x, y);
         }
         let (vx, vy) = Self::VIRTUAL_ORIGIN;
-        let (cx, cy) = self.layout.bottom().to_client((x - f64::from(vx), y - f64::from(vy)));
+        let (cx, cy) = self.bottom_similarity().to_client((x - f64::from(vx), y - f64::from(vy)));
         (cx + f64::from(self.origin.0), cy + f64::from(self.origin.1))
     }
 
@@ -319,7 +329,7 @@ impl Placement {
             rect
         } else {
             let (vx, vy) = Self::VIRTUAL_ORIGIN;
-            source_rect(&self.layout.bottom(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), self.origin, 1)
+            source_rect(&self.bottom_similarity(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), self.origin, 1)
         };
         let (x0, y0) = (x.clamp(0, size.0 as i32), y.clamp(0, size.1 as i32));
         let (x1, y1) = ((x + w).clamp(0, size.0 as i32), (y + h).clamp(0, size.1 as i32));
@@ -330,7 +340,7 @@ impl Placement {
     /// covering `bottom_source(rect)`); off the reference only.
     pub fn bottom_remap(&self, source: &FrameView, rect: (i32, i32, i32, i32)) -> Remapped {
         let (vx, vy) = Self::VIRTUAL_ORIGIN;
-        remap(source, self.origin, &self.layout.bottom(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), Self::VIRTUAL_ORIGIN)
+        remap(source, self.origin, &self.bottom_similarity(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), Self::VIRTUAL_ORIGIN)
     }
 
     /// The client rectangle the seat menu's reader is given: the frame's at the reference, else the
