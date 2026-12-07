@@ -210,6 +210,8 @@ gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 
 The output names the commit and the workflow the file was built from. The SHA-256 of the ammunition data the program carries is in the summary of that workflow run.
 
+To check that the file was built from this source alone, build the tagged commit yourself with `python -I tools/build/package.py`. With Rust 1.99.1 and the C++ toolset the release is linked with, MSVC 14.44.35207 (Visual Studio 2022 17.14), the result is byte for byte the released file, as long as the wiki's ammunition data has not changed since: compare the SHA-256 of the data it carries with the one in the workflow summary. Another C++ toolset builds a program that works the same, with a different checksum.
+
 ## Credits
 
 - [artillery-calculator](https://github.com/grand-hawk/artillery-calculator) by grand-hawk (MIT): the ballistics model and map configuration this project started from. Its map service provides the map pictures and height data.
