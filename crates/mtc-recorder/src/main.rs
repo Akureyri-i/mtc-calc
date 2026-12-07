@@ -7,6 +7,11 @@
 //! - Continuous (F6): toggles saving every frame at `--rate`.
 //! - Map: while the full map (V1) or the scope map (V2) is open, frames are saved at `--map-rate`
 //!   without any key, so a whole match can be recorded while playing normally.
+//!
+//! Saved frames keep only what `--keep` says (`mtc_vision::kept`: the regions the HUD reads, or
+//! the whole bottom band with the maps for a UI not read yet), the rest painted black; marks and
+//! snapshots, and a periodic frame every `--full-every` seconds, are kept whole. Recording stops
+//! when the disk's free space falls under `--min-free-gb` or the session passes `--max-gb`.
 
 mod capture;
 mod hotkeys;
@@ -59,6 +64,19 @@ pub struct Args {
     pub snapshot_key: String,
     #[arg(long, default_value = "F6")]
     pub continuous_key: String,
+    /// What saved frames keep: hud (the regions the HUD reads), bottom (the whole bottom band with
+    /// the maps; for a UI the HUD does not read yet), full.
+    #[arg(long, default_value = "hud")]
+    pub keep: mtc_vision::kept::Keep,
+    /// A periodic frame kept whole at least every N seconds (0: never).
+    #[arg(long, default_value_t = 60.0)]
+    pub full_every: f64,
+    /// Stop when the disk holding the session has less free space than this (GB).
+    #[arg(long, default_value_t = 20.0)]
+    pub min_free_gb: f64,
+    /// Stop when the session's frames pass this size (GB; 0: no limit).
+    #[arg(long, default_value_t = 30.0)]
+    pub max_gb: f64,
 }
 
 /// State shared between the hotkey thread, the capture callback and the writers.
@@ -125,6 +143,13 @@ fn main() {
         args.mark_key, args.history, args.follow, args.snapshot_key, args.continuous_key
     );
     println!("  A frame saved every {} s; Ctrl+C ends.", args.periodic);
+    println!(
+        "  Frames keep: {} (marks, snapshots and a frame every {} s whole); stops under {} GB free or past {} GB.",
+        args.keep.name(),
+        args.full_every,
+        args.min_free_gb,
+        args.max_gb
+    );
     if args.map_rate > 0.0 {
         println!("  With the full map or the scope map open, {} frames a second.", args.map_rate);
     }

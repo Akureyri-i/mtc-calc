@@ -232,3 +232,16 @@ pub fn is_foreground(window: &Window) -> bool {
 pub fn foreground_handle() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
 }
+
+/// The error Windows gives naming `hwnd` for capture (the capture library keeps only that it
+/// failed): its code and message, or none when it can be named.
+pub fn capture_item_error(hwnd: *mut std::ffi::c_void) -> Option<String> {
+    use windows::Graphics::Capture::GraphicsCaptureItem;
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    // Already initialised (or in another mode) on this thread is fine.
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let result = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .and_then(|interop| unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(HWND(hwnd)) });
+    result.err().map(|e| format!("0x{:08X} {}", e.code().0, e.message()))
+}

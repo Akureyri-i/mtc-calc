@@ -41,6 +41,16 @@ impl MissingWatch {
         *self = Self::default();
     }
 
+    /// Whether anything has been missing for `MISSING_AFTER_MS` or more at `now_ms`, and how long
+    /// the longest has (ms).
+    pub fn missing_for(&self, now_ms: u64) -> Option<u64> {
+        self.since.iter().flatten().map(|&t| now_ms.saturating_sub(t)).filter(|&d| d >= MISSING_AFTER_MS).max()
+    }
+
+    pub fn missing_long(&self, now_ms: u64) -> bool {
+        self.missing_for(now_ms).is_some()
+    }
+
     /// One frame: whether `element` should show and whether it was found. After
     /// `MISSING_AFTER_MS` of it missing, once per spell, the log names it with `detail` (where it
     /// was looked for, the best score) and the run record counts it.

@@ -11,10 +11,12 @@
 //! `--layout dpi,width,height,x,y` takes a frame of another display configuration (client size,
 //! DPI, client origin in the frame; gunner seat only): read and drawn through its placement at its
 //! scales, the loading menu as the HUD reads it there.
-//! `--flight fly|stack|unseen` adds the flight panel under the minimap with sample shots: one in
-//! flight; three cards (two shots on one spot, one flying, one landed off the prediction); one
-//! whose X was not seen.
+//! `--flight fly|stack|unseen|salvo` adds the flight panel under the minimap with sample shots: one
+//! in flight; three cards (two shots on one spot, one flying, one landed off the prediction); one
+//! whose X was not seen; a pod's twelve rockets in flight, the same pod down and a gun's group of
+//! three down.
 //! `--readout-lost` draws the strip as when the readout does not read (sand behind it).
+//! `--admin` adds the notice that Roblox runs as administrator (keys and clicks do not come through).
 //! `--aim elevation,azimuth` fixes the selected target's angles (the strip and the panel's low arc),
 //! so a run of frames shows the gun being laid on one target.
 use std::path::Path;
@@ -101,6 +103,12 @@ fn main() {
         (None, None) => panic!("neither the angle readout nor the loader's menu or bar in the frame"),
     };
     let target = |label: &str, objective: bool, reachable: bool| PanelTarget { label: label.into(), objective, reachable };
+    // `--arc auto|manual`: the switch over the arcs; manual shows the high arc chosen.
+    let arc_auto = match args.iter().position(|a| a == "--arc").and_then(|i| args.get(i + 1)).map(String::as_str) {
+        Some("auto") => Some(true),
+        Some("manual") => Some(false),
+        _ => None,
+    };
     let panel = PanelState {
         anchor,
         targets: if full {
@@ -113,15 +121,21 @@ fn main() {
             distance_m: 2069.4,
             height_m: 42.7,
             azimuth: aim.map_or(297.77, |(_, a)| a),
-            low: Some(PanelArc { elevation: aim.map_or(12.98, |(e, _)| e), time_of_flight: 9.1, active: true, beyond_reach: false }),
-            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: false, beyond_reach: true }),
+            low: Some(PanelArc { elevation: aim.map_or(12.98, |(e, _)| e), time_of_flight: 9.1, active: arc_auto != Some(false), beyond_reach: false }),
+            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: arc_auto == Some(false), beyond_reach: true }),
         }),
         shell: full.then(|| "M107".into()),
         load: if full { PanelLoad::Loaded } else { PanelLoad::Empty },
-        recommended: full.then(|| "Medium".into()),
-        charge: full.then(|| "Low".into()),
+        recommended: full.then(|| ("Medium".into(), 1)),
+        charge: full.then(|| ("Low".into(), 0)),
         gun_set: true,
         notice: None,
+        alert: match args.iter().position(|a| a == "--alert").and_then(|i| args.get(i + 1)).map(String::as_str) {
+            Some("map_data") => Some(mtc_overlay::PanelAlert { title: mtc_overlay::lang::t("problem.map_data").to_owned(), fix: mtc_overlay::lang::t("problem.map_data_fix").to_owned() }),
+            Some("not_english") => Some(mtc_overlay::PanelAlert { title: mtc_overlay::lang::t("problem.not_english").to_owned(), fix: mtc_overlay::lang::t("fix.language").to_owned() }),
+            Some("map_unknown") => Some(mtc_overlay::PanelAlert { title: mtc_overlay::lang::t("problem.map_unknown").to_owned(), fix: mtc_overlay::lang::t("fix.map_unknown").to_owned() }),
+            _ => args.iter().any(|a| a == "--admin").then(|| mtc_overlay::PanelAlert { title: mtc_overlay::lang::t("notice.admin").to_owned(), fix: mtc_overlay::lang::t("notice.admin_fix").to_owned() }),
+        },
         precision: Some((3.6, true)),
         compact,
         locked: !args.iter().any(|a| a == "--unlocked"),
@@ -130,6 +144,7 @@ fn main() {
         menu: menu_state(args.iter().position(|a| a == "--menu").and_then(|i| args.get(i + 1)).map(String::as_str)),
         shell_kind: full.then(|| "HE".into()),
         charge_menu: full.then(|| charge_state(args.iter().position(|a| a == "--charge").and_then(|i| args.get(i + 1)).map(String::as_str))),
+        arc_auto,
     };
     // The shell's name as the list makes it: picked by hand shows the pick; no gun, unknown.
     let panel = match args.iter().position(|a| a == "--menu").and_then(|i| args.get(i + 1)).map(String::as_str) {
@@ -151,7 +166,30 @@ fn main() {
     if let Some(bg) = background {
         repaint(&mut image, bg);
     }
-    let mut layers = render_offscreen(&roblox_font_dir(), strip.as_ref().filter(|_| full), Some(&panel), None).expect("render");
+    // `--status not_english|readout_missing|map_data|map_unknown|admin`: the status card at the panel's place,
+    // as live while no panel shows (no panel, no strip).
+    let status = args.iter().position(|a| a == "--status").and_then(|i| args.get(i + 1)).map(|kind| {
+        let (title, fix) = match kind.as_str() {
+            "admin" => ("notice.admin", "notice.admin_fix"),
+            "map_data" => ("problem.map_data", "problem.map_data_fix"),
+            "readout_missing" => ("problem.readout_missing", "problem.readout_missing_fix"),
+            "map_unknown" => ("problem.map_unknown", "problem.map_unknown_fix"),
+            _ => ("problem.not_english", "problem.not_english_fix"),
+        };
+        mtc_overlay::StatusCard {
+            anchor,
+            scale: hud_scale,
+            kind: kind.clone(),
+            title: mtc_overlay::lang::t(title).to_owned(),
+            body: mtc_overlay::lang::t(fix).to_owned(),
+            report: matches!(kind.as_str(), "readout_missing" | "map_data" | "map_unknown"),
+            checklist: kind != "admin",
+        }
+    });
+    let mut layers = match &status {
+        Some(card) => vec![mtc_overlay::render_status(&roblox_font_dir(), card).expect("render status")],
+        None => render_offscreen(&roblox_font_dir(), strip.as_ref().filter(|_| full), Some(&panel), None).expect("render"),
+    };
     // The settings window and the startup question stay above the other windows live.
     let mut on_top = Vec::new();
     if panel.settings_open {
@@ -164,6 +202,7 @@ fn main() {
             centre: (image.width as i32 / 2, (image.height as i32 + origin.1) / 2),
             pred: !impact,
             flight: true,
+            flight_view: if impact { mtc_overlay::FlightView::Map } else { mtc_overlay::FlightView::Terrain },
             mode: if impact { mtc_overlay::ToleranceMode::Impact } else { mtc_overlay::ToleranceMode::Angle },
             angle: (0.05, 0.05),
             impact: (5.0, 3.0),
@@ -178,6 +217,39 @@ fn main() {
             scale: (placement.layout.dpi as f32 / 144.0).min(1.0),
         };
         on_top.push(mtc_overlay::render_settings(&roblox_font_dir(), &settings, hover).expect("render settings"));
+    }
+    // `--checklist`: the checklist window with a game whose text is not English.
+    if args.iter().any(|a| a == "--checklist") {
+        use mtc_overlay::lang::{t, tf};
+        use mtc_overlay::{CheckStatus, ChecklistItem, ChecklistSection};
+        let item = |name: &str, value: String, status: CheckStatus, fix: Option<&str>| ChecklistItem { name: t(name).to_owned(), value, status, fix: fix.map(|f| t(f).to_owned()) };
+        let section = |title: &str, items: Vec<ChecklistItem>| ChecklistSection { title: t(title).to_owned(), items };
+        let checklist = mtc_overlay::ChecklistState {
+            centre: (image.width as i32 / 2, (image.height as i32 + origin.1) / 2),
+            scale: (placement.layout.dpi as f32 / 144.0).min(1.0),
+            sections: vec![
+                section("checklist.capture", vec![item("checklist.screen_capture", t("check.working").into(), CheckStatus::Ok, None)]),
+                section("checklist.game", vec![
+                    item("checklist.language", t("check.not_english").into(), CheckStatus::Problem, Some("fix.language")),
+                    item("checklist.permissions", t("check.same").into(), CheckStatus::Ok, None),
+                ]),
+                section("checklist.seat_gun", vec![
+                    item("checklist.seat", t("check.unknown").into(), CheckStatus::Waiting, None),
+                    item("checklist.readout", tf("check.not_found", &[&12]), CheckStatus::Problem, Some("fix.readout")),
+                    item("checklist.gun", "155 mm M284".into(), CheckStatus::Ok, None),
+                ]),
+                section("checklist.map_section", vec![
+                    item("checklist.map", "Sokolovka".into(), CheckStatus::Ok, None),
+                    item("checklist.map_data", t("check.downloaded").into(), CheckStatus::Ok, None),
+                    item("checklist.gun_position", t("check.known").into(), CheckStatus::Ok, None),
+                ]),
+                section("checklist.firing", vec![
+                    item("checklist.shell", t("check.not_recognised").into(), CheckStatus::Waiting, Some("fix.load_shell")),
+                    item("checklist.target", t("check.none").into(), CheckStatus::Waiting, Some("fix.target")),
+                ]),
+            ],
+        };
+        on_top.push(mtc_overlay::render_checklist(&roblox_font_dir(), &checklist, None).expect("render checklist"));
     }
     // The startup question about sending statistics (`--consent [ticked]`).
     if let Some(i) = args.iter().position(|a| a == "--consent") {
@@ -216,6 +288,7 @@ fn main() {
             top: (mini.top + mini.size + f64::from(mtc_overlay::FLIGHT_GAP * k)).round() as i32,
             scale: k,
             folded: args.iter().any(|a| a == "--flight-folded"),
+            view: !args.iter().any(|a| a == "--flight-no-view"),
             cards: flight_cards(scenario, now),
         };
         layers.push(mtc_overlay::render_flight_offscreen(&roblox_font_dir(), &state, now + std::time::Duration::from_secs_f32(ahead)).expect("render flight panel"));
@@ -354,10 +427,16 @@ fn sample_card(kind: &str, distance: f32, v: f32, high: bool, charge: Option<(&s
         charge: charge.map(|(n, i)| (n.to_owned(), i)),
         kind: Some(kind.to_owned()),
         ground,
+        obstacles: Vec::new(),
+        hit_m: None,
         path,
+        salvo: false,
+        blast: Some((20.7, 49.7)),
+        azimuth: 30.0,
+        top: None,
         shells: shells
             .iter()
-            .map(|&(share, landed)| mtc_overlay::FlightShell { fired_at: now - std::time::Duration::from_secs_f32(share * time_s), time_s, landed })
+            .map(|&(share, landed)| mtc_overlay::FlightShell { fired_at: now - std::time::Duration::from_secs_f32(share * time_s), time_s, landed, offset_m: (0.0, 0.0), window_s: 0.0 })
             .collect(),
     }
 }
@@ -367,15 +446,28 @@ fn flight_cards(scenario: &str, now: std::time::Instant) -> Vec<mtc_overlay::Fli
     match scenario {
         "fly" => vec![sample_card("HE", 2140.0, 310.0, false, Some(("Medium", 1)), &[(0.45, Flying)], now)],
         "stack" => vec![
-            sample_card("HE", 1630.0, 260.0, false, Some(("Low", 0)), &[(1.1, Seen { along_m: 12.0, across_m: -4.0, m_per_px: 15.2 }), (0.62, Flying)], now),
+            sample_card("HE", 1630.0, 260.0, false, Some(("Low", 0)), &[(1.1, Seen { along_m: 12.0, across_m: -4.0, m_per_px: 15.2, far: false }), (0.62, Flying)], now),
             sample_card("PROXIMITY FUZE", 2870.0, 330.0, true, Some(("High", 2)), &[(0.22, Flying)], now),
-            sample_card("HE", 1210.0, 260.0, false, Some(("Low", 0)), &[(1.2, Seen { along_m: 34.0, across_m: 12.0, m_per_px: 15.2 })], now),
+            sample_card("HE", 1210.0, 260.0, false, Some(("Low", 0)), &[(1.2, Seen { along_m: 34.0, across_m: 12.0, m_per_px: 15.2, far: false })], now),
         ],
         // Every shell type in flight, three to a picture: `kinds1` .. `kinds4`.
         k if k.starts_with("kinds") => {
             let all = ["HE", "TIME FUZE", "PROXIMITY FUZE", "SMOKE", "CLUSTER", "INCENDIARY", "HESH", "Top Attack Shell", "ROCKET", "THERMOBARIC", "APFSDS", "HE"];
             let page: usize = k[5..].parse().unwrap_or(1);
             all.iter().skip((page - 1) * 3).take(3).enumerate().map(|(i, kind)| sample_card(kind, 1500.0 + 300.0 * i as f32, 280.0, i == 1, Some(("Medium", 1)), &[(0.4, Flying)], now)).collect()
+        }
+        // A pod's rockets in flight, the same pod down, and a gun's group of three down.
+        "salvo" => {
+            let mut flying = sample_card("ROCKET", 1860.0, 240.0, false, Some(("Low", 0)), &(0..12).map(|i| (0.71 - 0.035 * i as f32, Flying)).collect::<Vec<_>>(), now);
+            flying.salvo = true;
+            flying.blast = Some((67.2, 90.0));
+            let misses = [(-30.0, 8.0), (-5.0, -10.0), (12.0, 4.0), (-48.0, 2.0), (-20.0, 20.0), (-8.0, -12.0), (-35.0, 14.0), (2.0, 6.0), (-24.0, -6.0)];
+            let mut down = sample_card("ROCKET", 1860.0, 240.0, false, Some(("Low", 0)), &(0..12).map(|i| (1.5, misses.get(i).map_or(Unseen, |&(a, c)| Seen { along_m: a, across_m: c, m_per_px: 2.4, far: false }))).collect::<Vec<_>>(), now);
+            down.salvo = true;
+            down.blast = Some((67.2, 90.0));
+            let mut group = sample_card("HE", 2070.0, 300.0, false, Some(("Medium", 1)), &[(3.0, Seen { along_m: 8.0, across_m: 3.0, m_per_px: 2.4, far: false }), (2.0, Seen { along_m: 15.0, across_m: -2.0, m_per_px: 2.4, far: false }), (1.2, Seen { along_m: 12.0, across_m: 6.0, m_per_px: 2.4, far: false })], now);
+            group.shells[1].offset_m = (2.0, 1.0);
+            vec![flying, down, group]
         }
         _ => vec![sample_card("HE", 1900.0, 300.0, false, Some(("Medium", 1)), &[(1.6, Unseen)], now)],
     }

@@ -7,6 +7,10 @@
     -5,
     35
    ],
+   "wiki_speed": [
+    6,
+    4
+   ],
    "vehicles": [
     "M7 Priest"
    ]
@@ -17,6 +21,10 @@
     -20,
     15
    ],
+   "wiki_speed": [
+    40,
+    30
+   ],
    "vehicles": [
     "M120/Soltam K6"
    ]
@@ -26,6 +34,10 @@
    "wiki_elevation": [
     -5,
     45
+   ],
+   "wiki_speed": [
+    21,
+    16
    ],
    "vehicles": [
     "122mm D-30",
@@ -38,6 +50,10 @@
     -15,
     55
    ],
+   "wiki_speed": [
+    100,
+    100
+   ],
    "vehicles": [
     "BM-21 Grad",
     "LUAZ-672"
@@ -49,6 +65,10 @@
     -7,
     40
    ],
+   "wiki_speed": [
+    8,
+    6
+   ],
    "vehicles": [
     "Pz.W.42"
    ]
@@ -58,6 +78,10 @@
    "wiki_elevation": [
     -5,
     45
+   ],
+   "wiki_speed": [
+    20,
+    20
    ],
    "vehicles": [
     "SAU-2"
@@ -69,6 +93,10 @@
     -3,
     52
    ],
+   "wiki_speed": [
+    10,
+    5.5
+   ],
    "vehicles": [
     "2S19 Msta-S"
    ]
@@ -78,6 +106,10 @@
    "wiki_elevation": [
     -3,
     70
+   ],
+   "wiki_speed": [
+    10,
+    7
    ],
    "vehicles": [
     "2S19 Msta-S",
@@ -90,6 +122,10 @@
     -2.5,
     65
    ],
+   "wiki_speed": [
+    11.25,
+    11.25
+   ],
    "vehicles": [
     "PzH 2000"
    ]
@@ -99,6 +135,10 @@
    "wiki_elevation": [
     -3,
     75
+   ],
+   "wiki_speed": [
+    11,
+    7
    ],
    "vehicles": [
     "M109"
@@ -110,6 +150,10 @@
     -3,
     75
    ],
+   "wiki_speed": [
+    14,
+    16
+   ],
    "vehicles": [
     "M109A6"
    ]
@@ -119,6 +163,10 @@
    "wiki_elevation": [
     -0.01,
     60
+   ],
+   "wiki_speed": [
+    5,
+    5
    ],
    "vehicles": [
     "2S7 Pion"
@@ -130,6 +178,10 @@
     -7,
     45
    ],
+   "wiki_speed": [
+    60,
+    60
+   ],
    "vehicles": [
     "RBU-6000 MT-LB"
    ]
@@ -139,6 +191,10 @@
    "wiki_elevation": [
     -1,
     45
+   ],
+   "wiki_speed": [
+    37,
+    7
    ],
    "vehicles": [
     "TOS-1A BM-1"
@@ -150,6 +206,10 @@
     0,
     45
    ],
+   "wiki_speed": [
+    10,
+    8
+   ],
    "vehicles": [
     "M270 MLRS"
    ]
@@ -159,6 +219,10 @@
    "wiki_elevation": [
     -4,
     74
+   ],
+   "wiki_speed": [
+    60,
+    35
    ],
    "vehicles": [
     "BMP-2M",
@@ -171,6 +235,10 @@
    "wiki_elevation": [
     -15,
     45
+   ],
+   "wiki_speed": [
+    80,
+    80
    ],
    "vehicles": [
     "AGS-17",
@@ -190,6 +258,10 @@
     -1,
     72
    ],
+   "wiki_speed": [
+    6,
+    4
+   ],
    "vehicles": [
     "Sturmtiger"
    ]
@@ -199,6 +271,10 @@
    "wiki_elevation": [
     -15,
     45
+   ],
+   "wiki_speed": [
+    100,
+    100
    ],
    "vehicles": [
     "Ariete PSO",
@@ -211,6 +287,10 @@
    "name": "60 mm Soltam Mortar",
    "wiki_elevation": [
     -25,
+    60
+   ],
+   "wiki_speed": [
+    60,
     60
    ],
    "vehicles": [
@@ -226,6 +306,10 @@
     -12.5,
     32.5
    ],
+   "wiki_speed": [
+    15,
+    15
+   ],
    "vehicles": [
     "Mortar"
    ]
@@ -235,6 +319,10 @@
    "wiki_elevation": [
     -10,
     25
+   ],
+   "wiki_speed": [
+    24,
+    4
    ],
    "vehicles": [
     "M4A1 M17 Whizbang"
@@ -246,6 +334,10 @@
     -1.16,
     85
    ],
+   "wiki_speed": [
+    15,
+    15
+   ],
    "vehicles": [
     "82mm 2B9 Vasilek"
    ]
@@ -256,6 +348,10 @@
     -9,
     85
    ],
+   "wiki_speed": [
+    50,
+    50
+   ],
    "vehicles": [
     "CS/SA5"
    ]
@@ -265,6 +361,10 @@
    "wiki_elevation": [
     -10,
     18
+   ],
+   "wiki_speed": [
+    24,
+    4
    ],
    "vehicles": [
     "Centurion Mk.5 AVRE",
@@ -277,6 +377,10 @@
     -10,
     25
    ],
+   "wiki_speed": [
+    24,
+    4
+   ],
    "vehicles": [
     "M26 T99",
     "M4A2 T34 Calliope"
@@ -288,6 +392,10 @@
     -1,
     70
    ],
+   "wiki_speed": [
+    0,
+    7
+   ],
    "vehicles": [
     "Karl-Gerät"
    ]
@@ -298,6 +406,10 @@
     -30,
     30
    ],
+   "wiki_speed": [
+    45,
+    45
+   ],
    "vehicles": [
     "HellCannon"
    ]
@@ -307,6 +419,10 @@
    "wiki_elevation": [
     -1,
     45
+   ],
+   "wiki_speed": [
+    14,
+    4
    ],
    "vehicles": [
     "RSZO-1",
@@ -319,6 +435,10 @@
     -25,
     0
    ],
+   "wiki_speed": [
+    10,
+    8
+   ],
    "vehicles": [
     "9K720 Iskander"
    ]
@@ -329,6 +449,10 @@
     -8,
     33
    ],
+   "wiki_speed": [
+    14,
+    4
+   ],
    "vehicles": [
     "RBT-5"
    ]
@@ -337,6 +461,10 @@
    "name": "UB-32",
    "wiki_elevation": [
     -7,
+    45
+   ],
+   "wiki_speed": [
+    45,
     45
    ],
    "vehicles": [

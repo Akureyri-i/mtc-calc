@@ -32,6 +32,10 @@ const MIN_GLYPH_IOU: f32 = 0.6;
 /// none newly wrong).
 const MIN_GLYPH_IOU_ELSEWHERE: f32 = 0.45;
 const MIN_GLYPH_LEAD_ELSEWHERE: f32 = 0.05;
+/// Off the reference, the icon scales tried besides the one given, as multiples of it
+/// (`read_elsewhere`), and how close (px) two finds are to be one letter.
+const ELSEWHERE_SCALES: [f64; 3] = [0.92, 0.85, 0.75];
+const SAME_LETTER_PX: f64 = 3.0;
 /// A sighting matches a table entry of the same letter within this distance (map units; 4 px on
 /// V3, 11 px on unzoomed V1).
 pub const LAYOUT_MATCH: f64 = 0.012;
@@ -110,10 +114,24 @@ impl ObjectiveReader {
 
     /// As `read_at` on a view of another display configuration mapped to the reference container:
     /// a letter taken from `MIN_GLYPH_IOU_ELSEWHERE` when it leads the next template by
-    /// `MIN_GLYPH_LEAD_ELSEWHERE`.
+    /// `MIN_GLYPH_LEAD_ELSEWHERE`. The icons are tried at `icon_scale` and `ELSEWHERE_SCALES`
+    /// times it, each letter at the size it overlaps its template best: on the minimap the icons
+    /// follow the display scaling up to the minimap's own size, not the minimap, so after mapping
+    /// they come at 0.75–1 times the minimap's scale (best fits measured per configuration: 0.75
+    /// at 2560x1369 100 %, 0.79–0.83 at 1920x1240–1334 100 %, about 0.91 at 1920x720–1200 100 %,
+    /// 0.91–0.95 at 125 %, 0.99 from 150 % up).
     pub fn read_elsewhere(&self, view: &FrameView, t: &MapTransform, icon_scale: f64) -> Vec<ObjectiveSighting> {
-        self.scored_at(view, t, icon_scale)
-            .into_iter()
+        let mut best: Vec<LetterScores> = Vec::new();
+        for k in std::iter::once(1.0).chain(ELSEWHERE_SCALES).map(|f| f * icon_scale) {
+            for s in self.scored_at(view, t, k) {
+                match best.iter_mut().find(|b| (b.frame.0 - s.frame.0).hypot(b.frame.1 - s.frame.1) <= SAME_LETTER_PX) {
+                    Some(b) if s.best.1 > b.best.1 => *b = s,
+                    Some(_) => {}
+                    None => best.push(s),
+                }
+            }
+        }
+        best.into_iter()
             .filter(|s| s.best.1 >= MIN_GLYPH_IOU_ELSEWHERE && s.best.1 - s.second.1 >= MIN_GLYPH_LEAD_ELSEWHERE)
             .map(|s| ObjectiveSighting { letter: s.best.0, frame: s.frame, map: t.to_map(s.frame.0, s.frame.1) })
             .collect()

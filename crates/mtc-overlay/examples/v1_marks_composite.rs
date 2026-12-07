@@ -102,7 +102,7 @@ fn main() {
         marks,
         coarse_m: 2.0,
         // A reach of 0 draws no blast (a mockup that shows the blast its own way).
-        blast: (reach_m > 0.0).then_some(Blast { reach_px: reach_m * px_per_m, kill_px: kill_m * px_per_m, reach_m, spread_px: None }),
+        blast: (reach_m > 0.0).then_some(Blast { reach_px: reach_m * px_per_m, kill_px: kill_m * px_per_m, reach_m, spread: None }),
         planning,
         follow: None,
         pred: lines.iter().find(|l| word(l, "pred")).map(|l| {

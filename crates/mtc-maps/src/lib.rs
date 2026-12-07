@@ -168,17 +168,29 @@ pub const HEIGHTMAP_FILE: &str = "heightmap.png";
 /// shot's line bring in a page every `TILE` pixels instead of one every row: a 2 km line on a 4 km
 /// map touched about 2000 pages (8 MB of working set) a layer in rows.
 pub const HEIGHTMAP_RAW_FILE: &str = "heightmap.r8";
-/// The terrain layer: the heightmap with everything narrower than ~16 m (trees, small houses, narrow
-/// banks) removed, on the heightmap's size and scale. Computed ahead from the map service's
-/// heightmaps and published on `TERRAIN_SERVICE` (`fetch_terrain`); without it obstructions are only
-/// warned about.
+/// The terrain layer: what an arc surely stops on, the heightmap with the trees and other small
+/// things taken out and the ground and houses kept (many buildings cannot be destroyed, and which
+/// cannot be told), on the heightmap's size and scale; computed ahead by a classifier trained on
+/// labelled spots (an opening of ~16 m on maps it was not tested on) and published on
+/// `TERRAIN_SERVICE` (`fetch_terrain`); without it obstructions are only warned about.
 pub const TERRAIN_FILE: &str = "terrain.png";
 /// Where the terrain layers are published: `manifest.json` and `<slug>.png`.
-const TERRAIN_SERVICE: &str = "https://data.mtc-calc.dev/terrain/v1";
+const TERRAIN_SERVICE: &str = "https://data.mtc-calc.dev/terrain/v2";
 /// The last manifest downloaded, in the cache folder: it stands in while the service cannot be
 /// reached, so a layer already here keeps being checked against its heightmap.
 const TERRAIN_MANIFEST_FILE: &str = "terrain-manifest.json";
 pub const TERRAIN_RAW_FILE: &str = "terrain.r8";
+/// The profile panel's two layers, published beside the terrain layer where the classifier made it
+/// (the manifest names them): the bare terrain (the terrain layer keeps the houses, which stop an arc
+/// for sure) and what stands where (0 ground, 1 tree, 2 house, 3 other).
+pub const GROUND_FILE: &str = "ground.png";
+const GROUND_RAW_FILE: &str = "ground.r8";
+pub const KINDS_FILE: &str = "kinds.png";
+const KINDS_RAW_FILE: &str = "kinds.r8";
+/// The map's water layer, the heightmap's size: 0 dry, else the water surface's heightmap level
+/// plus one (`Heightmap::surface_m`; `tools/vision/water_layer.py`).
+pub const WATER_FILE: &str = "water.png";
+const WATER_RAW_FILE: &str = "water.r8";
 const RAW_MAGIC: &[u8; 4] = b"MTCT";
 /// Tile side (pixels): a tile is `TILE_BYTES`, one page.
 const TILE: usize = 64;
@@ -273,6 +285,19 @@ impl Heightmap {
         }
     }
 
+    /// The raw level (0-255) at normalised map position (`u`, `v`): a kinds layer's kind.
+    pub fn level(&self, u: f64, v: f64) -> u8 {
+        let (x, y) = pixel(self.width, self.height, u, v);
+        self.raw[tiled_offset(self.width as usize, x, y)]
+    }
+
+    /// A water layer's surface height in metres at normalised map position (`u`, `v`); `None` where
+    /// it is dry.
+    pub fn surface_m(&self, u: f64, v: f64) -> Option<f64> {
+        let level = self.level(u, v);
+        (level > 0).then(|| (self.range.min + f64::from(level - 1) / 255.0 * (self.range.max - self.range.min)) * METRES_PER_STUD)
+    }
+
     /// One step of the heightmap's 256 levels, in metres: how far off a height read from it can be.
     pub fn step_m(&self) -> f64 {
         (self.range.max - self.range.min) / 255.0 * METRES_PER_STUD
@@ -302,6 +327,34 @@ pub fn load_terrain(map: &MapInfo) -> io::Result<Option<Heightmap>> {
     load_layer(map, &png, TERRAIN_RAW_FILE)
 }
 
+/// The map's bare terrain (`GROUND_FILE`) when it is in the cache (`fetch_terrain` keeps only the
+/// published one), read as the heightmap is.
+pub fn load_ground(map: &MapInfo) -> io::Result<Option<Heightmap>> {
+    let png = heightmap_path(map).with_file_name(GROUND_FILE);
+    if !png.is_file() {
+        return Ok(None);
+    }
+    load_layer(map, &png, GROUND_RAW_FILE)
+}
+
+/// The map's kinds layer (`KINDS_FILE`) when it is in the cache; `Heightmap::level` reads a kind.
+pub fn load_kinds(map: &MapInfo) -> io::Result<Option<Heightmap>> {
+    let png = heightmap_path(map).with_file_name(KINDS_FILE);
+    if !png.is_file() {
+        return Ok(None);
+    }
+    load_layer(map, &png, KINDS_RAW_FILE)
+}
+
+/// The map's water layer (`WATER_FILE`) when it is in the cache; `Heightmap::surface_m` reads it.
+pub fn load_water(map: &MapInfo) -> io::Result<Option<Heightmap>> {
+    let png = heightmap_path(map).with_file_name(WATER_FILE);
+    if !png.is_file() {
+        return Ok(None);
+    }
+    load_layer(map, &png, WATER_RAW_FILE)
+}
+
 /// Where a map's terrain layer stands after `fetch_terrain`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerrainStatus {
@@ -324,6 +377,14 @@ struct TerrainEntry {
     /// The heightmap the layer was computed from.
     heightmap_sha256: String,
     terrain_sha256: String,
+    /// The profile panel's layers beside it, where published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ground_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kinds_sha256: Option<String>,
+    /// The water layer, on maps with water.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    water_sha256: Option<String>,
 }
 
 /// Makes the cache hold the terrain layer published for the map's cached heightmap: reads the
@@ -350,6 +411,7 @@ fn fetch_terrain_in(cache: &Path, service: &str, slug: &str) -> TerrainStatus {
     }
     let png = folder.join(TERRAIN_FILE);
     if sha256_file(&png).is_ok_and(|sha| sha == entry.terrain_sha256) {
+        fetch_profile_layers(&folder, service, slug, entry, unreachable.is_some());
         return TerrainStatus::Ready;
     }
     if let Some(e) = unreachable {
@@ -363,8 +425,35 @@ fn fetch_terrain_in(cache: &Path, service: &str, slug: &str) -> TerrainStatus {
     let result = download_terrain(&format!("{service}/{slug}.png"), &entry.terrain_sha256, &png);
     net::note_file(Kind::Terrain, result.is_ok());
     match result {
-        Ok(()) => TerrainStatus::Ready,
+        Ok(()) => {
+            fetch_profile_layers(&folder, service, slug, entry, false);
+            TerrainStatus::Ready
+        }
         Err(e) => TerrainStatus::Unreachable(e.to_string()),
+    }
+}
+
+/// Makes the cache hold the profile panel's layers the manifest names beside the terrain layer: one
+/// missing or another is downloaded (`offline`: not), and one that is not the published one after
+/// that is removed rather than drawn. They only draw the profile; the terrain layer works without.
+fn fetch_profile_layers(folder: &Path, service: &str, slug: &str, entry: &TerrainEntry, offline: bool) {
+    for (file, raw, suffix, sha) in [
+        (GROUND_FILE, GROUND_RAW_FILE, "ground", &entry.ground_sha256),
+        (KINDS_FILE, KINDS_RAW_FILE, "kinds", &entry.kinds_sha256),
+        (WATER_FILE, WATER_RAW_FILE, "water", &entry.water_sha256),
+    ] {
+        let png = folder.join(file);
+        if sha.as_ref().is_some_and(|sha| sha256_file(&png).is_ok_and(|have| &have == sha)) {
+            continue;
+        }
+        let fetched = match sha {
+            Some(sha) if !offline => download_terrain(&format!("{service}/{slug}.{suffix}.png"), sha, &png).is_ok(),
+            _ => false,
+        };
+        if !fetched {
+            let _ = std::fs::remove_file(&png);
+            let _ = std::fs::remove_file(folder.join(raw));
+        }
     }
 }
 
@@ -725,6 +814,38 @@ mod tests {
         // Dustbowl, 2972 x 3442: the full height, the middle of the width.
         assert_eq!(pixel(2972, 3442, 0.5, 0.5), (1486, 1721));
         assert_eq!(pixel(2972, 3442, 0.0683, 0.0), (0, 0));
+    }
+
+    #[test]
+    fn the_profile_layers_come_with_the_terrain_layer_or_not_at_all() {
+        let cache = std::env::temp_dir().join(format!("mtc-profile-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let folder = cache.join("hill");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(HEIGHTMAP_FILE), b"heightmap").unwrap();
+        std::fs::write(folder.join(TERRAIN_FILE), b"solid").unwrap();
+        let manifest = |ground: &[u8], kinds: &[u8]| {
+            format!(
+                r#"{{"version":2,"maps":{{"hill":{{"heightmap_sha256":"{}","terrain_sha256":"{}","ground_sha256":"{}","kinds_sha256":"{}"}}}}}}"#,
+                sha256_hex(b"heightmap"),
+                sha256_hex(b"solid"),
+                sha256_hex(ground),
+                sha256_hex(kinds)
+            )
+            .into_bytes()
+        };
+        // Named in the manifest: both downloaded beside the terrain layer.
+        let (url, server) = serve(vec![("/manifest.json", manifest(b"bare", b"kinds")), ("/hill.ground.png", b"bare".to_vec()), ("/hill.kinds.png", b"kinds".to_vec())], 3);
+        assert_eq!(fetch_terrain_in(&cache, &url, "hill"), TerrainStatus::Ready);
+        server.join().unwrap();
+        assert_eq!(std::fs::read(folder.join(GROUND_FILE)).unwrap(), b"bare");
+        assert_eq!(std::fs::read(folder.join(KINDS_FILE)).unwrap(), b"kinds");
+        // Republished and not to be had: the old ones go rather than draw the wrong profile.
+        let (url, server) = serve(vec![("/manifest.json", manifest(b"bare two", b"kinds two"))], 3);
+        assert_eq!(fetch_terrain_in(&cache, &url, "hill"), TerrainStatus::Ready);
+        server.join().unwrap();
+        assert!(!folder.join(GROUND_FILE).exists() && !folder.join(KINDS_FILE).exists());
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     /// A test service answering `requests` GETs from `files` (path -> body), 404 otherwise.

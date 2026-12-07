@@ -5,7 +5,8 @@
 //! read, the readings seen and how many frames read each.
 //!   cargo run --release -p mtc-vision --example layout_readout -- <session> [<session> ...]
 //! `MTC_PER_FRAME` prints every frame's reading (to diff two builds), `MTC_FILE` reads only the
-//! frames whose file name contains it, `MTC_ONLY=dpi,w,h` one configuration.
+//! frames whose file name contains it, `MTC_ONLY=dpi,w,h` one configuration, `MTC_RECORDED_ORIGIN`
+//! takes the recorded client origin (recordings cut to the HUD's regions have no border to find).
 //!
 //! The client origin is found from the frame's pixels (a restored window's recorded geometry is
 //! off): below the title bar, right of the border columns.
@@ -43,6 +44,8 @@ fn main() {
         let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
         let mut by_config: BTreeMap<(u32, u32, u32), (usize, usize, BTreeMap<String, usize>)> = BTreeMap::new();
         let mut readers: BTreeMap<(u32, u32, u32), AimReader> = BTreeMap::new();
+        // The reader's time per frame (ms), by whether it read.
+        let mut times: BTreeMap<(u32, u32, u32), (Vec<f64>, Vec<f64>)> = BTreeMap::new();
         // The readout's search area in the reference client.
         let (ax, ay, aw, ah) = AimReader::new().wanted_region((0, 0));
         let virtual_origin = (0, 34);
@@ -64,7 +67,7 @@ fn main() {
             let image = RgbImage::load_png(&session.frame_path(meta)).expect("frame");
             let view = FrameView::rgb(&image.data, image.width, image.height);
             // Maximised (no side border): the recorded client is right; restored: from the pixels.
-            let origin = if image.width == cw {
+            let origin = if image.width == cw || std::env::var_os("MTC_RECORDED_ORIGIN").is_some() {
                 let c = g.client_in_frame();
                 (c.x, c.y)
             } else {
@@ -97,7 +100,9 @@ fn main() {
                 if let Some(v) = std::env::var("MTC_LABEL_Y").ok().and_then(|v| v.parse::<f32>().ok()) {
                     scale.label.1 = v / layout.hud_scale() as f32;
                 }
-                AimReader::with_scale(scale)
+                let mut reader = AimReader::with_scale(scale);
+                reader.set_shadow_offsets(layout.readout_shadow());
+                reader
             });
             let e = by_config.entry(key).or_default();
             e.0 += 1;
@@ -121,7 +126,12 @@ fn main() {
                     println!("  lines {key:?} label y {}: {}", ly - virtual_origin.1, costs.join(" "));
                 }
             }
-            let shown = match reader.read(&remapped.view(), virtual_origin) {
+            let started = std::time::Instant::now();
+            let result = reader.read(&remapped.view(), virtual_origin);
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let t = times.entry(key).or_default();
+            if matches!(result, AimResult::Read(_)) { t.0.push(ms) } else { t.1.push(ms) }
+            let shown = match result {
                 AimResult::Read(r) => {
                     e.1 += 1;
                     format!("{} / {} (label x {})", r.elevation_text, r.azimuth_text, r.label_x - virtual_origin.0)
@@ -152,6 +162,20 @@ fn main() {
             v.sort_by(|a, b| b.1.cmp(&a.1));
             let shown: Vec<String> = v.iter().take(3).map(|(s, c)| format!("{s} ×{c}")).collect();
             println!("  {dpi:3} {w}x{h}: {read}/{n} read  {}", shown.join(", "));
+            if let Some((r, u)) = times.get_mut(&(dpi, w, h)) {
+                let q = |v: &mut Vec<f64>, p: f64| {
+                    v.sort_by(f64::total_cmp);
+                    v.get(((v.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(0.0)
+                };
+                println!(
+                    "       time: read median {:.2} ms p90 {:.2}; not read median {:.2} ms p90 {:.2}; mean over all {:.2} ms",
+                    q(r, 0.5),
+                    q(r, 0.9),
+                    q(u, 0.5),
+                    q(u, 0.9),
+                    (r.iter().sum::<f64>() + u.iter().sum::<f64>()) / (r.len() + u.len()).max(1) as f64
+                );
+            }
         }
     }
 }

@@ -145,6 +145,7 @@ fn import(id: &str, files: &[PathBuf], client_offset: &[i32], dpi: u32) -> std::
             geometry: g,
             cursor: None,
             roblox_foreground: true,
+            kept: None,
         };
         lines += &serde_json::to_string(&meta)?;
         lines.push('\n');

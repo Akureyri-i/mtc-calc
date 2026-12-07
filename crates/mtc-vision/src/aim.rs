@@ -56,19 +56,29 @@ const NARROW_PAIR: usize = 11;
 const SPLIT_OVERLAP: usize = 2;
 /// A run's pieces with fewer px than this are specks that belong to their neighbour.
 const SPLIT_MIN_INK: usize = 6;
-/// Value lines: a pixel's lowest channel fades out between these saturations (the readout is white
-/// and grey; bright grass blades or sand across a glyph are coloured). `None` reads the lowest
-/// channel as it is. The label search always uses the lowest channel as it is.
-const LINE_SAT_FADE: Option<(f32, f32)> = match option_env!("MTC_AIM_SAT_FADE") {
-    Some(_) => Some((0.3, 0.55)),
-    None => None,
-};
+/// How white a pixel is: its lowest channel less the spread of its channels. The readout's text
+/// and drop shadow are neutral and keep their lowest channel; coloured ground behind them drops
+/// (bluish snow about 205 → 168, sand about 130 → 50), so white digits and grey labels on bright
+/// snow or sand stand out of it instead of fading into it. Neutral grit on coloured ground stands
+/// out with them, and small grey labels on snow are found by their drop shadow in the lowest
+/// channel, so the reader keeps both planes (`Area`).
+#[inline]
+fn whiteness(mn: f32, mx: f32) -> f32 {
+    (2.0 * mn - mx).max(0.0)
+}
 /// The frame area the reader needs (client x, y, width, height).
 const AREA: (i32, i32, i32, i32) = (330, 1205, 1340, 129);
 /// Spare columns each side of what reading at a known place looks at (`AimReader::near`).
 const NEAR_MARGIN: i32 = 4;
 /// Label search: client columns, strip rows around `LABEL_TOP`, blur, high-pass.
 const LABEL_SEARCH: (i32, i32) = (396, 1604);
+/// `find_rows`: rows above and below the rule the readout is looked for, coarse seeds kept (times a
+/// strip's), the candidates tried, and the rows each side of a label's place the lines are decoded
+/// at.
+pub const ROW_REACH: i32 = 40;
+const ROW_SEED_FACTOR: usize = 2;
+const ROW_CANDIDATES: usize = 6;
+const ROW_FINE: i32 = 2;
 const LABEL_STRIP: (i32, i32) = (-6, 20);
 const LABEL_BLUR: f32 = 1.2;
 const LABEL_HIGHPASS: f32 = 4.0;
@@ -137,9 +147,25 @@ const STRAY_GAP: usize = 2;
 /// digits' sub-pixel position is not known (the string's width moves them), and cutting a line
 /// into runs is sensitive to it.
 const PHASES: [f32; 2] = [-1.0 / 3.0, 1.0 / 3.0];
+/// Translated labels: the elevation label along the strip and the azimuth label under it score at
+/// least these, the English label at the same place at least `FOREIGN_OVER_ENGLISH` lower; then
+/// the value lines must decode under them, a little above or below the reference rows
+/// (`FOREIGN_LINE_DYS`, px on top of the learnt offset).
+const FOREIGN_MIN_SCORE: f32 = 0.55;
+const FOREIGN_MIN_AZIMUTH: f32 = 0.6;
+const FOREIGN_OVER_ENGLISH: f32 = 0.15;
+const FOREIGN_LINE_DYS: [i32; 5] = [0, 1, -1, 2, -2];
 /// A readout that does not decode is reported as there (`Unreadable`) only with labels this sure.
 const UNREADABLE_LABEL: f32 = 0.7;
 const UNREADABLE_AZ: f32 = 0.55;
+/// Labels this sure are read again from the digits' drop shadow when the digits do not decode:
+/// on snow the grey labels wash out too (the "Elevation" label scores 0.6–0.7 there at 100 %);
+/// the decode's own checks keep wrong readings out.
+const SHADOW_LABEL: f32 = 0.6;
+const SHADOW_AZ: f32 = 0.45;
+/// The best this many label candidates of a search are read again from the shadow (each costs a
+/// decode per shadow offset; a frame of snow without the readout would try them all).
+const SHADOW_CANDIDATES: usize = 2;
 /// The glyph chain's centre relative to the label centre, and between the two lines.
 const POS_X_RANGE: (f32, f32) = (-20.0, 10.0);
 const PAIR_TOL_X: f32 = 8.0;
@@ -230,6 +256,29 @@ struct ShapeFile {
     glyphs: Vec<GlyphRows>,
 }
 
+/// The labels as the game draws them translated to Chinese, at the reference size
+/// (`tools/vision/make_foreign_labels.py`).
+#[derive(Deserialize)]
+struct ForeignFile {
+    elevation: Vec<Vec<f32>>,
+    azimuth: Vec<Vec<f32>>,
+}
+
+/// Labels in another language where the readout's labels belong (`AimReader::foreign_labels`):
+/// how well the translated elevation label matches along the label strip, the translated azimuth
+/// label under it, the English elevation label at the same place, whether the value lines decode
+/// under them (tried only when the labels pass), the elevation label's centre (frame x), and
+/// whether that all makes translated labels (`found`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForeignLabels {
+    pub score: f32,
+    pub azimuth: f32,
+    pub english: f32,
+    pub digits: bool,
+    pub centre: i32,
+    pub found: bool,
+}
+
 #[derive(Deserialize)]
 struct GlyphRows {
     char: char,
@@ -257,6 +306,12 @@ pub struct AimReader {
     /// The labels as harvested (lowest channel), for rebuilding at another scale.
     label_src: Plane,
     az_src: Plane,
+    /// The translated labels (`ForeignFile`), and prepared at this scale: the elevation label at
+    /// half and full resolution as the label search prepares its strip, the azimuth one blurred.
+    foreign_src: (Plane, Plane),
+    foreign_half: (Plane, f32),
+    foreign_full: (Plane, f32),
+    foreign_az: Plane,
     /// The "Elevation" label at the current scale, blurred and high-passed, zero mean (with its sum
     /// of squares), and the same at half resolution; the "Azimuth" label at the current scale,
     /// blurred.
@@ -273,6 +328,25 @@ pub struct AimReader {
     /// shadow-corrected plane (`Area::shadow_corrected`).
     last: Option<Candidate>,
     last_corrected: bool,
+    /// The drop shadow's offsets to try (view px; `set_shadow_offsets`), empty for the reference
+    /// rule scaled by the digits.
+    shadow_offsets: Vec<(f32, f32)>,
+    /// The shadow offset that read last, tried first.
+    shadow_first: usize,
+    /// How each value line read last (elevation, azimuth), tried first.
+    line_paths: std::cell::Cell<[Option<LinePath>; 2]>,
+    /// Searches of the whole area so far: each reads from one shadow offset, the next one in turn.
+    searches: usize,
+    /// The plane the labels were last found on (whiteness rather than the lowest channel), tried
+    /// first; searches since a reading, the other plane taken on every other one.
+    labels_on_whiteness: bool,
+    searches_unread: usize,
+    /// The plane the value lines last read from (whiteness rather than the lowest channel), tried
+    /// first, the other one after it: whiteness lifts white digits out of bright coloured ground
+    /// (snow, sand), the lowest channel keeps neutral grit on coloured ground from joining them.
+    digits_on_whiteness: bool,
+    /// The readout should be on screen (`set_expected`).
+    expected: bool,
     /// Rows the value lines sit below where the reference geometry puts them (`fit`): the rules
     /// place them a pixel or two off on configurations they were not measured on, and raising
     /// Roblox's text size moves them.
@@ -294,21 +368,72 @@ impl Default for AimReader {
     }
 }
 
-/// Lowest channel over a frame rectangle, 0 outside the view; and the same faded by saturation
-/// for the value lines (`LINE_SAT_FADE`).
+/// Lowest channel over a frame rectangle, 0 outside the view, and its whiteness (`whiteness`);
+/// which of the two the labels are searched on and the value lines read from.
+#[derive(Clone)]
 struct Area {
     x0: i32,
     y0: i32,
     w: usize,
     h: usize,
-    data: Vec<f32>,
-    lines: Vec<f32>,
+    data: std::rc::Rc<Vec<f32>>,
+    white: std::rc::Rc<Vec<f32>>,
+    labels_white: bool,
+    digits_white: bool,
+}
+
+/// How a value line was read: strictly on the plain plane or on a shadow plane (its offset's
+/// index), or the same text loosely on the plain plane and a shadow plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinePath {
+    Plain,
+    Shadow(usize),
+    Loose(usize),
+}
+
+/// An area's shadow-corrected planes (`Area::shadow_corrected`), one per shadow offset, each made
+/// the first time it is tried; which one read a line (`hit`).
+struct Shadows {
+    base: Option<Area>,
+    offsets: Vec<(f32, f32)>,
+    radius: usize,
+    order: Vec<usize>,
+    planes: Vec<std::cell::OnceCell<Area>>,
+    hit: std::cell::Cell<Option<usize>>,
+}
+
+impl Shadows {
+    fn none() -> Self {
+        Self { base: None, offsets: Vec::new(), radius: 0, order: Vec::new(), planes: Vec::new(), hit: std::cell::Cell::new(None) }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.base.is_none() || self.offsets.is_empty()
+    }
+
+    /// Only one offset tried: the `turn`th in the order.
+    fn only_turn(&mut self, turn: usize) {
+        if !self.order.is_empty() {
+            self.order = vec![self.order[turn % self.order.len()]];
+        }
+    }
+
+    /// The offsets' indices in the order they are tried.
+    fn order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.order.iter().copied().filter(|_| !self.is_empty())
+    }
+
+    /// The plane for offset `i`, made now if it was not yet.
+    fn plane(&self, i: usize) -> Option<&Area> {
+        let base = self.base.as_ref()?;
+        Some(self.planes.get(i)?.get_or_init(|| base.shadow_corrected(self.offsets[i], self.radius)))
+    }
 }
 
 impl Area {
     fn from_view(view: &FrameView, x0: i32, y0: i32, w: usize, h: usize) -> Self {
         let mut data = vec![0.0f32; w * h];
-        let mut lines = vec![0.0f32; if LINE_SAT_FADE.is_some() { w * h } else { 0 }];
+        let mut white = vec![0.0f32; w * h];
         let (vx0, vy0) = view.origin;
         let (vx1, vy1) = (vx0 + view.width as i32, vy0 + view.height as i32);
         for y in y0.max(vy0)..(y0 + h as i32).min(vy1) {
@@ -320,10 +445,7 @@ impl Area {
                 );
                 let i = (y - y0) as usize * w + (x - x0) as usize;
                 data[i] = mn;
-                if let Some((lo, hi)) = LINE_SAT_FADE {
-                    let sat = (mx - mn) / mx.max(1.0);
-                    lines[i] = mn * ((hi - sat) / (hi - lo)).clamp(0.0, 1.0);
-                }
+                white[i] = whiteness(mn, mx);
             }
         }
         Self {
@@ -331,14 +453,35 @@ impl Area {
             y0,
             w,
             h,
-            data,
-            lines,
+            data: std::rc::Rc::new(data),
+            white: std::rc::Rc::new(white),
+            labels_white: false,
+            digits_white: false,
         }
+    }
+
+    /// The same area with the labels searched on the whiteness plane.
+    fn whiteness_labels(&self) -> Self {
+        Self { labels_white: true, ..self.clone() }
+    }
+
+    /// The same area with the value lines read from the whiteness plane (`white`) or the lowest
+    /// channel.
+    fn digits_on(&self, white: bool) -> Self {
+        Self { digits_white: white, ..self.clone() }
+    }
+
+    fn label_plane(&self) -> &[f32] {
+        if self.labels_white { &self.white } else { &self.data }
+    }
+
+    fn digit_plane(&self) -> &[f32] {
+        if self.digits_white { &self.white } else { &self.data }
     }
 
     #[inline]
     fn at(&self, x: i32, y: i32) -> f32 {
-        Self::get(&self.data, self.x0, self.y0, self.w, self.h, x, y)
+        Self::get(self.label_plane(), self.x0, self.y0, self.w, self.h, x, y)
     }
 
     #[inline]
@@ -354,12 +497,7 @@ impl Area {
     /// 0 outside.
     #[inline]
     fn bilinear(&self, x: f32, y: f32) -> f32 {
-        let data = if LINE_SAT_FADE.is_some() {
-            &self.lines
-        } else {
-            &self.data
-        };
-        let at = |x: i32, y: i32| Self::get(data, self.x0, self.y0, self.w, self.h, x, y);
+        let at = |x: i32, y: i32| Self::get(self.digit_plane(), self.x0, self.y0, self.w, self.h, x, y);
         let (fx, fy) = (x.floor(), y.floor());
         let (ax, ay) = (x - fx, y - fy);
         let (ix, iy) = (fx as i32, fy as i32);
@@ -393,8 +531,10 @@ impl Area {
             y0: self.y0,
             w,
             h: self.h,
-            data: cut(&self.data),
-            lines: cut(&self.lines),
+            data: std::rc::Rc::new(cut(&self.data)),
+            white: std::rc::Rc::new(cut(&self.white)),
+            labels_white: self.labels_white,
+            digits_white: self.digits_white,
         }
     }
 
@@ -406,11 +546,12 @@ impl Area {
     /// (snow), where the shadow is the only contrast left, it is the shadow moved back under them.
     fn shadow_corrected(&self, offset: (f32, f32), radius: usize) -> Self {
         let (w, h) = (self.w, self.h);
+        let src = self.digit_plane();
         let mut sums = vec![0.0f64; (w + 1) * (h + 1)];
         for y in 0..h {
             let mut row = 0.0f64;
             for x in 0..w {
-                row += f64::from(self.data[y * w + x]);
+                row += f64::from(src[y * w + x]);
                 sums[(y + 1) * (w + 1) + x + 1] = sums[y * (w + 1) + x + 1] + row;
             }
         }
@@ -437,17 +578,17 @@ impl Area {
         let mut data = vec![0.0f32; w * h];
         for y in 0..h {
             for x in 0..w {
-                let (v, b) = (self.data[y * w + x], ground[y * w + x]);
+                let (v, b) = (src[y * w + x], ground[y * w + x]);
                 let glyph = ((v - b) / (255.0 - b).max(8.0)).clamp(0.0, 1.0);
                 let glyph_weight = ((255.0 - b) / (SHADOW_ALPHA * b).max(1.0)).min(1.0);
                 let (vs, bs) = match whole {
                     Some((dx, dy)) => {
                         let i = (y + dy).min(h - 1) * w + (x + dx).min(w - 1);
-                        (self.data[i], ground[i])
+                        (src[i], ground[i])
                     }
                     None => {
                         let (sx, sy) = (x as f32 + offset.0, y as f32 + offset.1);
-                        (sample(&self.data, sx, sy), sample(&ground, sx, sy))
+                        (sample(src, sx, sy), sample(&ground, sx, sy))
                     }
                 };
                 let shadow = ((1.0 - vs / bs.max(1.0)) / SHADOW_ALPHA).clamp(0.0, 1.0);
@@ -460,8 +601,10 @@ impl Area {
             y0: self.y0,
             w,
             h,
-            lines: if LINE_SAT_FADE.is_some() { data.clone() } else { Vec::new() },
-            data,
+            data: std::rc::Rc::new(data),
+            white: std::rc::Rc::new(Vec::new()),
+            labels_white: false,
+            digits_white: false,
         }
     }
 }
@@ -908,6 +1051,9 @@ fn allowed(slot: char) -> &'static [usize] {
     match slot {
         's' => &[10, 11],
         'd' => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        // The first of two whole-degree digits: the game writes no leading zero ("-9.01", never
+        // "-09.01").
+        'n' => &[1, 2, 3, 4, 5, 6, 7, 8, 9],
         '.' => &[12],
         _ => &[13],
     }
@@ -1120,6 +1266,13 @@ impl AimReader {
             scale,
             label_src: plane_of(&file.label),
             az_src: plane_of(&file.az_label),
+            foreign_src: {
+                let f: ForeignFile = serde_json::from_str(include_str!("../assets/foreign_labels.json")).expect("foreign labels asset");
+                (plane_of(&f.elevation), plane_of(&f.azimuth))
+            },
+            foreign_half: (Plane::new(1, 1), 0.0),
+            foreign_full: (Plane::new(1, 1), 0.0),
+            foreign_az: Plane::new(1, 1),
             label: empty.clone(),
             label_half: empty,
             az: Plane::new(1, 1),
@@ -1129,6 +1282,14 @@ impl AimReader {
             base,
             last: None,
             last_corrected: false,
+            shadow_offsets: Vec::new(),
+            shadow_first: 0,
+            line_paths: std::cell::Cell::new([None; 2]),
+            searches: 0,
+            labels_on_whiteness: false,
+            searches_unread: 0,
+            digits_on_whiteness: false,
+            expected: false,
             line_dy: 0,
         };
         reader.set_scale(scale);
@@ -1158,11 +1319,27 @@ impl AimReader {
             ((az.width as f32 * sx).round() as usize).max(8),
             ((az.height as f32 * sy).round() as usize).max(6),
         );
+        let b = blur(&self.foreign_src.0, LABEL_BLUR);
+        let ramp = blur(&b, LABEL_HIGHPASS);
+        let prepared = Plane { data: b.data.iter().zip(&ramp.data).map(|(a, r)| a - r).collect(), ..b };
+        let t = resize(&prepared, (prepared.width as f32 * sx).round() as usize, (prepared.height as f32 * sy).round() as usize);
+        self.foreign_half = centred(resize(&t, t.width.div_ceil(2), t.height.div_ceil(2)));
+        self.foreign_full = centred(t);
+        let az = blur(&self.foreign_src.1, LABEL_BLUR);
+        self.foreign_az = resize(&az, ((az.width as f32 * sx).round() as usize).max(8), ((az.height as f32 * sy).round() as usize).max(6));
         self.last = None;
     }
 
     pub fn scale(&self) -> TextScale {
         self.scale
+    }
+
+    /// The readout's drop shadow offsets to try in turn, in the view's px (the configuration's,
+    /// `UiLayout::readout_shadow`); empty: the reference's 2 px scaled by the digits.
+    pub fn set_shadow_offsets(&mut self, offsets: Vec<(f32, f32)>) {
+        self.shadow_offsets = offsets;
+        self.shadow_first = 0;
+        self.last = None;
     }
 
     /// The value lines' offset below the reference rows (`fit`).
@@ -1188,7 +1365,7 @@ impl AimReader {
             let Some(&c) = reader.candidates(&area, ox, oy).first() else { continue };
             for dy in dys.clone() {
                 reader.line_dy = dy;
-                if let Some(r) = reader.decode_at(&area, None, oy, c)
+                if let Some(r) = reader.decode_at(&area, &Shadows::none(), oy, c)
                     && best.is_none_or(|b| r.cost < b.cost)
                 {
                     best = Some(ReadoutFit { factor, dy, cost: r.cost });
@@ -1210,6 +1387,43 @@ impl AimReader {
         let reader = Self::with_scale(scale);
         let area = Area::from_view(view, ox + AREA.0, oy + AREA.1, AREA.2 as usize, AREA.3 as usize);
         reader.candidates(&area, ox, oy).first().map(|c| c.score)
+    }
+
+    /// The frame rectangle `find_rows` reads: the search area, `ROW_REACH` rows taller above and
+    /// below.
+    pub fn rows_region(client_origin: (i32, i32)) -> (i32, i32, i32, i32) {
+        let (ox, oy) = client_origin;
+        (ox + AREA.0, oy + AREA.1 - ROW_REACH, AREA.2, AREA.3 + 2 * ROW_REACH)
+    }
+
+    /// The readout looked for up to `ROW_REACH` rows above and below its rule, from a view holding
+    /// `rows_region`: the rows it sits off the rule and its reading there. Found only where both
+    /// lines decode under an "Elevation" label with the "Azimuth" label below it. The label is
+    /// searched over the whole height (`candidates_over`), the lines decoded at the rows its place
+    /// implies.
+    pub fn find_rows(&self, view: &FrameView, client_origin: (i32, i32)) -> Option<(i32, AimReading)> {
+        let (ox, oy) = client_origin;
+        let (ax, ay, aw, ah) = Self::rows_region(client_origin);
+        let area = Area::from_view(view, ax, ay, aw as usize, ah as usize);
+        for c in self.candidates_over(&area, ox, oy, ROW_REACH) {
+            let az = self.az_score(&area, self.centre(c), c.y as f32);
+            if debug_on() {
+                eprintln!("  rows: label candidate x {} y {} score {:.2}, azimuth label {az:.2}", c.x, c.y, c.score);
+            }
+            if az < AZ_MIN {
+                continue;
+            }
+            // The rows next to the label's own first; farther only when none of them decodes.
+            let at = c.y - oy - LABEL_TOP;
+            let decode = |rows: &mut dyn Iterator<Item = i32>| {
+                rows.filter_map(|s| self.decode_at(&area, &Shadows::none(), oy + s, c).map(|r| (s, r))).min_by_key(|(s, r)| (r.cost, (s - at).abs()))
+            };
+            let best = decode(&mut (at - 1..=at + 1)).or_else(|| decode(&mut (2..=ROW_FINE).flat_map(|d| [at - d, at + d])));
+            if best.is_some() {
+                return best;
+            }
+        }
+        None
     }
 
     /// Whether the last reading came from the shadow-corrected plane (ground about as bright as the
@@ -1277,13 +1491,22 @@ impl AimReader {
         let (x0, x1) = self.near(c, ax, aw);
         let area = Area::from_view(view, x0, ay, (x1 - x0) as usize, ah as usize);
         let az = self.az_score(&area, self.centre(c), c.y as f32);
-        let shadow = self.last_corrected.then(|| self.corrected(&area));
+        // The shadow planes are made only when the plain one does not decode: at the last place,
+        // reading from the shadow costs less than searching the whole area again.
         // At the last place the digits are read whatever the "Azimuth" label scores: on bright
         // sand the small grey label washes out while the white digits still read. The decode's
         // own checks keep wrong readings out.
-        if let Some(r) = self.decode_at(&area, shadow.as_ref(), client_origin.1, c)
-        {
-            return Some(AimResult::Read(r));
+        for white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
+            let area = area.digits_on(white);
+            let shadows = self.shadows(area.clone());
+            if let Some(r) = self.decode_at(&area, &shadows, client_origin.1, c) {
+                if let Some(i) = shadows.hit.get() {
+                    self.shadow_first = i;
+                }
+                self.last_corrected = shadows.hit.get().is_some();
+                self.digits_on_whiteness = white;
+                return Some(AimResult::Read(r));
+            }
         }
         if debug_on() {
             eprintln!("  cached place {c:?} failed (az {az:.2})");
@@ -1294,49 +1517,161 @@ impl AimReader {
 
     /// The readout from a view holding the whole search area (`wanted_region` with no last place):
     /// the last place first, then every candidate.
+    /// The readout's labels translated to Chinese where the English ones belong: the translated
+    /// elevation label's best match along the label strip (half resolution, then refined), and
+    /// the translated azimuth label under it. Evidence of a game whose text is not English, which
+    /// the reader does not read; looked for only when the English labels are not found.
+    pub fn foreign_labels(&self, view: &FrameView, client_origin: (i32, i32)) -> Option<ForeignLabels> {
+        let (ox, oy) = client_origin;
+        let area = Area::from_view(view, ox + AREA.0, oy + AREA.1, AREA.2 as usize, AREA.3 as usize);
+        // The English labels' strip, taller where the translated label (full-height glyphs) does
+        // not fit in it: at small display scalings the text is larger against the bottom group.
+        let (ht, htt) = &self.foreign_half;
+        let strip = (LABEL_STRIP.1 - LABEL_STRIP.0) as usize;
+        let extra = (2 * (ht.height + 2)).saturating_sub(strip);
+        let (x0, y0) = (ox + LABEL_SEARCH.0, oy + LABEL_TOP + LABEL_STRIP.0 - (extra / 2) as i32);
+        let w = (LABEL_SEARCH.1 - LABEL_SEARCH.0) as usize;
+        let half = self.prepared_rows(&area, x0, y0, w, strip + extra, true);
+        if ht.height > half.height || ht.width > half.width {
+            return None;
+        }
+        let (res, sd) = match_template(&half, ht, *htt);
+        let mut best: Option<(f32, usize, usize, f32)> = None;
+        for sign in [1.0f32, -1.0] {
+            for y in 0..res.height {
+                for x in 0..res.width {
+                    if sd.at(x, y) < LABEL_MIN_STD * COARSE_STD {
+                        continue;
+                    }
+                    let v = sign * res.at(x, y);
+                    if best.is_none_or(|b| v > b.0) {
+                        best = Some((v, x, y, sign));
+                    }
+                }
+            }
+        }
+        let (_, hx, hy, sign) = best?;
+        // Full resolution around the coarse peak.
+        let (ft, ftt) = &self.foreign_full;
+        let (fx0, fy0) = (x0 + 2 * hx as i32 - 4, y0 + 2 * hy as i32 - 4);
+        let full = self.prepared_rows(&area, fx0, fy0, ft.width + 8, ft.height + 8, false);
+        let (res, _) = match_template(&full, ft, *ftt);
+        let (mut score, mut at) = (-1.0f32, (0usize, 0usize));
+        for y in 0..res.height {
+            for x in 0..res.width {
+                let v = sign * res.at(x, y);
+                if v > score {
+                    (score, at) = (v, (x, y));
+                }
+            }
+        }
+        let left = fx0 + at.0 as i32;
+        let top = fy0 + at.1 as i32;
+        let centre = left as f32 + ft.width as f32 / 2.0;
+        // The azimuth label at the readout's spacing under it (flat windows left out: at the
+        // area's edge they are zeros).
+        let t = &self.foreign_az;
+        let az_top = top as f32 + (AZIMUTH_TOP - ELEVATION_TOP) as f32;
+        let (ay0, ax0) = (az_top.round() as i32 - 5, (centre - t.width as f32 / 2.0).round() as i32 - 6);
+        let win = blur(&area.crop(ax0, ay0, t.width + 12, t.height + 10), LABEL_BLUR);
+        let (t, tt) = centred(t.clone());
+        let (res, sd) = match_template(&win, &t, tt);
+        let azimuth = res.data.iter().zip(&sd.data).filter(|(_, s)| **s >= LABEL_MIN_STD).fold(-1.0f32, |m, (v, _)| m.max(sign * v));
+        // The English label laid where the translated one matched: on snow or sand whose English
+        // labels wash out, the translated template must not stand in for them.
+        let (lt, ltt) = &self.label;
+        let ex0 = (centre - lt.width as f32 / 2.0).round() as i32 - 4;
+        let english_win = self.prepared_rows(&area, ex0, top - 4, lt.width + 8, lt.height + 8, false);
+        let (res, sd) = match_template(&english_win, lt, *ltt);
+        let english = res.data.iter().zip(&sd.data).filter(|(_, s)| **s >= LABEL_MIN_STD * COARSE_STD).fold(-1.0f32, |m, (v, _)| m.max(v.abs()));
+        // And the value lines decode under them: a readout is there.
+        let c = Candidate { score, x: (centre - lt.width as f32 / 2.0).round() as i32, y: top };
+        // The game's value-line offset is learnt from English readings, which a translated game
+        // never gives: the lines are tried a little above and below the reference rows.
+        let labels = score >= FOREIGN_MIN_SCORE && azimuth >= FOREIGN_MIN_AZIMUTH && score - english >= FOREIGN_OVER_ENGLISH;
+        let digits = labels && FOREIGN_LINE_DYS.iter().any(|&dy| [false, true].into_iter().any(|white| self.decode_lines(&area.digits_on(white), &Shadows::none(), oy, c, self.line_dy + dy).is_some()));
+        Some(ForeignLabels { score, azimuth, english, digits, centre: centre.round() as i32, found: digits })
+    }
+
+    /// Whether the readout should be on screen now (the gunner seat, or read a moment ago): a
+    /// search then looks for its labels on both planes when one finds nothing.
+    pub fn set_expected(&mut self, on: bool) {
+        self.expected = on;
+    }
+
     pub fn read(&mut self, view: &FrameView, client_origin: (i32, i32)) -> AimResult {
         let (ox, oy) = client_origin;
         let (ax, ay, aw, ah) = (ox + AREA.0, oy + AREA.1, AREA.2, AREA.3);
-        // The last place, already read again by `read_near` (with the shadow when it read from it).
-        let tried = self.last.map(|c| (c, self.last_corrected));
+        // The last place, already read again by `read_near`, plainly and from the shadow.
+        let tried = self.last;
         if let Some(r) = self.read_near(view, client_origin) {
             return r;
         }
-        let area = Area::from_view(view, ax, ay, aw as usize, ah as usize);
+        // A frame the readout does not read on would try every offset at every candidate; one in
+        // turn per search finds the readout within as many frames.
+        let turn = self.searches;
+        self.searches = self.searches.wrapping_add(1);
+        let base = Area::from_view(view, ax, ay, aw as usize, ah as usize);
+        // The labels are looked for on the plane they were last found on, and on the other one
+        // every other search until they read: on bright sand the grey labels wash out of the lowest
+        // channel and stand out of the sand's whiteness, while on snow at small sizes they are
+        // found by their shadow in the lowest channel. Where the readout is expected a search that
+        // finds nothing on one plane tries the other in the same frame; elsewhere one plane a
+        // search keeps looking for an absent readout as cheap as it was.
+        let first = self.labels_on_whiteness != (self.searches_unread % 2 == 1);
+        self.searches_unread += 1;
+        let planes = if self.expected { vec![first, !first] } else { vec![first] };
         let mut sure = None;
-        for c in self.candidates(&area, ox, oy) {
-            let tried_here = tried.filter(|(l, _)| l.x == c.x && l.y == c.y);
-            if tried_here.is_some_and(|(_, with_shadow)| with_shadow) {
-                continue;
-            }
-            let cx = self.centre(c);
-            let az = self.az_score(&area, cx, c.y as f32);
-            if az < AZ_MIN {
-                continue;
-            }
-            let is_sure = c.score >= UNREADABLE_LABEL && az >= UNREADABLE_AZ;
-            if sure.is_none() && is_sure {
-                sure = Some(c);
-            }
-            if tried_here.is_none()
-                && let Some(r) = self.decode_at(&area, None, oy, c)
-            {
-                self.last = Some(c);
-                self.last_corrected = false;
-                return AimResult::Read(r);
-            }
-            // The label is surely there but the digits do not decode: on ground about as bright as
-            // the glyphs (snow) their drop shadow carries them; read again with it, around the
-            // label only (rare, so the extra plane costs little).
-            if is_sure {
+        for white in planes {
+            let area = if white { base.whiteness_labels() } else { base.clone() };
+            let mut shadow_tries = 0;
+            for c in self.candidates(&area, ox, oy) {
+                let tried_here = tried.is_some_and(|l| l.x == c.x && l.y == c.y);
+                let cx = self.centre(c);
+                let az = self.az_score(&area, cx, c.y as f32);
                 if debug_on() {
-                    eprintln!("  shadow-corrected digits under the label at {}", c.x);
+                    eprintln!("  label candidate x {} y {} score {:.2}, azimuth label {az:.2}", c.x, c.y, c.score);
                 }
-                let shadow = self.corrected_near(&area, cx);
-                if let Some(r) = self.decode_at(&area, Some(&shadow), oy, c) {
-                    self.last = Some(c);
-                    self.last_corrected = true;
+                if az < AZ_MIN {
+                    continue;
+                }
+                let is_sure = c.score >= UNREADABLE_LABEL && az >= UNREADABLE_AZ;
+                if sure.is_none() && is_sure {
+                    sure = Some(c);
+                }
+                if tried_here {
+                    continue;
+                }
+                for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
+                    if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c) {
+                        self.last = Some(c);
+                        self.last_corrected = false;
+                        (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
                         return AimResult::Read(r);
+                    }
+                }
+                // The label is likely there but the digits do not decode: on ground about as bright as
+                // the glyphs (snow) their drop shadow carries them; read again with it, around the
+                // label only (rare, so the extra plane costs little).
+                if c.score >= SHADOW_LABEL && az >= SHADOW_AZ && shadow_tries < SHADOW_CANDIDATES {
+                    shadow_tries += 1;
+                    if debug_on() {
+                        eprintln!("  shadow-corrected digits under the label at {}", c.x);
+                    }
+                    for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
+                        let area = area.digits_on(digits_white);
+                        let mut shadows = self.corrected_near(&area, cx);
+                        shadows.only_turn(turn);
+                        if let Some(r) = self.decode_at(&area, &shadows, oy, c) {
+                            if let Some(i) = shadows.hit.get() {
+                                self.shadow_first = i;
+                            }
+                            self.last = Some(c);
+                            self.last_corrected = true;
+                            (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
+                            return AimResult::Read(r);
+                        }
+                    }
                 }
             }
         }
@@ -1351,19 +1686,56 @@ impl AimReader {
     }
 
     /// The columns of `area` the value lines under a label centred at frame x `cx` are read from,
-    /// with the glyphs rebuilt from their drop shadow (`Area::shadow_corrected`).
-    fn corrected_near(&self, area: &Area, cx: f32) -> Area {
+    /// with the glyphs rebuilt from their drop shadow (`Area::shadow_corrected`), one plane per
+    /// shadow offset.
+    fn corrected_near(&self, area: &Area, cx: f32) -> Shadows {
         let (sx, _) = self.scale.digits;
-        let reach = (HALF as f32 + GROUND_RADIUS + SHADOW_OFFSET + 4.0) * sx;
+        let widest = self.offsets().iter().map(|o| o.0).fold(0.0f32, f32::max);
+        let reach = (HALF as f32 + GROUND_RADIUS + 4.0) * sx + widest;
         let x0 = ((cx - reach).floor() as i32).max(area.x0);
         let x1 = ((cx + reach).ceil() as i32).min(area.x0 + area.w as i32);
-        self.corrected(&area.columns(x0, x1))
+        self.shadows(area.columns(x0, x1))
     }
 
-    /// `area` with the glyphs rebuilt from their drop shadow, at the configuration's scale.
-    fn corrected(&self, area: &Area) -> Area {
-        let (sx, sy) = self.scale.digits;
-        area.shadow_corrected((SHADOW_OFFSET * sx, SHADOW_OFFSET * sy), (GROUND_RADIUS * sx).round() as usize)
+    /// The shadow offsets to try (view px). Development: `MTC_AIM_SHADOW="x,y;x,y"` gives them
+    /// (read once; ignored when it gives none).
+    fn offsets(&self) -> Vec<(f32, f32)> {
+        static FROM_ENV: std::sync::LazyLock<Vec<(f32, f32)>> = std::sync::LazyLock::new(|| {
+            std::env::var("MTC_AIM_SHADOW").map_or_else(
+                |_| Vec::new(),
+                |v| {
+                    v.split(';')
+                        .filter_map(|pair| {
+                            let f: Vec<f32> = pair.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            (f.len() == 2).then(|| (f[0], f[1]))
+                        })
+                        .collect()
+                },
+            )
+        });
+        if !FROM_ENV.is_empty() {
+            return FROM_ENV.clone();
+        }
+        if self.shadow_offsets.is_empty() {
+            let (sx, sy) = self.scale.digits;
+            return vec![(SHADOW_OFFSET * sx, SHADOW_OFFSET * sy)];
+        }
+        self.shadow_offsets.clone()
+    }
+
+    /// `area`'s shadow-corrected planes, made as they are tried, the offset that read last first.
+    fn shadows(&self, area: Area) -> Shadows {
+        let offsets = self.offsets();
+        let first = if self.shadow_first < offsets.len() { self.shadow_first } else { 0 };
+        let order = std::iter::once(first).chain((0..offsets.len()).filter(|&i| i != first)).collect();
+        Shadows {
+            planes: offsets.iter().map(|_| std::cell::OnceCell::new()).collect(),
+            base: Some(area),
+            offsets,
+            radius: (GROUND_RADIUS * self.scale.digits.0).round() as usize,
+            order,
+            hit: std::cell::Cell::new(None),
+        }
     }
 
     /// Frame x of a candidate label's centre.
@@ -1373,7 +1745,12 @@ impl AimReader {
 
     /// The label strip from frame (x0, y0), `w` wide: lowest channel, blurred, broad ramps removed.
     fn prepared_strip(&self, area: &Area, x0: i32, y0: i32, w: usize, half: bool) -> Plane {
-        let raw = area.crop(x0, y0, w, (LABEL_STRIP.1 - LABEL_STRIP.0) as usize);
+        self.prepared_rows(area, x0, y0, w, (LABEL_STRIP.1 - LABEL_STRIP.0) as usize, half)
+    }
+
+    /// As `prepared_strip`, `h` rows tall.
+    fn prepared_rows(&self, area: &Area, x0: i32, y0: i32, w: usize, h: usize, half: bool) -> Plane {
+        let raw = area.crop(x0, y0, w, h);
         let (raw, k) = if half {
             (
                 resize(&raw, raw.width.div_ceil(2), raw.height.div_ceil(2)),
@@ -1440,41 +1817,7 @@ impl AimReader {
                 }
             }
         }
-        let (t, tt) = &self.label;
-        let mut peaks: Vec<Candidate> = Vec::new();
-        for (_, hx, hy, sign) in seeds {
-            let lx0 = x0 + 2 * hx as i32 - REFINE_MARGIN;
-            let local =
-                self.prepared_strip(area, lx0, y0, t.width + 2 * REFINE_MARGIN as usize, false);
-            let mut best: Option<Candidate> = None;
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    let (x, y) = (REFINE_MARGIN + dx, 2 * hy as i32 + dy);
-                    if x < 0
-                        || y < 0
-                        || x as usize + t.width > local.width
-                        || y as usize + t.height > local.height
-                    {
-                        continue;
-                    }
-                    let (v, s) = ncc_at(&local, x as usize, y as usize, t, *tt);
-                    let v = sign * v;
-                    if s < LABEL_MIN_STD || v < LABEL_MIN {
-                        continue;
-                    }
-                    if best.is_none_or(|b| v > b.score) {
-                        best = Some(Candidate {
-                            score: v,
-                            x: lx0 + x,
-                            y: y0 + y,
-                        });
-                    }
-                }
-            }
-            if let Some(b) = best {
-                peaks.push(b);
-            }
-        }
+        let mut peaks: Vec<Candidate> = seeds.into_iter().filter_map(|(_, hx, hy, sign)| self.refine(area, x0, y0, hx, hy, sign)).collect();
         peaks.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -1486,6 +1829,87 @@ impl AimReader {
             if out.iter().all(|q| (p.x - q.x).abs() >= LABEL_APART) {
                 out.push(p);
                 if out.len() == LABEL_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// A coarse place (half-resolution column `hx`, row `hy` of a strip whose top-left is frame
+    /// (`x0`, `y0`)) refined at full resolution, on a strip as tall as the label's from `y0`;
+    /// `None` when no place near it scores.
+    fn refine(&self, area: &Area, x0: i32, y0: i32, hx: usize, hy: usize, sign: f32) -> Option<Candidate> {
+        let (t, tt) = &self.label;
+        let lx0 = x0 + 2 * hx as i32 - REFINE_MARGIN;
+        let local = self.prepared_strip(area, lx0, y0, t.width + 2 * REFINE_MARGIN as usize, false);
+        let mut best: Option<Candidate> = None;
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let (x, y) = (REFINE_MARGIN + dx, 2 * hy as i32 + dy);
+                if x < 0 || y < 0 || x as usize + t.width > local.width || y as usize + t.height > local.height {
+                    continue;
+                }
+                let (v, s) = ncc_at(&local, x as usize, y as usize, t, *tt);
+                let v = sign * v;
+                if s < LABEL_MIN_STD || v < LABEL_MIN {
+                    continue;
+                }
+                if best.is_none_or(|b| v > b.score) {
+                    best = Some(Candidate { score: v, x: lx0 + x, y: y0 + y });
+                }
+            }
+        }
+        best
+    }
+
+    /// Places the label may be over the label strip's rows and `reach` rows above and below them
+    /// (`find_rows`), best first: the whole height matched once at half resolution, every local
+    /// peak down each column a seed, the seeds apart from each other in columns or rows refined
+    /// at full resolution on a strip placed round them as the label's strip is round the rule.
+    fn candidates_over(&self, area: &Area, ox: i32, oy: i32, reach: i32) -> Vec<Candidate> {
+        let strip = (LABEL_STRIP.1 - LABEL_STRIP.0) as usize;
+        let (x0, y0) = (ox + LABEL_SEARCH.0, oy + LABEL_TOP + LABEL_STRIP.0 - reach);
+        let half = self.prepared_rows(area, x0, y0, (LABEL_SEARCH.1 - LABEL_SEARCH.0) as usize, strip + 2 * reach as usize, true);
+        let (ht, htt) = &self.label_half;
+        if ht.height > half.height || ht.width > half.width {
+            return Vec::new();
+        }
+        let (res, sd) = match_template(&half, ht, *htt);
+        let mut coarse: Vec<(f32, usize, usize, f32)> = Vec::new();
+        for sign in [1.0f32, -1.0] {
+            let v = |x: usize, y: usize| if sd.at(x, y) < LABEL_MIN_STD * COARSE_STD { -1.0 } else { sign * res.at(x, y) };
+            for x in 0..res.width {
+                for y in 0..res.height {
+                    let here = v(x, y);
+                    if here >= COARSE_MIN && (y == 0 || v(x, y - 1) <= here) && (y + 1 == res.height || v(x, y + 1) < here) {
+                        coarse.push((here, x, y, sign));
+                    }
+                }
+            }
+        }
+        coarse.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        let rows_apart = (ht.height / 2).max(2) as i32;
+        let mut seeds: Vec<(f32, usize, usize, f32)> = Vec::new();
+        for c in coarse {
+            if seeds.iter().all(|s| (c.1 as i32 - s.1 as i32).abs() >= COARSE_APART || (c.2 as i32 - s.2 as i32).abs() >= rows_apart || s.3 != c.3) {
+                seeds.push(c);
+                if seeds.len() == COARSE_SEEDS * ROW_SEED_FACTOR {
+                    break;
+                }
+            }
+        }
+        // Each seed refined on a strip whose top is as far above it as the rule's strip top is above
+        // the label's rule row.
+        let above = -LABEL_STRIP.0;
+        let mut peaks: Vec<Candidate> =
+            seeds.into_iter().filter_map(|(_, hx, hy, sign)| self.refine(area, x0, y0 + 2 * hy as i32 - above, hx, above as usize / 2, sign)).collect();
+        peaks.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.x.cmp(&a.x)).then(b.y.cmp(&a.y)));
+        let mut out: Vec<Candidate> = Vec::new();
+        for p in peaks {
+            if out.iter().all(|q| (p.x - q.x).abs() >= LABEL_APART || (p.y - q.y).abs() >= 2 * rows_apart) {
+                out.push(p);
+                if out.len() == ROW_CANDIDATES {
                     break;
                 }
             }
@@ -1508,27 +1932,48 @@ impl AimReader {
         res.data.iter().fold(-1.0f32, |m, v| m.max(v.abs()))
     }
 
-    /// Both lines decoded under candidate `c`, aligned under one label. With the shadow-corrected
-    /// plane `shadow`, a line that does not decode on `area` is read on it; and where neither reads
-    /// it with the margins a decode needs, the same text from both (two looks at different pixels:
-    /// the glyphs and their shadow) is taken.
-    fn decode_at(&self, area: &Area, shadow: Option<&Area>, oy: i32, c: Candidate) -> Option<AimReading> {
+    /// Both lines decoded under candidate `c`, aligned under one label. With shadow-corrected
+    /// planes `shadows` (one per shadow offset), a line that does not decode on `area` is read on
+    /// each in turn; and where none reads it with the margins a decode needs, the same text from
+    /// the plain plane and a shadow one (two looks at different pixels: the glyphs and their
+    /// shadow) is taken.
+    fn decode_at(&self, area: &Area, shadows: &Shadows, oy: i32, c: Candidate) -> Option<AimReading> {
+        self.decode_lines(area, shadows, oy, c, self.line_dy)
+    }
+
+    /// `decode_at` with the value lines `line_dy` px below the reference rows.
+    fn decode_lines(&self, area: &Area, shadows: &Shadows, oy: i32, c: Candidate, line_dy: i32) -> Option<AimReading> {
         let cx = self.centre(c);
-        let line = |base: f32, signed: bool| -> Option<(String, f32, f32)> {
-            self.read_line(area, cx, base, signed, true).or_else(|| {
-                let shadow = shadow?;
-                self.read_line(shadow, cx, base, signed, true).or_else(|| {
-                    let plain = self.read_line(area, cx, base, signed, false)?;
-                    let corrected = self.read_line(shadow, cx, base, signed, false)?;
-                    if debug_on() {
-                        eprintln!("  loose reads: {} and {} from the shadow", plain.0, corrected.0);
+        let preferred = self.line_paths.get();
+        // Each line: the way it read last first, then plainly, from each shadow plane, and
+        // loosely from both; the checks of each way are the same whatever the order.
+        let line = |which: usize, base: f32, signed: bool| -> Option<((String, f32, f32), LinePath)> {
+            let plain_loose = std::cell::OnceCell::new();
+            let via = |path: LinePath| -> Option<(String, f32, f32)> {
+                let r = match path {
+                    LinePath::Plain => self.read_line(area, cx, base, signed, true),
+                    LinePath::Shadow(i) => self.read_line(shadows.plane(i)?, cx, base, signed, true),
+                    LinePath::Loose(i) => {
+                        let plain = plain_loose.get_or_init(|| self.read_line(area, cx, base, signed, false)).as_ref()?;
+                        let corrected = self.read_line(shadows.plane(i)?, cx, base, signed, false)?;
+                        if debug_on() {
+                            eprintln!("  loose reads: {} and {} from the shadow", plain.0, corrected.0);
+                        }
+                        (plain.0 == corrected.0).then(|| (plain.0.clone(), plain.1.max(corrected.1), plain.2))
                     }
-                    (plain.0 == corrected.0).then_some((plain.0, plain.1.max(corrected.1), plain.2))
-                })
-            })
+                }?;
+                if let LinePath::Shadow(i) | LinePath::Loose(i) = path {
+                    shadows.hit.set(Some(i));
+                }
+                Some(r)
+            };
+            let standard = std::iter::once(LinePath::Plain).chain(shadows.order().map(LinePath::Shadow)).chain(shadows.order().map(LinePath::Loose));
+            let first = preferred[which].filter(|p| *p == LinePath::Plain || !shadows.is_empty());
+            first.into_iter().chain(standard.filter(move |p| Some(*p) != first)).find_map(|p| via(p).map(|r| (r, p)))
         };
-        let (e, ec, ex) = line((oy + ELEVATION_TOP + self.line_dy) as f32 + DIGIT_BOTTOM, true)?;
-        let (a, ac, ax) = line((oy + AZIMUTH_TOP + self.line_dy) as f32 + DIGIT_BOTTOM, false)?;
+        let ((e, ec, ex), pe) = line(0, (oy + ELEVATION_TOP + line_dy) as f32 + DIGIT_BOTTOM, true)?;
+        let ((a, ac, ax), pa) = line(1, (oy + AZIMUTH_TOP + line_dy) as f32 + DIGIT_BOTTOM, false)?;
+        self.line_paths.set([Some(pe), Some(pa)]);
         if (ex - ax).abs() > PAIR_TOL_X {
             return None;
         }
@@ -1787,7 +2232,7 @@ impl AimReader {
             .collect();
         let digit_like: Vec<bool> = runs.iter().map(|r| shape(r.x, r.w).0).collect();
         let formats: &[&[char]] = if signed {
-            &[&['s', 'd', '.', 'd', 'd', '°'], &['s', 'd', 'd', '.', 'd', 'd', '°']]
+            &[&['s', 'd', '.', 'd', 'd', '°'], &['s', 'n', 'd', '.', 'd', 'd', '°']]
         } else {
             &[&['d', 'd', 'd', '.', 'd', 'd', '°']]
         };
@@ -1881,7 +2326,7 @@ impl AimReader {
         let (ox, oy) = client_origin;
         let mut area = Area::from_view(view, ox + AREA.0, oy + AREA.1, AREA.2 as usize, AREA.3 as usize);
         if corrected {
-            area = self.corrected(&area);
+            area = area.shadow_corrected(self.offsets()[0], (GROUND_RADIUS * self.scale.digits.0).round() as usize);
         }
         self.candidates(&area, ox, oy).into_iter().map(|c| (c.score, c.x, c.y, self.az_score(&area, self.centre(c), c.y as f32))).collect()
     }
@@ -1898,7 +2343,7 @@ impl AimReader {
     pub fn probe_lines(&self, view: &FrameView, client_origin: (i32, i32), x: i32, y: i32) -> Option<(String, String, u32)> {
         let (ox, oy) = client_origin;
         let area = Area::from_view(view, ox + AREA.0, oy + AREA.1, AREA.2 as usize, AREA.3 as usize);
-        self.decode_at(&area, None, oy, Candidate { score: 1.0, x, y }).map(|r| (r.elevation_text, r.azimuth_text, r.cost))
+        self.decode_at(&area, &Shadows::none(), oy, Candidate { score: 1.0, x, y }).map(|r| (r.elevation_text, r.azimuth_text, r.cost))
     }
 
     /// Both lines' texts when the readout reads, for diagnostics.

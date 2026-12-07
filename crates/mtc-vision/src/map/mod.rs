@@ -11,6 +11,7 @@ pub mod markers;
 pub mod objectives;
 pub mod raster;
 pub mod reference;
+pub mod swarm;
 pub mod targets;
 pub mod zoom;
 

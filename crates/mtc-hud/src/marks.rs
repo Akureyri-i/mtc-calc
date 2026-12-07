@@ -2,7 +2,7 @@
 //! the map view on screen, in screen pixels, with each marker's location precision.
 
 use mtc_ammo::ChargeLevel;
-use mtc_overlay::{Blast, Hover, MapMark, MapMarks, Planning, RangeRing, RingKind, TargetLabel};
+use mtc_overlay::{Blast, Hover, MapMark, MapMarks, Planning, RangeRing, RingKind, Spread, TargetLabel};
 use mtc_vision::layout::Placement;
 use mtc_vision::map::{MapTransform, MapView};
 
@@ -95,19 +95,22 @@ pub fn map_marks(maps: &MapPipeline, fire: &FireControl, placement: &Placement, 
         marks.push(MapMark { label: objective.label.clone(), x, y, selected: true, objective: true, precision_m: None, covered: false });
     }
     // The selected target's blast at map scale: damage reach and kill radius of the current
-    // shell, and for a cluster shell the area its submunitions cover on the aimed arc.
+    // shell; for a cluster shell how far to either side of the line of fire its bomblets come
+    // down on the aimed arc.
     let px_per_m = (t.scale() / map.size_m()) as f32;
     // Not while V1's zoom animates without two diamonds to measure the scale by.
     let blast = fire.shell().filter(|_| maps.scale_known() && marks.iter().any(|m| m.selected)).and_then(|pick| {
         let explosive = pick.shell.explosive.as_ref()?;
-        let spread_px = pick.shell.cluster.as_ref().and_then(|_| {
+        let spread = pick.shell.cluster.as_ref().and_then(|_| {
             let (_, solution) = fire.selected()?;
             let (elevation, _) = fire.aim()?;
             let launch = mtc_ammo::launch_point(&pick.weapon).0;
             let diameter = mtc_ballistics::submunition_blast_diameter(&pick.shell.projectile(), elevation, solution.height_m - launch.height_m);
-            diameter.is_finite().then(|| mtc_ballistics::studs_to_meters(diameter) as f32 / 2.0 * px_per_m)
+            let half_m = (mtc_ballistics::studs_to_meters(diameter) / 2.0) as f32;
+            let a = solution.azimuth.to_radians();
+            diameter.is_finite().then(|| Spread { half_px: half_m * px_per_m, half_m, dir: (a.sin() as f32, -a.cos() as f32) })
         });
-        Some(Blast { reach_px: explosive.radius as f32 * px_per_m, kill_px: explosive.kill_radius as f32 * px_per_m, reach_m: explosive.radius as f32, spread_px })
+        Some(Blast { reach_px: explosive.radius as f32 * px_per_m, kill_px: explosive.kill_radius as f32 * px_per_m, reach_m: explosive.radius as f32, spread })
     });
     let planning = (t.view == MapView::Full).then(|| {
         // Every objective is labelled too (the selected one is already in).

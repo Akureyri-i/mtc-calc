@@ -42,16 +42,33 @@ MTC Calculator is an artillery calculator for [Multicrew Tank Combat](https://ww
 <table>
   <tr>
     <td width="40%" valign="top">
-      <img src="assets/readme/plan-panel.webp" alt="The plan panel next to the full map">
+      <img src="assets/readme/plan-panel.webp" alt="The plan panel: the low arc blocked by a house, the high arc chosen automatically">
     </td>
     <td width="60%" valign="top">
       <h3>Plan panel</h3>
-      <p>When the full map is open, the plan panel docks next to it and lists the distance, recommended charge and flight time of every marker and objective. Select a target to see its height difference, azimuth, marker precision, both arcs and a terrain profile along the line of fire.</p>
-      <p>When a hill or large building blocks the low arc, the panel switches to the high arc or another charge. Trees and small houses cannot be told apart from the ground in the height data, so they are only marked as MAY HIT; when you see it, use a lower charge or the high arc.</p>
+      <p>When the full map is open, the plan panel docks next to it and lists the distance, recommended charge and flight time of every marker and objective. Select a target to see its height difference, azimuth, marker precision, both arcs and a terrain profile along the line of fire, with trees, houses and other objects drawn as icons.</p>
+      <p>When the terrain or a house blocks the low arc, the panel switches to the high arc or another charge; trees are only marked as MAY HIT, and when you see it, use a lower charge or the high arc. AUTO | MANUAL above the arcs switches the choice: click the other arc to keep it for that target, click AUTO to go back.</p>
       <br>
       <h3>Gunner panel and aim strip</h3>
       <img src="assets/readme/gunner-hud.webp" alt="Gunner panel and aim strip next to the game's angle readout">
       <p>In the gunner seat, the gunner panel and aim strip sit next to the game's elevation and azimuth readout and show the target's angles and how much is left to adjust.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="40%" valign="top">
+      <img src="assets/readme/flight.webp" alt="Flight cards under the minimap: a pod's rockets down, another group in flight">
+    </td>
+    <td width="60%" valign="top">
+      <h3>Flight cards</h3>
+      <p>While the full map is closed, each shot gets a card under the minimap: on the left the arc over the terrain, with the shell flying along it and the seconds until it lands; on the right a view from above, north up, with the line of fire, the kill radius in red, the blast radius in amber and each shot's X.</p>
+      <p>Shots from the same gun with the same shell and charge at one spot share a card, and every rocket of a pod is recorded; once they are down, the card says how many landed and how far from the predicted point. Choose the view's background in the settings under <i>Flight card view</i> (Terrain, Map or Off), or hide the panel with <i>Shell flight panel</i>.</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2">
+      <h3>Status card and checklist</h3>
+      <img src="assets/readme/status.webp" alt="The status card saying the game's text is not in English, and the checklist with each check" width="100%">
+      <p>When the game's text is not in English, Roblox runs as administrator, the angles are not found at the gunner seat, the map data failed to download or the map is not recognised, a status card says why and what to do. Open the checklist from the card to see capture, game, seat and gun, map and firing at a glance.</p>
     </td>
   </tr>
   <tr>
@@ -66,11 +83,12 @@ MTC Calculator is an artillery calculator for [Multicrew Tank Combat](https://ww
 **Also**
 
 - Recognises the current map and your gun position; open the full map once and it is set.
-- Shows the predicted landing point on the map and detects where each shell actually lands.
-- After each shot, a panel under the minimap shows the shell flying along its path over the terrain with the seconds until it lands, then how far from the predicted point it came down. It can be turned off in the settings.
+- Shows the predicted landing point on the map and detects where each shell actually lands; with rocket launchers it reads the count under the ammo slot and records each rocket.
+- Cluster shells show how wide their bomblets land: a line on each side of the line of fire on the full map and in the view from above, and WIDTH on the plan panel. Their landing is the centre of all the bomblets' Xs.
+- The M270's shell and the charge changed with R are recognised; guns with a single shell type have it set as soon as the gun is recognised.
 - If the shell, charge or gun is recognised wrongly or not at all, click the SHELL or CHARGE row on the panel and choose it yourself. The choice stays with that ammo slot; choose Auto to go back to what is recognised.
 - In a squad with several members placing markers, the top of the plan panel shows the number of markers per letter; click a letter to follow those markers, or click any member's marker on the full map to select it.
-- Works on a private server's debug map: turn on "Private server debug map" in the settings.
+- Works on a private server's debug map: turn on *Private server debug map* in the settings.
 - Adapts to the window size and Windows display scaling; tested from 100% to 225% (see the FAQ).
 - English and Chinese interface, switched at the top right of the settings window; by default it follows the Windows display language.
 - Comes with the ammunition data and updates it daily; each map's picture and height data are downloaded the first time the map is used.
@@ -87,7 +105,7 @@ The calculator has no window of its own. Its icon is in the notification area at
 
 **Updating**: quit the old version from its notification area icon, then run the new one in its place. Your settings are kept.
 
-**Requirements**: 64-bit Windows 10 or 11 and the Roblox desktop app.
+**Requirements**: 64-bit Windows 10 version 1803 or later, or Windows 11, and the Roblox desktop app. On Windows 10 1803 and 1809 (such as LTSC 2019), and on computers where capturing the window directly fails, the calculator asks you to select the Roblox window in Windows' own capture picker each time Roblox opens. Earlier versions of Windows are not supported.
 
 **Game settings**: the calculator reads the game's default interface. Please check:
 
@@ -127,7 +145,7 @@ Usually. The calculator adapts to the window size and Windows display scaling. I
 <br>
 
 - Is the gun position current? After moving the vehicle, zoom in on the full map until your arrow is clearly visible, then click UPDATE GUN on the panel.
-- Does the panel say MAY HIT? A shell can hit trees or houses on the way; use a lower charge or the high arc.
+- Does the panel say MAY HIT? A shell can hit trees on the way; use a lower charge or the high arc.
 - Were both dots of the aim strip green when you fired?
 
 If shots still land far off after these checks, please create a problem report and, if you can, a screen recording of the landing.
@@ -153,16 +171,17 @@ Open the settings (the gear on the panel), click <i>Create report</i> in the Pro
 
 ## Known issues
 
-- On desert maps (Dustbowl II) the angle readout over bright sand is sometimes not recognised; the gunner panel then keeps the last angles in grey. If it happens often, please create a problem report with *Screenshots* ticked.
+- On Fulvia Gap the heightmap has no trees, and on Snowy Fields, Muddy Fields and Sokolovka the trees in it are too low: trees in a shot's path are not flagged on these maps.
 - Some shells land 100–250 m from the predicted point although they were fired at the solution. The cause is not known yet; a problem report and a screen recording of the landing help.
-- Trees and small houses are only marked as MAY HIT; flat shots with a low charge can hit them.
+- Trees are only marked as MAY HIT; flat shots with a low charge can hit them.
+- Now and then a house that a shot clears is taken as blocking it, and the predicted landing is short of where the shell comes down.
 - Target marks jitter a little while you drag the full map.
 - On Zone 11 the full map is matched less reliably, and targets can flicker.
 - Near the edge of a charge's range the recommended charge can switch back and forth.
 - At 1920×1080 it uses about twice the CPU it does at 2560×1440 (around 0.3 of one core).
 - Standing on your own empty vehicle's map icon after getting out, the gun position may not update.
 
-Not supported yet: a manual mode without the map, salvos, and counting the rounds left.
+Not supported yet: a manual mode without the map.
 
 ## Translations
 

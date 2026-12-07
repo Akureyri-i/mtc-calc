@@ -85,10 +85,10 @@ mod tests {
     /// lacks, and each Chinese text has the placeholders of its English one.
     #[test]
     fn language_files_agree() {
-        let src: String = ["aim_strip.rs", "flight.rs", "map_marks.rs", "panel.rs", "plan.rs", "settings.rs", "lib.rs"]
+        let src: String = ["aim_strip.rs", "flight.rs", "map_marks.rs", "panel.rs", "plan.rs", "settings.rs", "status.rs", "lib.rs"]
             .iter()
             .map(|f| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(f)).expect("source"))
-            .chain(["main.rs", "plan.rs", "loading.rs", "tray.rs", "marks.rs"].iter().filter_map(|f| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mtc-hud/src").join(f)).ok()))
+            .chain(["main.rs", "plan.rs", "loading.rs", "tray.rs", "marks.rs", "status.rs"].iter().filter_map(|f| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mtc-hud/src").join(f)).ok()))
             .collect();
         let mut used = Vec::new();
         for call in ["t(\"", "tf(\""] {

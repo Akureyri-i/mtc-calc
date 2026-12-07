@@ -1,11 +1,12 @@
 //! Every overlay window in its typical states drawn offscreen, each layer's premultiplied BGRA
 //! written to `<out dir>/<state>.bgra` (with its size in the name): rendered before and after a
 //! change to the drawing code and compared byte for byte.
-//!   cargo run --release -p mtc-overlay --example render_states -- <out dir>
+//!   cargo run --release -p mtc-overlay --example render_states -- <out dir> [--zh]
+//! `--zh`: the calculator's text in Chinese.
 use std::path::Path;
 
 use mtc_overlay::{
-    AimRow, AimStrip, Axis, Blast, ChargeDot, ChargeMarks, MapMark, MapMarks, PanelArc, PanelLoad, PanelSolution, PanelState, PanelTarget, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState,
+    AimRow, AimStrip, Axis, Blast, ChargeDot, ChargeMarks, MapMark, MapMarks, PanelArc, Spread, PanelLoad, PanelSolution, PanelState, PanelTarget, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState,
     render_charge_marks, render_offscreen, render_plan, render_text_sample,
 };
 
@@ -38,10 +39,11 @@ fn panels() -> Vec<(&'static str, PanelState)> {
         }),
         shell: Some("M107".into()),
         load: PanelLoad::Loaded,
-        recommended: Some("Medium".into()),
-        charge: Some("Low".into()),
+        recommended: Some(("Medium".into(), 1)),
+        charge: Some(("Low".into(), 0)),
         gun_set: true,
         notice: None,
+        alert: None,
         precision: Some((3.6, true)),
         compact: false,
         locked: true,
@@ -50,6 +52,7 @@ fn panels() -> Vec<(&'static str, PanelState)> {
         menu: None,
         shell_kind: None,
         charge_menu: None,
+        arc_auto: None,
     };
     let empty = PanelState {
         targets: vec![target("A", true, true), target("B", true, true), target("C", true, true)],
@@ -68,6 +71,7 @@ fn panels() -> Vec<(&'static str, PanelState)> {
         ("panel_compact", PanelState { compact: true, ..full.clone() }),
         ("panel_empty", empty.clone()),
         ("panel_empty_compact", PanelState { compact: true, ..empty.clone() }),
+        ("panel_admin", PanelState { alert: Some(mtc_overlay::PanelAlert { title: mtc_overlay::lang::t("notice.admin").to_owned(), fix: mtc_overlay::lang::t("notice.admin_fix").to_owned() }), ..full.clone() }),
         ("panel_notice", PanelState { notice: Some("Map not identified".into()), ..empty }),
         ("panel_high_active", PanelState {
             solution: Some(PanelSolution {
@@ -114,7 +118,7 @@ fn maps() -> Vec<(&'static str, MapMarks)> {
             mark("B", 1000.0, 900.0, false, true, None, false),
         ],
         coarse_m: 5.0,
-        blast: Some(Blast { reach_px: 33.1, kill_px: 13.8, reach_m: 49.7, spread_px: None }),
+        blast: Some(Blast { reach_px: 33.1, kill_px: 13.8, reach_m: 49.7, spread: None }),
         planning: None,
         follow: None,
         pred: None,
@@ -122,8 +126,8 @@ fn maps() -> Vec<(&'static str, MapMarks)> {
     };
     vec![
         ("map_v1", big.clone()),
-        ("map_v1_cluster", MapMarks { blast: Some(Blast { reach_px: 12.0, kill_px: 5.0, reach_m: 18.0, spread_px: Some(70.5) }), ..big.clone() }),
-        ("map_v1_small_blast", MapMarks { blast: Some(Blast { reach_px: 15.0, kill_px: 6.0, reach_m: 9.8, spread_px: None }), ..big.clone() }),
+        ("map_v1_cluster", MapMarks { blast: Some(Blast { reach_px: 12.0, kill_px: 5.0, reach_m: 18.0, spread: Some(Spread { half_px: 70.5, half_m: 104.0, dir: (-0.355, 0.935) }) }), ..big.clone() }),
+        ("map_v1_small_blast", MapMarks { blast: Some(Blast { reach_px: 15.0, kill_px: 6.0, reach_m: 9.8, spread: None }), ..big.clone() }),
         ("map_v1_objective_selected", MapMarks {
             marks: big.marks.iter().map(|m| MapMark { selected: m.label == "B", ..m.clone() }).collect(),
             ..big.clone()
@@ -134,7 +138,7 @@ fn maps() -> Vec<(&'static str, MapMarks)> {
             size: 354,
             small: true,
             marks: vec![mark("A1", 2300.0, 200.0, true, false, Some(6.4), false), mark("A2", 2400.5, 300.5, false, false, Some(6.4), false)],
-            blast: Some(Blast { reach_px: 7.8, kill_px: 3.2, reach_m: 49.7, spread_px: None }),
+            blast: Some(Blast { reach_px: 7.8, kill_px: 3.2, reach_m: 49.7, spread: None }),
             ..big
         }),
     ]
@@ -157,6 +161,9 @@ fn write(dir: &Path, name: &str, width: u32, height: u32, bgra: &[u8]) {
 fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("out dir"));
     std::fs::create_dir_all(&dir).expect("out dir");
+    if std::env::args().any(|a| a == "--zh") {
+        mtc_overlay::lang::set_language(mtc_overlay::lang::Language::Chinese);
+    }
     let fonts = roblox_font_dir();
     let mut n = 0;
     for (name, panel) in panels() {
@@ -214,11 +221,12 @@ fn main() {
             height_m: 42.7,
             azimuth: 297.81,
             precision: Some((2.4, true)),
-            blast_m: Some((49.7, 20.7)),
+            blast_m: Some((49.7, 20.7)), width_m: None,
             low: None,
             high: Some(PlanArc { elevation: 71.4, time_s: 30.2, beyond_reach: true, blocked_m: None, hint_m: None }),
             high_chosen: true,
             auto: true,
+            arc_switch: false,
             charges: vec![
                 PlanChargeBox { name: "Low".into(), index: 0, band_km: Some((0.1, 2.4)), time_s: None, loaded: true, planned: false },
                 PlanChargeBox { name: "High".into(), index: 2, band_km: Some((0.4, 9.8)), time_s: Some(30.2), loaded: false, planned: true },
@@ -234,7 +242,8 @@ fn main() {
         squad: None,
         scale: 1.0,
     };
-    for (name, state) in [("plan", plan.clone()), ("plan_notice", PlanState { rows: Vec::new(), shell: None, loaded_charge: None, detail: None, next: PlanNext::Nothing, notice: Some("Load a shell for charges and flight times".into()), gun_set: false, gun_source: None, ..plan })] {
+    let admin = PlanState { notice: Some(mtc_overlay::lang::t("notice.admin_line").into()), ..plan.clone() };
+    for (name, state) in [("plan", plan.clone()), ("plan_admin", admin), ("plan_notice", PlanState { rows: Vec::new(), shell: None, loaded_charge: None, detail: None, next: PlanNext::Nothing, notice: Some("Load a shell for charges and flight times".into()), gun_set: false, gun_source: None, ..plan })] {
         let layer = render_plan(&fonts, &state).expect("plan");
         write(&dir, name, layer.width, layer.height, &layer.bgra);
         n += 1;

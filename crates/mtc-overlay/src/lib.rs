@@ -21,6 +21,7 @@ mod shell_icons;
 mod plan;
 mod render;
 mod settings;
+mod status;
 mod window;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,13 +31,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use aim_strip::{AimRow, AimStrip, Axis, hud_right};
-pub use flight::{FlightCard, FlightShell, FlightState, Landing, GAP as FLIGHT_GAP, MAX_CARDS as FLIGHT_MAX_CARDS, WIDTH as FLIGHT_WIDTH};
+pub use flight::{FlightCard, FlightShell, FlightState, Landing, TopView as FlightTopView, GAP as FLIGHT_GAP, MAX_CARDS as FLIGHT_MAX_CARDS, WIDTH as FLIGHT_WIDTH};
 pub use charge_marks::{ChargeDot, ChargeMarks};
-pub use map_marks::{Blast, CHARGE_COLORS, DragMark, Hover, MapMark, MapMarks, NO_GUN, PanFollow, Planning, RangeRing, RingKind, TargetLabel};
-pub use panel::{ConsentChoice, DiagAction, MenuItem, MenuPick, PanelAction, PanelArc, PanelLoad, PanelMenu, PanelSolution, PanelState, PanelTarget, WIDTH as PANEL_WIDTH};
+pub use map_marks::{Blast, CHARGE_COLORS, DragMark, Hover, MapMark, MapMarks, NO_GUN, PanFollow, Planning, RangeRing, RingKind, Spread, TargetLabel};
+pub use panel::{ConsentChoice, DiagAction, MenuItem, MenuPick, PanelAction, PanelAlert, PanelArc, PanelLoad, PanelMenu, PanelSolution, PanelState, PanelTarget, WIDTH as PANEL_WIDTH};
+pub use status::StatusCard;
 pub use map_marks::MARGIN as MAP_MARGIN;
-pub use settings::{ChargeRule, ConsentState, LabelField, LabelFields, Setting, SettingsState, Stepper, ToleranceMode, WIDTH as SETTINGS_WIDTH};
-pub use plan::{PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, SquadLetter, SquadRow, TerrainNote, LIMIT_HEIGHT as PLAN_LIMIT_HEIGHT, MAX_HEIGHT as PLAN_MAX_HEIGHT, WIDTH as PLAN_WIDTH};
+pub use settings::{ChargeRule, CheckStatus, ChecklistItem, ChecklistSection, ChecklistState, ConsentState, FlightView, LabelField, LabelFields, Setting, SettingsState, Stepper, ToleranceMode, WIDTH as SETTINGS_WIDTH};
+pub use plan::{ObstacleKind, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, ProfileObstacle, SquadLetter, SquadRow, TerrainNote, LIMIT_HEIGHT as PLAN_LIMIT_HEIGHT, MAX_HEIGHT as PLAN_MAX_HEIGHT, WIDTH as PLAN_WIDTH};
 
 enum Command {
     Aim(Option<AimStrip>),
@@ -48,6 +50,8 @@ enum Command {
     Flight(Option<FlightState>),
     Settings(Option<SettingsState>),
     Consent(Option<ConsentState>),
+    Status(Option<StatusCard>),
+    Checklist(Option<ChecklistState>),
     /// Development: new devices and surfaces, as after a device loss.
     Rebuild,
     Quit,
@@ -338,6 +342,16 @@ pub fn render_plan(font_dir: &std::path::Path, state: &PlanState) -> windows::co
     plan::PlanWindow::render_offscreen(&render::Graphics::new(font_dir)?, state)
 }
 
+/// The status card drawn offscreen where it would show.
+pub fn render_status(font_dir: &std::path::Path, card: &StatusCard) -> windows::core::Result<Layer> {
+    status::StatusWindow::render_offscreen(&render::Graphics::new(font_dir)?, card)
+}
+
+/// The checklist drawn offscreen where it would show, `hover` (window px) highlighted.
+pub fn render_checklist(font_dir: &std::path::Path, state: &ChecklistState, hover: Option<(i32, i32)>) -> windows::core::Result<Layer> {
+    settings::SettingsWindow::render_checklist_offscreen(&render::Graphics::new(font_dir)?, state, hover)
+}
+
 /// The startup question about sending statistics drawn offscreen where it would show.
 pub fn render_consent(font_dir: &std::path::Path, state: &ConsentState, hover: Option<(i32, i32)>) -> windows::core::Result<Layer> {
     settings::SettingsWindow::render_consent_offscreen(&render::Graphics::new(font_dir)?, state, hover)
@@ -558,6 +572,16 @@ impl Overlay {
         let _ = self.tx.send(Command::Settings(state));
     }
 
+    /// Shows the status card, or hides it with `None`.
+    pub fn show_status(&self, card: Option<StatusCard>) {
+        let _ = self.tx.send(Command::Status(card));
+    }
+
+    /// Shows the checklist window, or hides it with `None`.
+    pub fn show_checklist(&self, state: Option<ChecklistState>) {
+        let _ = self.tx.send(Command::Checklist(state));
+    }
+
     /// Shows the startup question about sending statistics, or hides it with `None`.
     pub fn show_consent(&self, state: Option<ConsentState>) {
         let _ = self.tx.send(Command::Consent(state));
@@ -602,6 +626,8 @@ struct Latest {
     flight: Option<FlightState>,
     settings: Option<SettingsState>,
     consent: Option<ConsentState>,
+    status: Option<StatusCard>,
+    checklist: Option<ChecklistState>,
 }
 
 fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path::PathBuf, map_draws: &(AtomicU64, AtomicU64), gate: &dyn Fn() -> bool) {
@@ -616,6 +642,8 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
     let mut flight_window = flight::FlightWindow::new(&graphics).expect("create flight window");
     let mut settings_window = settings::SettingsWindow::new(&graphics).expect("create settings window");
     let mut consent_window = settings::SettingsWindow::new(&graphics).expect("create consent window");
+    let mut status_window = status::StatusWindow::new(&graphics).expect("create status window");
+    let mut checklist_window = settings::SettingsWindow::new(&graphics).expect("create checklist window");
     let mut pace = pace::Pace::new();
     // Placements seen: the settings window stays above the other windows, which each placement
     // puts on top (otherwise V1's marks open over it).
@@ -657,6 +685,8 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     .and_then(|()| flight_window.show(latest.flight.as_ref()))
                     .and_then(|()| settings_window.show(latest.settings.as_ref()))
                     .and_then(|()| consent_window.show_consent(latest.consent.as_ref()))
+                    .and_then(|()| status_window.show(latest.status.as_ref()))
+                    .and_then(|()| checklist_window.show_checklist(latest.checklist.as_ref()))
             } else {
                 strip_window
                     .show(None)
@@ -668,6 +698,8 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     .and_then(|()| flight_window.show(None))
                     .and_then(|()| settings_window.show(None))
                     .and_then(|()| consent_window.show_consent(None))
+                    .and_then(|()| status_window.show(None))
+                    .and_then(|()| checklist_window.show_checklist(None))
             };
             if let Err(error) = result {
                 log::warn!("overlay: {error}");
@@ -689,7 +721,9 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 plan_window.rebuild()?;
                 flight_window.rebuild()?;
                 settings_window.rebuild()?;
-                consent_window.rebuild()
+                consent_window.rebuild()?;
+                status_window.rebuild()?;
+                checklist_window.rebuild()
             });
             match rebuilt {
                 Ok(()) => {
@@ -716,6 +750,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
             }
             keep_settings_on_top(&settings_window);
             keep_settings_on_top(&consent_window);
+            keep_settings_on_top(&checklist_window);
         }
         if redraws_logged.elapsed() >= Duration::from_secs(5) {
             redraws_logged = std::time::Instant::now();
@@ -804,6 +839,30 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     }
                     Ok(())
                 }
+                window::Mouse::Move(hwnd, x, y) if hwnd == status_window.hwnd() => status_window.hover(Some((x, y))),
+                window::Mouse::Leave(hwnd) if hwnd == status_window.hwnd() => status_window.hover(None),
+                window::Mouse::Down(hwnd, x, y) if hwnd == status_window.hwnd() => {
+                    status_window.press((x, y));
+                    Ok(())
+                }
+                window::Mouse::Up(hwnd, _, _) if hwnd == status_window.hwnd() => {
+                    if let Some(action) = status_window.release() {
+                        let _ = actions.send(action);
+                    }
+                    Ok(())
+                }
+                window::Mouse::Move(hwnd, x, y) if hwnd == checklist_window.hwnd() => checklist_window.hover(Some((x, y))),
+                window::Mouse::Leave(hwnd) if hwnd == checklist_window.hwnd() => checklist_window.hover(None),
+                window::Mouse::Down(hwnd, x, y) if hwnd == checklist_window.hwnd() => {
+                    checklist_window.press((x, y));
+                    Ok(())
+                }
+                window::Mouse::Up(hwnd, _, _) if hwnd == checklist_window.hwnd() => {
+                    if let Some(action) = checklist_window.release() {
+                        let _ = actions.send(action);
+                    }
+                    Ok(())
+                }
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -843,6 +902,8 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         let mut flight = None;
         let mut settings = None;
         let mut consent = None;
+        let mut status = None;
+        let mut checklist = None;
         let mut rebuild = false;
         for command in std::iter::once(first).chain(rx.try_iter()) {
             match command {
@@ -855,6 +916,8 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 Command::Flight(s) => flight = Some(s),
                 Command::Settings(s) => settings = Some(s),
                 Command::Consent(s) => consent = Some(s),
+                Command::Status(s) => status = Some(s),
+                Command::Checklist(s) => checklist = Some(s),
                 Command::Rebuild => rebuild = true,
                 Command::Quit => quit = true,
             }
@@ -889,6 +952,12 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         }
         if let Some(s) = &consent {
             latest.consent.clone_from(s);
+        }
+        if let Some(s) = &status {
+            latest.status.clone_from(s);
+        }
+        if let Some(s) = &checklist {
+            latest.checklist.clone_from(s);
         }
         if !open {
             continue;
@@ -925,6 +994,16 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         }
         if let Some(state) = consent
             && let Err(error) = consent_window.show_consent(state.as_ref())
+        {
+            log::warn!("overlay: {error}");
+        }
+        if let Some(state) = status
+            && let Err(error) = status_window.show(state.as_ref())
+        {
+            log::warn!("overlay: {error}");
+        }
+        if let Some(state) = checklist
+            && let Err(error) = checklist_window.show_checklist(state.as_ref())
         {
             log::warn!("overlay: {error}");
         }

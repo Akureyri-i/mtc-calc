@@ -1,13 +1,17 @@
-//! The flight panel, under the minimap: each shot while it flies, its path from the gun to where it
-//! is predicted to come down over the ground along its line of fire, the shell moving along it in
-//! time and the seconds left; then the X it made against the prediction, and the card goes. Shots
-//! predicted to come down on one spot share a card; cards stack downwards in the order fired.
+//! The flight panel, under the minimap: each group of shots while it flies, its path from the gun to
+//! where it is predicted to come down over the ground along its line of fire, the shells moving
+//! along it in time and the seconds left; beside it the ground around the landing from above, the
+//! line of fire up, with the shell's kill radius and blast reach; then the Xs against the
+//! prediction, and for a group of several how they fell together; then the card goes. A group is
+//! the shots fired one after another with the same shell at one spot (`FlightCard`); cards stack
+//! downwards in the order fired.
 //!
 //! Drawn like the plan panel's terrain profile (same ground, same charge colours and bag pills) on
-//! the game's translucent dark card; the shell flies as its type's icon (`flight_shells`), turned
-//! along the path. A button on each card folds the stack to the cards' text rows (one state for
-//! all, kept by the HUD). The shell moves on its own: the window redraws itself while a shell
-//! flies, from the times the HUD gave, so the motion does not wait for the HUD's frames.
+//! the game's translucent dark card; a shell flies as its type's icon (`flight_shells`), turned
+//! along the path, and a pod's rockets behind the lead one as dots. A button on each card folds the
+//! stack to the cards' text rows (one state for all, kept by the HUD). The shells move on their
+//! own: the window redraws itself while one flies, from the times the HUD gave, so the motion does
+//! not wait for the HUD's frames.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,19 +27,30 @@ use windows::Win32::Graphics::DirectWrite::{
 use crate::lang::{t, tf};
 use crate::map_marks::{CHARGE_COLORS, UNCHARGED_COLOR};
 use crate::panel::{PanelAction, inside, palette, rect};
-use crate::plan::HeightScale;
+use crate::plan::{HeightScale, ObstacleKind};
 use crate::render::{CapMetrics, Graphics, Kept, Surface, rgba};
 use crate::settings::Setting;
 use crate::window;
 
-/// Card width at scale 1: the minimap's width in the reference layout, so the stack lines up under it.
-pub const WIDTH: i32 = 354;
+/// Card width at scale 1: the profile, and the view from above at its right; the stack's right edge
+/// lines up with the minimap's.
+pub const WIDTH: i32 = TOP_X as i32 + TOP_SIZE as i32 + PAD as i32;
 const PAD: f32 = 14.0;
 const HEADER_H: f32 = 36.0;
-const PROFILE_H: f32 = 104.0;
-const CARD_H: f32 = HEADER_H + PROFILE_H;
+/// The profile and the view from above under the text row.
+const BODY_H: f32 = 160.0;
+/// A group's results under the body, once some of it is down.
+const FOOTER_H: f32 = 26.0;
+/// The profile's right edge, and the view from above (a square the body's height less margins).
+/// The profile and the view share the body's margin above and below: their bottoms line up.
+const PROFILE_RIGHT: f32 = 362.0;
+const TOP_X: f32 = 380.0;
+const BODY_INSET: f32 = 6.0;
+const TOP_SIZE: f32 = BODY_H - 2.0 * BODY_INSET;
 /// A folded card: its text row.
 const FOLDED_H: f32 = HEADER_H + 4.0;
+/// A card without the view from above (`FlightState::view` off): the profile only.
+const NARROW_WIDTH: f32 = PROFILE_RIGHT + 4.0 + PAD;
 /// The fold button at the right of each card's text row.
 const BUTTON: f32 = 26.0;
 /// Space between cards, and between the minimap and the first.
@@ -52,8 +67,31 @@ const PATH_HZ: f32 = 60.0;
 const FRAME: Duration = Duration::from_micros(33_333);
 const FRAME_SLOW: Duration = Duration::from_millis(100);
 const STEP_PX: f32 = 0.5;
+/// The view from above's reach each way (m) for a shell without blast data and no ground drawn.
+const TOP_VIEW_PLAIN_M: f32 = 50.0;
 /// The game's yellow X.
 const X_COLOUR: (u8, u8, u8) = (226, 194, 22);
+/// The view from above's rings: kill radius red, the blast's reach amber; neither near the X's
+/// yellow or the ground's greens and browns.
+const KILL_COLOUR: (u8, u8, u8) = (255, 92, 78);
+const BLAST_COLOUR: (u8, u8, u8) = (255, 178, 72);
+/// The view from above's corners' radius (px).
+const TOP_CORNER: f32 = 5.0;
+/// The shell's track in the view: it starts this far from the sight (px, past the view's edge)
+/// and is fully drawn from this far in.
+const TRACK_FROM: f32 = 110.0;
+const TRACK_FULL: f32 = 49.5;
+/// A cluster shell's lateral reach: a rail each side this many times the half-width long each way
+/// along the line of fire (at least `SPREAD_RAIL_MIN_PX`).
+const SPREAD_RAIL_SHARE: f32 = 1.25;
+const SPREAD_RAIL_MIN_PX: f32 = 16.0;
+/// The rings' names in the view's bottom corners: their middle this far above its bottom, this far
+/// in from its sides, a mark's width with the space after it, and the least space between the two
+/// (px).
+const LEGEND_BOTTOM: f32 = 8.0;
+const LEGEND_INSET: f32 = 7.0;
+const LEGEND_MARK: f32 = 11.0;
+const LEGEND_GAP: f32 = 6.0;
 const INK: (u8, u8, u8) = (14, 17, 19);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,10 +103,12 @@ pub struct FlightState {
     pub scale: f32,
     /// The cards show their text rows only.
     pub folded: bool,
+    /// The cards have the view from above at their right (else they are narrower).
+    pub view: bool,
     pub cards: Vec<FlightCard>,
 }
 
-/// One landing spot and the shots fired at it.
+/// One group of shots: fired one after another with the same shell at one spot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightCard {
     /// Where it comes down: m from the gun, and the ground there above the gun's (m).
@@ -80,8 +120,22 @@ pub struct FlightCard {
     pub kind: Option<String>,
     /// (m from the gun, m above the gun's ground), a little past the landing.
     pub ground: Vec<(f32, f32)>,
+    /// What stands on that ground (the plan panel's profile obstacles), and where the path may
+    /// meet one short of the landing (m from the gun): that one is drawn amber.
+    pub obstacles: Vec<crate::plan::ProfileObstacle>,
+    pub hit_m: Option<f32>,
     /// The shell's path, one point every 1/60 s from launch to the landing.
     pub path: Vec<(f32, f32)>,
+    /// Fired from a pod or belt loaded at once (rockets, grenade launchers): the rounds in flight
+    /// behind the lead one show as dots.
+    pub salvo: bool,
+    /// The shell's kill radius and blast reach (m), when known.
+    pub blast: Option<(f32, f32)>,
+    /// The line of fire (degrees clockwise from north): the view from above shows the shell
+    /// coming in from the gun's side.
+    pub azimuth: f32,
+    /// The ground around the predicted landing from above, north up.
+    pub top: Option<TopView>,
     pub shells: Vec<FlightShell>,
 }
 
@@ -91,14 +145,38 @@ pub struct FlightShell {
     /// The predicted flight time (s).
     pub time_s: f32,
     pub landed: Landing,
+    /// Its own predicted landing from the card's, along the line of fire (beyond positive) and
+    /// across it (right positive), m.
+    pub offset_m: (f32, f32),
+    /// Fired somewhere in this many seconds from `fired_at` (a round of a pod fired with the full
+    /// map open, counted when it closed): not drawn in flight, its landing a window as long.
+    pub window_s: f32,
+}
+
+/// The ground around a card's predicted landing from above: `side` × `side` premultiplied BGRA
+/// pixels covering `view_m` metres each way from it, north up. Told apart by `id` (the
+/// pixels are not compared).
+#[derive(Clone, Debug)]
+pub struct TopView {
+    pub id: u64,
+    pub side: u32,
+    pub view_m: f32,
+    pub bgra: std::sync::Arc<Vec<u8>>,
+}
+
+impl PartialEq for TopView {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.side, self.view_m) == (other.id, other.side, other.view_m)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Landing {
     Flying,
     /// Its X off the predicted point along the line of fire (beyond positive) and across it (right
-    /// positive), in metres, read on a map at `m_per_px`.
-    Seen { along_m: f32, across_m: f32, m_per_px: f32 },
+    /// positive), in metres, read on a map at `m_per_px`; `far`: an X far off the prediction taken
+    /// as its landing for want of a nearer one (drawn, left out of a group's mean and spread).
+    Seen { along_m: f32, across_m: f32, m_per_px: f32, far: bool },
     /// No X seen for it.
     Unseen,
 }
@@ -113,27 +191,99 @@ impl FlightCard {
     fn flying(&self) -> impl Iterator<Item = &FlightShell> {
         self.shells.iter().filter(|s| s.landed == Landing::Flying)
     }
+
+    /// A cluster shell's: how far to either side of the line of fire its bomblets come down (m).
+    fn cluster_half_m(&self) -> Option<f32> {
+        self.blast.filter(|(kill, _)| *kill <= 0.0).map(|(_, half)| half)
+    }
+
+    /// A cluster shell (blast data without a kill radius): its bomblets spread, so a group's mean
+    /// and spread mean something; rockets and shells come down together.
+    fn cluster(&self) -> bool {
+        self.blast.is_some_and(|(kill, _)| kill <= 0.0)
+    }
+
+    /// A group of several with some of it down has its results row.
+    fn footer(&self) -> bool {
+        self.shells.len() > 1 && self.shells.iter().any(|s| s.landed != Landing::Flying)
+    }
+
+    /// The Xs joined within reach of their predictions (`xs` less the far ones): a group's mean and
+    /// spread.
+    fn joined_xs(&self) -> Vec<((f32, f32), f32)> {
+        self.shells
+            .iter()
+            .filter_map(|sh| match sh.landed {
+                Landing::Seen { along_m, across_m, m_per_px, far: false } => Some(((sh.offset_m.0 + along_m, sh.offset_m.1 + across_m), m_per_px)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The Xs seen: where each came down from the card's predicted landing (along, across; m) and
+    /// the map it was read on (m per px).
+    fn xs(&self) -> Vec<((f32, f32), f32)> {
+        self.shells
+            .iter()
+            .filter_map(|sh| match sh.landed {
+                Landing::Seen { along_m, across_m, m_per_px, .. } => Some(((sh.offset_m.0 + along_m, sh.offset_m.1 + across_m), m_per_px)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
-fn card_h(folded: bool) -> f32 {
-    if folded { FOLDED_H } else { CARD_H }
+fn card_h(c: &FlightCard, folded: bool) -> f32 {
+    if folded {
+        FOLDED_H
+    } else {
+        HEADER_H + BODY_H + if c.footer() { FOOTER_H } else { 0.0 }
+    }
 }
 
-/// The window's size (px) for `cards` cards at `scale`.
-fn window_size(cards: usize, scale: f32, folded: bool) -> (i32, i32) {
-    let h = cards as f32 * card_h(folded) + cards.saturating_sub(1) as f32 * GAP;
-    ((WIDTH as f32 * scale).ceil() as i32, (h * scale).ceil() as i32)
+/// The tallest a card gets.
+const CARD_H_MAX: f32 = HEADER_H + BODY_H + FOOTER_H;
+
+/// Each card's top in the stack (window px at scale 1), and the stack's height.
+fn tops<'a>(cards: impl IntoIterator<Item = &'a FlightCard>, folded: bool) -> (Vec<f32>, f32) {
+    let mut tops = Vec::new();
+    let mut y = 0.0;
+    for c in cards {
+        if !tops.is_empty() {
+            y += GAP;
+        }
+        tops.push(y);
+        y += card_h(c, folded);
+    }
+    (tops, y)
 }
 
-/// Card `i`'s fold button (window px at scale 1).
-fn button_rect(i: usize, folded: bool) -> D2D_RECT_F {
-    let top = i as f32 * (card_h(folded) + GAP) + (HEADER_H - BUTTON) / 2.0 + 1.0;
-    let right = WIDTH as f32 - PAD;
+/// A card's width at scale 1, with the view from above or without.
+fn card_width(view: bool) -> f32 {
+    if view { WIDTH as f32 } else { NARROW_WIDTH }
+}
+
+/// The window's size (px) for a stack `height` high (at scale 1) at `scale`.
+fn window_size(height: f32, scale: f32, view: bool) -> (i32, i32) {
+    ((card_width(view) * scale).ceil() as i32, (height * scale).ceil() as i32)
+}
+
+/// The largest the window gets: the most cards, each its tallest.
+fn max_size(scale: f32) -> (i32, i32) {
+    window_size(MAX_CARDS as f32 * CARD_H_MAX + (MAX_CARDS - 1) as f32 * GAP, scale, true)
+}
+
+/// The fold button of the card at `top` (window px at scale 1).
+fn button_rect(top: f32, view: bool) -> D2D_RECT_F {
+    let top = top + (HEADER_H - BUTTON) / 2.0 + 1.0;
+    let right = card_width(view) - PAD;
     rect(right - BUTTON, top, right, top + BUTTON)
 }
 
 /// Where the header's right-hand text ends: left of the fold button.
-const TEXT_RIGHT: f32 = WIDTH as f32 - PAD - BUTTON - 8.0;
+fn text_right(view: bool) -> f32 {
+    card_width(view) - PAD - BUTTON - 8.0
+}
 
 struct Font {
     format: IDWriteTextFormat,
@@ -142,12 +292,14 @@ struct Font {
 
 struct Fonts {
     distance: Font,
-    tag: Font,
     small: Font,
     count_right: Font,
     unit_right: Font,
     result_right: Font,
     result_small_right: Font,
+    footer: Font,
+    legend: Font,
+    legend_small: Font,
 }
 
 pub struct FlightWindow {
@@ -201,20 +353,30 @@ fn along_path(path: &[(f32, f32)], elapsed: f32) -> (f32, f32) {
     (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
 }
 
-/// A miss in metres to the step the map it was read on allows.
-fn rounded(m: f32, m_per_px: f32) -> i32 {
-    let step = if m_per_px >= 5.0 {
+/// The step (m) a miss read on a map at `m_per_px` is given to.
+fn step(m_per_px: f32) -> f32 {
+    if m_per_px >= 5.0 {
         10.0
     } else if m_per_px >= 2.0 {
         5.0
     } else {
         1.0
-    };
+    }
+}
+
+/// A miss in metres to the step the map it was read on allows.
+fn rounded(m: f32, m_per_px: f32) -> i32 {
+    let step = step(m_per_px);
     ((m.abs() / step).round() * step) as i32
 }
 
 /// "30 m long · 10 m right", each part only when it rounds to something.
 pub fn miss_text(along_m: f32, across_m: f32, m_per_px: f32) -> String {
+    miss_parts(along_m, across_m, m_per_px, " · ")
+}
+
+/// A miss's parts joined by `separator`, or "on the predicted point".
+fn miss_parts(along_m: f32, across_m: f32, m_per_px: f32, separator: &str) -> String {
     let (along, across) = (rounded(along_m, m_per_px), rounded(across_m, m_per_px));
     let mut parts = Vec::new();
     if along > 0 {
@@ -225,12 +387,89 @@ pub fn miss_text(along_m: f32, across_m: f32, m_per_px: f32) -> String {
         let m = across.to_string();
         parts.push(if across_m > 0.0 { tf("flight.right", &[&m]) } else { tf("flight.left", &[&m]) });
     }
-    if parts.is_empty() { t("flight.on_point").to_owned() } else { parts.join(" · ") }
+    if parts.is_empty() { t("flight.on_point").to_owned() } else { parts.join(separator) }
 }
+
+/// A group's results: how many are down; for a cluster shell also how far off their predictions
+/// they came down on average and how widely they fell (the Xs' extent along and across the line of
+/// fire). Other shells land together (a pod's rockets within a few metres): their Xs say it. With
+/// each part's colour.
+fn results(c: &FlightCard) -> Vec<(String, bool)> {
+    let down = c.shells.iter().filter(|s| s.landed != Landing::Flying).count();
+    let mut parts = vec![(tf("flight.down", &[&down.to_string()]), true)];
+    if !c.cluster() {
+        if c.xs().is_empty() {
+            parts.push((t("flight.unseen").to_owned(), false));
+        }
+        return parts;
+    }
+    let misses: Vec<(f32, f32, f32)> = c
+        .shells
+        .iter()
+        .filter_map(|sh| match sh.landed {
+            Landing::Seen { along_m, across_m, m_per_px, far: false } => Some((along_m, across_m, m_per_px)),
+            _ => None,
+        })
+        .collect();
+    if misses.is_empty() {
+        parts.push((t("flight.unseen").to_owned(), false));
+        return parts;
+    }
+    // Rounded to the step of the coarsest map an X was read on.
+    let coarse = misses.iter().map(|m| m.2).fold(0.0, f32::max);
+    let k = misses.len() as f32;
+    let (along, across) = (misses.iter().map(|m| m.0).sum::<f32>() / k, misses.iter().map(|m| m.1).sum::<f32>() / k);
+    parts.push((tf("flight.mean", &[&miss_parts(along, across, coarse, t("flight.and"))]), true));
+    let xs = c.joined_xs();
+    if xs.len() >= 2 {
+        let extent = |f: fn(&((f32, f32), f32)) -> f32| xs.iter().map(f).fold(f32::MIN, f32::max) - xs.iter().map(f).fold(f32::MAX, f32::min);
+        let (a, b) = (rounded(extent(|x| x.0.0), coarse), rounded(extent(|x| x.0.1), coarse));
+        // Xs within the map's step of each other: "under 10 m", not "0 × 0 m".
+        let text = if a == 0 && b == 0 { tf("flight.spread_under", &[&format!("{:.0}", step(coarse))]) } else { tf("flight.spread", &[&a.to_string(), &b.to_string()]) };
+        parts.push((text, false));
+    }
+    parts
+}
+
+/// A ring of the view from above: the blast's kill radius or its reach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ring {
+    Kill,
+    Blast,
+}
+
+impl Ring {
+    fn colour(self) -> D2D1_COLOR_F {
+        let (r, g, b) = match self {
+            Ring::Kill => KILL_COLOUR,
+            Ring::Blast => BLAST_COLOUR,
+        };
+        rgba(r, g, b, 1.0)
+    }
+
+    /// The legend's entry for the ring `radius_m` wide.
+    fn label(self, radius_m: f32) -> String {
+        let m = format!("{radius_m:.0}");
+        match self {
+            Ring::Kill => tf("flight.ring_kill", &[&m]),
+            Ring::Blast => tf("flight.ring_blast", &[&m]),
+        }
+    }
+}
+
+/// The rings a shell's `blast` (kill radius, reach) draws, inner first, with their radii (m). A
+/// cluster shell (no kill radius) draws none: where its bomblets come down is not a circle.
+fn rings(blast: Option<(f32, f32)>) -> Vec<(Ring, f32)> {
+    match blast {
+        Some((kill, reach)) if kill > 0.0 => vec![(Ring::Kill, kill), (Ring::Blast, reach)],
+        _ => Vec::new(),
+    }
+}
+
 
 impl FlightWindow {
     pub fn new(graphics: &Rc<Graphics>) -> windows::core::Result<Self> {
-        let (w, h) = window_size(MAX_CARDS, 1.0, false);
+        let (w, h) = max_size(1.0);
         let hwnd = window::create_interactive(w, h)?;
         let surface = Surface::new(graphics, hwnd, w as u32, h as u32)?;
         Self::with_surface(hwnd, surface)
@@ -238,9 +477,9 @@ impl FlightWindow {
 
     /// The stack drawn offscreen where it would show, as at `now`.
     pub fn render_offscreen(graphics: &Rc<Graphics>, state: &FlightState, now: Instant) -> windows::core::Result<crate::Layer> {
-        let (sw, sh) = window_size(MAX_CARDS, state.scale.max(1.0), false);
+        let (sw, sh) = max_size(state.scale.max(1.0));
         let window = Self::with_surface(HWND::default(), Surface::offscreen(graphics, sw as u32, sh as u32)?)?;
-        let (w, h) = window_size(state.cards.len().min(MAX_CARDS), state.scale, state.folded);
+        let (w, h) = window_size(tops(state.cards.iter().take(MAX_CARDS), state.folded).1, state.scale, state.view);
         window.draw(state, now)?;
         let full = window.surface.pixels()?;
         let row = sw as usize * 4;
@@ -258,12 +497,14 @@ impl FlightWindow {
         let (reg, med, bold) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_BOLD);
         let fonts = Fonts {
             distance: font(17.0, med, l)?,
-            tag: font(12.0, bold, l)?,
             small: font(13.0, reg, l)?,
             count_right: font(22.0, bold, r)?,
             unit_right: font(14.0, med, r)?,
             result_right: font(15.0, med, r)?,
             result_small_right: font(13.0, med, r)?,
+            footer: font(13.0, med, l)?,
+            legend: font(10.5, med, l)?,
+            legend_small: font(9.0, med, l)?,
         };
         Ok(Self {
             hwnd,
@@ -323,7 +564,7 @@ impl FlightWindow {
         let state = self.shown.as_ref()?;
         let (x, y) = at?;
         let p = ((x as f32 / state.scale) as i32, (y as f32 / state.scale) as i32);
-        (0..state.cards.len().min(MAX_CARDS)).find(|&i| inside(&button_rect(i, state.folded), p))
+        tops(state.cards.iter().take(MAX_CARDS), state.folded).0.iter().position(|&top| inside(&button_rect(top, state.view), p))
     }
 
     /// The pointer moved to `at` (window px), or left the window (`None`).
@@ -351,7 +592,7 @@ impl FlightWindow {
     /// How soon to redraw while shells fly (`None`: nothing moves): the fastest crosses the card
     /// in its flight time, and moves about `STEP_PX` a redraw; a folded stack only counts down.
     fn frame(state: &FlightState) -> Option<Duration> {
-        let span = (WIDTH as f32 - 2.0 * PAD) * state.scale;
+        let span = (PROFILE_RIGHT - PAD) * state.scale;
         let fastest = state.cards.iter().flat_map(|c| c.flying()).map(|sh| sh.time_s).fold(f32::INFINITY, f32::min);
         if !fastest.is_finite() {
             return None;
@@ -382,7 +623,7 @@ impl FlightWindow {
 
     /// The time `frames` redraws of `state` take offscreen, a shell's flight apart.
     pub fn draw_cost(graphics: &Rc<Graphics>, state: &FlightState, frames: u32) -> windows::core::Result<Duration> {
-        let (sw, sh) = window_size(MAX_CARDS, state.scale.max(1.0), false);
+        let (sw, sh) = max_size(state.scale.max(1.0));
         let window = Self::with_surface(HWND::default(), Surface::offscreen(graphics, sw as u32, sh as u32)?)?;
         let start = Instant::now();
         for i in 0..frames {
@@ -395,12 +636,12 @@ impl FlightWindow {
         let started = Instant::now();
         let Some(state) = self.shown.clone() else { return Ok(()) };
         if state.scale > self.capacity {
-            let (w, h) = window_size(MAX_CARDS, state.scale, false);
+            let (w, h) = max_size(state.scale);
             self.surface.resize_window((w as u32, h as u32))?;
             self.capacity = state.scale;
         }
         self.draw(&state, now)?;
-        let (w, h) = window_size(state.cards.len().min(MAX_CARDS), state.scale, state.folded);
+        let (w, h) = window_size(tops(state.cards.iter().take(MAX_CARDS), state.folded).1, state.scale, state.view);
         let at = (state.right - w, state.top, w, h);
         if self.placed != Some(at) {
             window::place_sized(self.hwnd, at.0, at.1, at.2, at.3);
@@ -426,18 +667,18 @@ impl FlightWindow {
         // Each card's still parts are kept in a bitmap while they stay the same; only what moves
         // is drawn on every redraw (redrawing all of it took about three times as long).
         let cards: Vec<&FlightCard> = state.cards.iter().take(MAX_CARDS).collect();
-        let height = card_h(state.folded);
+        let (tops, _) = tops(cards.iter().copied(), state.folded);
         {
             let mut kept = self.kept.borrow_mut();
             kept.truncate(cards.len());
-            let size = ((WIDTH as f32 * state.scale).ceil() as u32, (height * state.scale).ceil() as u32);
             let language = crate::lang::language();
             for (i, card) in cards.iter().enumerate() {
-                let key = StillKey::of(card, state.scale, state.folded, language);
+                let key = StillKey::of(card, state.scale, state.folded, state.view, language);
                 if kept.get(i).is_some_and(|k| k.0 == key) {
                     continue;
                 }
-                let bitmap = s.keep(size, |_| self.still(card, state.folded))?;
+                let size = ((card_width(state.view) * state.scale).ceil() as u32, (card_h(card, state.folded) * state.scale).ceil() as u32);
+                let bitmap = s.keep(size, |_| self.still(card, state.folded, state.view))?;
                 if i < kept.len() {
                     kept[i] = (key, bitmap);
                 } else {
@@ -448,20 +689,20 @@ impl FlightWindow {
         s.begin();
         let kept = self.kept.borrow();
         for (i, card) in cards.iter().enumerate() {
-            let top = i as f32 * (height + GAP);
+            let top = tops[i];
             s.draw_kept(&kept[i].1, (0.0, top));
-            self.moving(card, top, now, state.folded)?;
-            self.button(i, state.folded);
+            self.moving(card, top, now, state.folded, state.view)?;
+            self.button(i, top, state.folded, state.view);
         }
         s.end()
     }
 
     /// Card `i`'s fold button: a square key like the plan panel's TERRAIN toggle, its chevron
     /// pointing where the card goes (up: fold, down: unfold).
-    fn button(&self, i: usize, folded: bool) {
+    fn button(&self, i: usize, top: f32, folded: bool, view: bool) {
         let p = palette();
         let s = &self.surface;
-        let r = button_rect(i, folded);
+        let r = button_rect(top, view);
         let hovered = self.hovered == Some(i);
         if hovered {
             s.fill_rect(r, p.hover);
@@ -475,88 +716,75 @@ impl FlightWindow {
 
     /// The game's bag capsule for a charge: three pills, `bags` filled.
     fn pills(&self, x: f32, cy: f32, bags: u8, color: D2D1_COLOR_F) {
-        let s = &self.surface;
-        for i in 0..3u8 {
-            let bx = x + f32::from(i) * 8.0;
-            if i < bags {
-                s.rounded(rect(bx, cy - 6.0, bx + 6.0, cy + 6.0), 2.0, Some(color), None);
-            } else {
-                s.rounded(rect(bx + 0.5, cy - 5.5, bx + 5.5, cy + 5.5), 2.0, None, Some((D2D1_COLOR_F { a: color.a * 0.6, ..color }, 1.0)));
-            }
-        }
+        self.surface.charge_bags(x, cy, bags, color);
     }
 
     /// The card's parts that stay as they are while it shows, its top at 0: the card, distance
-    /// and charge, how it came down, and unless folded the ground, the whole path, the gun, the
-    /// predicted landing and the Xs.
-    fn still(&self, c: &FlightCard, folded: bool) -> windows::core::Result<()> {
+    /// and charge, how many and how they came down, and unless folded the ground, the whole path,
+    /// the gun, the predicted landing, the Xs, the view from above and a group's results.
+    fn still(&self, c: &FlightCard, folded: bool, view: bool) -> windows::core::Result<()> {
         let p = palette();
         let s = &self.surface;
         let f = &self.fonts;
-        let w = WIDTH as f32;
+        let w = card_width(view);
+        let text_right = text_right(view);
         let colour = charge_colour(c);
-        s.fill_rect(rect(0.0, 0.0, w, card_h(folded)), rgba(14, 17, 19, 0.80));
+        s.fill_rect(rect(0.0, 0.0, w, card_h(c, folded)), rgba(14, 17, 19, 0.80));
         // A thin line of the charge's colour along the top edge: which card is which charge at a glance.
         s.fill_rect(rect(0.0, 0.0, w, 2.0), D2D1_COLOR_F { a: 0.85, ..colour });
         let cy = HEADER_H / 2.0 + 1.0;
         let n = c.shells.len();
         let seen = c.shells.iter().filter(|sh| matches!(sh.landed, Landing::Seen { .. })).count();
-        let flying = c.flying().next().is_some();
-        // How it came down, on the right once all are down.
-        let result = (!flying).then(|| {
+        let flying = c.flying().count();
+        // How it came down, on the right once all are down: a group says how many Xs were seen
+        // (its results row says the rest).
+        let result = (flying == 0).then(|| {
             if n > 1 {
-                (tf("flight.landed", &[&seen.to_string(), &n.to_string()]), p.white)
-            } else if let Some(Landing::Seen { along_m, across_m, m_per_px }) = c.shells.first().map(|sh| sh.landed) {
+                (tf("flight.x_seen", &[&seen.to_string()]), p.white)
+            } else if let Some(Landing::Seen { along_m, across_m, m_per_px, .. }) = c.shells.first().map(|sh| sh.landed) {
                 (miss_text(along_m, across_m, m_per_px), p.white)
             } else {
                 (t("flight.unseen").to_owned(), p.grey)
             }
         });
-        // Several shots: how many, and while some still fly how many are down.
-        let count = (n > 1).then(|| if flying && seen > 0 { tf("flight.landed", &[&seen.to_string(), &n.to_string()]) } else { format!("×{n}") });
+        // A group: how many, a pod's as how many are in flight while they fly.
+        let count = (n > 1).then(|| {
+            if c.salvo && flying > 0 {
+                tf("flight.in_flight", &[&flying.to_string()])
+            } else if c.kind.as_deref() == Some("ROCKET") {
+                tf("flight.rockets", &[&n.to_string()])
+            } else {
+                tf("flight.shots", &[&n.to_string()])
+            }
+        });
         let distance = format!("{:.0} m", c.distance_m);
         let distance_w = self.width(&distance, &f.distance)?;
-        let name_w = match &c.charge {
-            Some((name, _)) => self.width(name, &f.tag)? + 10.0,
-            None => 0.0,
-        };
         let count_w = match &count {
             Some(text) => self.width(text, &f.small)?,
             None => 0.0,
         };
-        let pills_w = if c.charge.is_some() { 3.0 * 8.0 + 6.0 } else { 0.0 };
-        let left_end = |name: bool| PAD + distance_w + 12.0 + pills_w + if name { name_w } else { 0.0 } + count_w;
-        // The result fits beside the rest, in a smaller size if need be, else without the charge's
-        // name (its bag capsule and colour still say it).
-        let (mut result_font, mut show_name) = (&f.result_right, true);
-        if let Some((text, _)) = &result {
-            let (big, small) = (self.width(text, &f.result_right)?, self.width(text, &f.result_small_right)?);
-            let room = |name: bool| TEXT_RIGHT - left_end(name) - 10.0;
-            if big > room(true) {
-                if small <= room(true) {
-                    result_font = &f.result_small_right;
-                } else {
-                    show_name = false;
-                    result_font = if big <= room(false) { &f.result_right } else { &f.result_small_right };
-                }
-            }
+        let pills_w = if c.charge.is_some() { 3.0 * 8.0 + 8.0 } else { 0.0 };
+        let left_end = PAD + distance_w + 12.0 + pills_w + count_w;
+        // The result fits beside the rest, in a smaller size if need be.
+        let mut result_font = &f.result_right;
+        if let Some((text, _)) = &result
+            && self.width(text, &f.result_right)? > text_right - left_end - 10.0
+        {
+            result_font = &f.result_small_right;
         }
         self.txt(&distance, &f.distance, PAD, w, cy, p.white);
         let mut x = PAD + distance_w + 12.0;
-        // The charge as the game shows it on its cards: the bag capsule, then its name.
-        if let Some((name, index)) = &c.charge {
+        // The charge as its bag capsule only, in the path's colour: its name (Low, High) beside a
+        // drawn path read as the arc's height.
+        if let Some((_, index)) = &c.charge {
             self.pills(x, cy, index + 1, colour);
             x += pills_w;
-            if show_name {
-                self.txt(name, &f.tag, x, w, cy, colour);
-                x += name_w;
-            }
         }
         if let Some(text) = &count {
             self.txt(text, &f.small, x, w, cy, p.grey);
         }
         if let Some((text, colour)) = &result {
-            self.txt(text, result_font, TEXT_RIGHT - 260.0, TEXT_RIGHT, cy, *colour);
+            self.txt(text, result_font, text_right - 260.0, text_right, cy, *colour);
         }
         if folded {
             return Ok(());
@@ -572,6 +800,15 @@ impl FlightWindow {
         if ridge.len() >= 2 {
             s.polyline(&ridge, rgba(235, 238, 228, 0.62), 1.5)?;
         }
+        // The water; houses and other things to scale as on the plan panel (they stop a shell: it
+        // may come down on a roof); trees as small icons, the stand the path may meet amber over it.
+        let (sx, sy) = (|m: f32| g.x(m), |h: f32| g.y(h));
+        let slack = 3.0 * g.end / (g.right - g.left);
+        let hit = c.hit_m.and_then(|m| c.obstacles.iter().position(|o| o.kind == ObstacleKind::Tree && m >= o.from_m - slack && m <= o.to_m + slack));
+        crate::plan::draw_water(s, &c.ground, &c.obstacles, &sx, &sy, g.bottom)?;
+        let blocks: Vec<crate::plan::ProfileObstacle> = c.obstacles.iter().filter(|o| matches!(o.kind, ObstacleKind::House | ObstacleKind::Other)).cloned().collect();
+        crate::plan::draw_obstacles(s, &c.ground, &blocks, &sx, &sy, g.top - 2.0, &[], false, 1.0)?;
+        crate::plan::draw_trees_compact(s, &c.ground, &c.obstacles, &sx, &sy, &|i| Some(i) != hit, false)?;
         // The path: dashed and faint while a shell is still on it (the flown part is drawn solid
         // over it as it goes); once all are down, solid and a little dimmer.
         let all: Vec<(f32, f32)> = g.points(c).iter().map(|&(_, q)| q).collect();
@@ -582,6 +819,7 @@ impl FlightWindow {
                 s.polyline(&all, D2D1_COLOR_F { a: 0.7, ..colour }, 2.0)?;
             }
         }
+        crate::plan::draw_trees_compact(s, &c.ground, &c.obstacles, &sx, &sy, &|i| Some(i) == hit, true)?;
         s.pop_clip();
         // The gun, and the predicted landing as the map's white sight.
         s.circle(g.x(0.0), g.y(0.0), 3.5, p.white);
@@ -596,7 +834,7 @@ impl FlightWindow {
         let yellow = rgba(X_COLOUR.0, X_COLOUR.1, X_COLOUR.2, 1.0);
         for sh in &c.shells {
             let Landing::Seen { along_m, .. } = sh.landed else { continue };
-            let at_m = c.distance_m + along_m;
+            let at_m = c.distance_m + sh.offset_m.0 + along_m;
             if at_m > g.end {
                 let gy = g.y(height_at(&c.ground, g.ground_end)) - 8.0;
                 let tip = g.right + 8.0;
@@ -613,31 +851,216 @@ impl FlightWindow {
                 s.line((cx - arm * dx, cy - arm * dy), (cx + arm * dx, cy + arm * dy), yellow, 2.5);
             }
         }
+        if view {
+            self.top_view(c)?;
+        }
+        if c.footer() {
+            // The results row under a thin rule: down, mean miss, spread.
+            let y = HEADER_H + BODY_H;
+            s.fill_rect(rect(PAD, y - 2.0, w - PAD, y - 1.0), rgba(235, 238, 228, 0.16));
+            let cy = y + FOOTER_H / 2.0 - 2.0;
+            let mut x = PAD;
+            for (i, (text, bright)) in results(c).iter().enumerate() {
+                if i > 0 {
+                    // Measured widths leave out spaces at the ends: the gaps are fixed instead.
+                    x += 8.0;
+                    self.txt("·", &f.footer, x, w, cy, p.dim);
+                    x += self.width("·", &f.footer)? + 8.0;
+                }
+                self.txt(text, &f.footer, x, w, cy, if *bright { p.white } else { p.grey });
+                x += self.width(text, &f.footer)?;
+            }
+        }
         Ok(())
     }
 
-    /// What moves, over the kept card at `top`: the seconds left, and unless folded the flown
-    /// part of the path and the shells in flight.
-    fn moving(&self, c: &FlightCard, top: f32, now: Instant, folded: bool) -> windows::core::Result<()> {
-        let next = c.flying().map(|sh| sh.time_s - sh.elapsed(now)).fold(f32::INFINITY, f32::min);
-        if !next.is_finite() {
-            return Ok(());
+    /// The view from above, north up as on the game's maps: the ground around the predicted
+    /// landing (the sight in the middle) in a rounded frame darkened towards its edges, the shell's
+    /// track coming in from the gun's side in the path's colour, the blast's rings each in its own
+    /// colour with their names in the bottom corners, and the Xs.
+    fn top_view(&self, c: &FlightCard) -> windows::core::Result<()> {
+        let p = palette();
+        let s = &self.surface;
+        let (x0, y0) = (TOP_X, HEADER_H + BODY_INSET);
+        let frame = rect(x0, y0, x0 + TOP_SIZE, y0 + TOP_SIZE);
+        let view_m = match &c.top {
+            Some(top) => {
+                s.rounded_image(&top.bgra, top.side, frame, TOP_CORNER)?;
+                top.view_m
+            }
+            None => {
+                s.rounded(frame, TOP_CORNER, Some(rgba(58, 64, 56, 1.0)), None);
+                match c.blast {
+                    Some((kill, half)) if kill <= 0.0 => (half * 2.0).max(TOP_VIEW_PLAIN_M),
+                    Some((_, reach)) => reach * 1.3,
+                    None => TOP_VIEW_PLAIN_M,
+                }
+            }
+        };
+        s.vignette(frame, TOP_CORNER, TOP_SIZE * 0.72, 0.58, rgba(10, 12, 14, 0.55))?;
+        let k = TOP_SIZE / (2.0 * view_m);
+        let (cx, cy) = (x0 + TOP_SIZE / 2.0, y0 + TOP_SIZE / 2.0);
+        let ink = rgba(INK.0, INK.1, INK.2, 0.9);
+        // A soft dark edge under each mark: two wider strokes, fainter outside.
+        let halo = [(3.2, rgba(6, 8, 10, 0.22)), (1.8, rgba(6, 8, 10, 0.4))];
+        // On screen, the line of fire towards the target and its right; along/across offsets
+        // turned into px from the sight.
+        let a = c.azimuth.to_radians();
+        let (fx, fy) = (a.sin(), -a.cos());
+        let (rx, ry) = (-fy, fx);
+        let at = |along: f32, across: f32| ((along * fx + across * rx) * k, (along * fy + across * ry) * k);
+        let rings = rings(c.blast);
+        s.push_clip(frame);
+        for &(ring, radius_m) in &rings {
+            let (r, colour) = (radius_m * k, ring.colour());
+            let (width, dash) = match ring {
+                Ring::Kill => {
+                    s.circle(cx, cy, r, D2D1_COLOR_F { a: 0.12, ..colour });
+                    (1.6, None)
+                }
+                Ring::Blast => (1.3, Some((4.0, 3.0))),
+            };
+            for (grow, dark) in halo {
+                s.styled_ring(cx, cy, r, dark, width + grow, dash)?;
+            }
+            s.styled_ring(cx, cy, r, colour, width, dash)?;
         }
+        // A cluster shell: its bomblets' lateral reach, a rail each side of the line of fire
+        // fading out along it (how far along they go is not known).
+        let width_colour = rgba(BLAST_COLOUR.0, BLAST_COLOUR.1, BLAST_COLOUR.2, 1.0);
+        if let Some(half) = c.cluster_half_m() {
+            let (r, len) = (half * k, (half * k * SPREAD_RAIL_SHARE).max(SPREAD_RAIL_MIN_PX));
+            for side in [-1.0f32, 1.0] {
+                let (mx, my) = (cx + side * rx * r, cy + side * ry * r);
+                s.rail((mx - fx * len, my - fy * len), (mx + fx * len, my + fy * len), width_colour, 1.5, rgba(6, 8, 10, 0.4))?;
+            }
+        }
+        // The shell's track over the ground, fading in from the gun's side to an arrowhead at the
+        // kill ring (the ground inside it left to the Xs).
+        let colour = charge_colour(c);
+        let kill_px = rings.iter().find(|r| r.0 == Ring::Kill).map_or(0.0, |r| r.1 * k);
+        let stop = (kill_px + 3.0).max(12.0);
+        let from = (cx - fx * TRACK_FROM, cy - fy * TRACK_FROM);
+        let tip = (cx - fx * stop, cy - fy * stop);
+        let full = (TRACK_FROM - TRACK_FULL) / (TRACK_FROM - stop);
+        for (grow, dark) in halo {
+            s.faded_line(from, tip, dark, 2.2 + grow, full)?;
+        }
+        s.faded_line(from, tip, colour, 2.2, full)?;
+        let (bx, by, nx, ny) = (tip.0 - fx * 6.0, tip.1 - fy * 6.0, -fy, fx);
+        let head = |grow: f32| [(tip.0 + fx * grow, tip.1 + fy * grow), (bx - fx * grow + nx * (3.6 + grow), by - fy * grow + ny * (3.6 + grow)), (bx - fx * grow - nx * (3.6 + grow), by - fy * grow - ny * (3.6 + grow))];
+        s.triangle(head(1.2), rgba(6, 8, 10, 0.45))?;
+        s.triangle(head(0.0), colour)?;
+        // The sight, as at the profile's end.
+        let ticks = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+        for (grow, dark) in halo.iter().copied().chain([(0.0, p.white)]) {
+            s.ring(cx, cy, 5.5, dark, 1.5 + grow);
+            for (dx, dy) in ticks {
+                s.line((cx + dx * 7.5, cy + dy * 7.5), (cx + dx * 10.5, cy + dy * 10.5), dark, 1.5 + grow);
+            }
+        }
+        // An X off the view sits at its edge as an arrow pointing out.
+        let yellow = rgba(X_COLOUR.0, X_COLOUR.1, X_COLOUR.2, 1.0);
+        let half = TOP_SIZE / 2.0 - 6.0;
+        let inside = |dx: f32, dy: f32| half / dx.abs().max(dy.abs()).max(f32::EPSILON);
+        let xs = c.xs();
+        for &((along, across), _) in &xs {
+            let (dx, dy) = at(along, across);
+            let t = inside(dx, dy);
+            if t < 1.0 {
+                let (tx, ty) = (cx + dx * t, cy + dy * t);
+                let len = dx.hypot(dy);
+                let (fx, fy, nx, ny) = (dx / len, dy / len, -dy / len, dx / len);
+                s.triangle([(tx + fx * 4.0, ty + fy * 4.0), (tx - fx * 3.0 + nx * 4.0, ty - fy * 3.0 + ny * 4.0), (tx - fx * 3.0 - nx * 4.0, ty - fy * 3.0 - ny * 4.0)], yellow)?;
+                continue;
+            }
+            let (x, y, arm) = (cx + dx, cy + dy, 3.0);
+            for (w, colour) in [(3.6, ink), (1.6, yellow)] {
+                for (ax, ay) in [(1.0, 1.0), (1.0, -1.0)] {
+                    s.line((x - arm * ax, y - arm * ay), (x + arm * ax, y + arm * ay), colour, w);
+                }
+            }
+        }
+        // A cluster shell's group: the mean of its Xs (the others land together).
+        let joined = c.joined_xs();
+        if c.cluster() && joined.len() >= 2 {
+            let n = joined.len() as f32;
+            let (dx, dy) = at(joined.iter().map(|x| x.0.0).sum::<f32>() / n, joined.iter().map(|x| x.0.1).sum::<f32>() / n);
+            let t = inside(dx, dy).min(1.0);
+            let (x, y) = (cx + dx * t, cy + dy * t);
+            s.circle(x, y, 3.2, ink);
+            s.circle(x, y, 2.2, p.white);
+        }
+        // A cluster shell's width in the bottom left corner, a mark of the rails before it.
+        if let Some(half) = c.cluster_half_m() {
+            let text = tf("flight.width", &[&format!("{:.0}", half * 2.0)]);
+            let font = if self.width(&text, &self.fonts.legend)? + LEGEND_MARK + 2.0 * LEGEND_INSET <= TOP_SIZE { &self.fonts.legend } else { &self.fonts.legend_small };
+            let (x, ly) = (x0 + LEGEND_INSET, y0 + TOP_SIZE - LEGEND_BOTTOM);
+            let outline = rgba(8, 10, 12, 0.5);
+            for (w, colour) in [(3.4, outline), (1.4, width_colour)] {
+                for dx in [1.5, 6.5] {
+                    s.line((x + dx, ly - 4.0), (x + dx, ly + 4.0), colour, w);
+                }
+            }
+            s.outlined_on_caps(&text, &font.format, &font.metrics, x + LEGEND_MARK, x0 + TOP_SIZE, ly, width_colour, outline);
+        }
+        // Each ring's name and radius in a bottom corner, in its colour, a mark of it before: the
+        // kill radius at the left, the reach at the right; smaller type when they would not fit.
+        if !rings.is_empty() {
+            let texts: Vec<String> = rings.iter().map(|&(ring, m)| ring.label(m)).collect();
+            let fits = |font: &Font| -> windows::core::Result<bool> {
+                let used = texts.iter().map(|t| self.width(t, font)).sum::<windows::core::Result<f32>>()?;
+                Ok(used + texts.len() as f32 * LEGEND_MARK + 2.0 * LEGEND_INSET + LEGEND_GAP <= TOP_SIZE)
+            };
+            let font = if fits(&self.fonts.legend)? { &self.fonts.legend } else { &self.fonts.legend_small };
+            let ly = y0 + TOP_SIZE - LEGEND_BOTTOM;
+            let outline = rgba(8, 10, 12, 0.5);
+            for (i, (&(ring, _), text)) in rings.iter().zip(&texts).enumerate() {
+                let colour = ring.colour();
+                let w = self.width(text, font)?;
+                let x = if i == 0 { x0 + LEGEND_INSET } else { x0 + TOP_SIZE - LEGEND_INSET - w - LEGEND_MARK };
+                let (mx, r) = (x + 4.0, 3.6);
+                s.ring(mx, ly, r, outline, 3.4);
+                match ring {
+                    Ring::Kill => {
+                        s.circle(mx, ly, r, D2D1_COLOR_F { a: 0.35, ..colour });
+                        s.ring(mx, ly, r, colour, 1.4);
+                    }
+                    Ring::Blast => s.styled_ring(mx, ly, r, colour, 1.4, Some((2.2, 1.6)))?,
+                }
+                s.outlined_on_caps(text, &font.format, &font.metrics, x + LEGEND_MARK, x0 + TOP_SIZE, ly, colour, outline);
+            }
+        }
+        s.pop_clip();
+        Ok(())
+    }
+
+    /// What moves, over the kept card at `top`: the seconds left (to the first and the last landing
+    /// while several fly), and unless folded the flown part of the path and the shells in flight.
+    fn moving(&self, c: &FlightCard, top: f32, now: Instant, folded: bool, view: bool) -> windows::core::Result<()> {
+        let text_right = text_right(view);
+        let left: Vec<(f32, f32)> = c.flying().map(|sh| ((sh.time_s - sh.elapsed(now)).max(0.0), (sh.time_s + sh.window_s - sh.elapsed(now)).max(0.0))).collect();
+        let Some(next) = left.iter().map(|l| l.0).reduce(f32::min) else { return Ok(()) };
+        let last = left.iter().map(|l| l.1).fold(next, f32::max);
         let p = palette();
         let s = &self.surface;
         let f = &self.fonts;
         let cy = top + HEADER_H / 2.0 + 1.0;
-        let left = next.max(0.0);
         let unit = " s";
         let uw = self.width(unit, &f.unit_right)?;
-        self.txt(unit, &f.unit_right, TEXT_RIGHT - uw - 2.0, TEXT_RIGHT, cy, p.grey);
-        self.txt(&format!("{left:.1}"), &f.count_right, TEXT_RIGHT - 200.0, TEXT_RIGHT - uw, cy, if left > 0.0 { p.white } else { p.dim });
+        self.txt(unit, &f.unit_right, text_right - uw - 2.0, text_right, cy, p.grey);
+        let seconds = if last - next >= 0.1 { format!("{next:.1}–{last:.1}") } else { format!("{next:.1}") };
+        self.txt(&seconds, &f.count_right, text_right - 200.0, text_right - uw, cy, if last > 0.0 { p.white } else { p.dim });
         if folded {
             return Ok(());
         }
         let g = Frame::of(c, top);
         let colour = charge_colour(c);
-        let lead = c.flying().map(|sh| sh.elapsed(now)).fold(f32::NEG_INFINITY, f32::max);
+        // Shells known only within a window are not drawn: where they are is not known.
+        let lead = c.flying().filter(|sh| sh.window_s <= 0.0).map(|sh| sh.elapsed(now)).fold(f32::NEG_INFINITY, f32::max);
+        if !lead.is_finite() {
+            return Ok(());
+        }
         let reached = (lead * PATH_HZ).floor() as usize;
         let mut flown: Vec<(f32, f32)> = g.points(c).iter().take_while(|&&(i, _)| i <= reached).map(|&(_, q)| q).collect();
         let (hx, hy) = along_path(&c.path, lead);
@@ -648,11 +1071,21 @@ impl FlightWindow {
             s.pop_clip();
         }
         // The shells: their type's icon turned along the path (a white dot for types without
-        // one); one past its time waits at the landing.
+        // one); one past its time waits at the landing. A pod's rounds behind the lead one are
+        // dots, each where it is: how far apart they are is how fast they were fired.
         let sprite = c.kind.as_deref().and_then(crate::flight_shells::for_kind);
         let ink = rgba(INK.0, INK.1, INK.2, 0.9);
-        s.push_clip(rect(0.0, top + HEADER_H, WIDTH as f32, top + CARD_H));
-        for sh in c.flying() {
+        s.push_clip(rect(0.0, top + HEADER_H, TOP_X - 4.0, top + HEADER_H + BODY_H));
+        let timed: Vec<&FlightShell> = c.flying().filter(|sh| sh.window_s <= 0.0).collect();
+        let lead_index = timed.iter().enumerate().max_by(|a, b| a.1.elapsed(now).total_cmp(&b.1.elapsed(now))).map(|(i, _)| i);
+        let dot = |i: usize| c.salvo && Some(i) != lead_index;
+        for (_, sh) in timed.iter().enumerate().filter(|&(i, _)| dot(i)) {
+            let (x, h) = along_path(&c.path, sh.elapsed(now));
+            let (px, py) = (g.x(x), g.y(h));
+            s.circle(px, py, 3.4, ink);
+            s.circle(px, py, 2.6, p.white);
+        }
+        for (_, sh) in timed.iter().enumerate().filter(|&(i, _)| !dot(i)) {
             let e = sh.elapsed(now);
             let (x, h) = along_path(&c.path, e);
             let (px, py) = (g.x(x), g.y(h));
@@ -701,26 +1134,42 @@ struct StillKey {
     landing_m: f32,
     charge: Option<(String, u8)>,
     ground: Vec<(f32, f32)>,
+    obstacles: Vec<crate::plan::ProfileObstacle>,
+    hit_m: Option<f32>,
     path_len: usize,
     path_end: Option<(f32, f32)>,
-    landed: Vec<Landing>,
+    landed: Vec<(Landing, (f32, f32))>,
+    kind: Option<String>,
+    salvo: bool,
+    blast: Option<(f32, f32)>,
+    azimuth: f32,
+    top: Option<TopView>,
     scale: f32,
     folded: bool,
+    view: bool,
     language: crate::lang::Language,
 }
 
 impl StillKey {
-    fn of(c: &FlightCard, scale: f32, folded: bool, language: crate::lang::Language) -> Self {
+    fn of(c: &FlightCard, scale: f32, folded: bool, view: bool, language: crate::lang::Language) -> Self {
         Self {
             distance_m: c.distance_m,
             landing_m: c.landing_m,
             charge: c.charge.clone(),
             ground: c.ground.clone(),
+            obstacles: c.obstacles.clone(),
+            hit_m: c.hit_m,
             path_len: c.path.len(),
             path_end: c.path.last().copied(),
-            landed: c.shells.iter().map(|sh| sh.landed).collect(),
+            landed: c.shells.iter().map(|sh| (sh.landed, sh.offset_m)).collect(),
+            kind: c.kind.clone(),
+            salvo: c.salvo,
+            blast: c.blast,
+            azimuth: c.azimuth,
+            top: c.top.clone(),
             scale,
             folded,
+            view,
             language,
         }
     }
@@ -739,8 +1188,8 @@ struct Frame {
 
 impl Frame {
     fn of(c: &FlightCard, card_top: f32) -> Self {
-        let (left, right) = (PAD + 4.0, WIDTH as f32 - PAD - 4.0);
-        let (top, bottom) = (card_top + HEADER_H + 6.0, card_top + CARD_H - 12.0);
+        let (left, right) = (PAD + 4.0, PROFILE_RIGHT);
+        let (top, bottom) = (card_top + HEADER_H + BODY_INSET, card_top + HEADER_H + BODY_INSET + TOP_SIZE);
         let ground_end = c.ground.last().map_or(c.distance_m, |g| g.0);
         let end = ground_end.max(c.distance_m * 1.04).max(1.0);
         let (gmin, gmax) = c.ground.iter().map(|g| g.1).chain([0.0, c.landing_m]).fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)));
@@ -792,19 +1241,64 @@ mod tests {
         assert_eq!(rounded(4.0, 15.0), 0);
     }
 
+    fn card(landed: &[Landing]) -> FlightCard {
+        let now = Instant::now();
+        FlightCard {
+            distance_m: 1000.0,
+            landing_m: 0.0,
+            charge: None,
+            kind: Some("HE".into()),
+            ground: vec![(0.0, 0.0), (1100.0, 0.0)],
+            obstacles: Vec::new(),
+            hit_m: None,
+            path: vec![(0.0, 0.0), (1000.0, 0.0)],
+            salvo: false,
+            blast: Some((20.0, 50.0)),
+            azimuth: 30.0,
+            top: None,
+            shells: landed.iter().map(|&landed| FlightShell { fired_at: now, time_s: 5.0, landed, offset_m: (0.0, 0.0), window_s: 0.0 }).collect(),
+        }
+    }
+
     #[test]
     fn a_folded_stack_is_its_text_rows() {
-        let (_, open) = window_size(3, 1.0, false);
-        let (_, folded) = window_size(3, 1.0, true);
-        assert_eq!(open, (3.0 * CARD_H + 2.0 * GAP) as i32);
-        assert_eq!(folded, (3.0 * FOLDED_H + 2.0 * GAP) as i32);
+        let seen = Landing::Seen { along_m: 10.0, across_m: -4.0, m_per_px: 1.0, far: false };
+        let cards = [card(&[Landing::Flying]), card(&[seen, Landing::Flying]), card(&[Landing::Flying, Landing::Flying])];
+        let (open_tops, open) = tops(&cards, false);
+        let (folded_tops, folded) = tops(&cards, true);
+        // A group with some of it down has its results row; one still all in flight does not.
+        assert_eq!(open, 3.0 * (HEADER_H + BODY_H) + FOOTER_H + 2.0 * GAP);
+        assert_eq!(folded, 3.0 * FOLDED_H + 2.0 * GAP);
         // Each card's button sits in its own text row.
-        for folded in [false, true] {
-            for i in 0..3 {
-                let r = button_rect(i, folded);
-                let top = i as f32 * (card_h(folded) + GAP);
-                assert!(r.top >= top && r.bottom <= top + HEADER_H, "{i} {folded}");
+        for tops in [open_tops, folded_tops] {
+            for top in tops {
+                let r = button_rect(top, true);
+                assert!(r.top >= top && r.bottom <= top + HEADER_H, "{top}");
             }
         }
+    }
+
+    #[test]
+    fn a_cluster_groups_results_come_from_its_xs() {
+        let x = |along_m: f32, across_m: f32| Landing::Seen { along_m, across_m, m_per_px: 1.0, far: false };
+        // An X far off taken for want of a nearer one stays out of the mean and spread.
+        let landed = [x(-20.0, 4.0), x(-30.0, -2.0), x(-10.0, 1.0), Landing::Unseen, Landing::Seen { along_m: -1900.0, across_m: 3.0, m_per_px: 1.0, far: true }];
+        let c = FlightCard { blast: Some((0.0, 40.0)), ..card(&landed) };
+        let parts: Vec<String> = results(&c).into_iter().map(|p| p.0).collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].contains('5'), "{parts:?}");
+        // Mean 20 m short, 1 m right; spread 20 m along by 6 m across.
+        assert!(parts[1].contains("20") && parts[1].contains('1'), "{parts:?}");
+        assert!(parts[2].contains("20") && parts[2].contains('6'), "{parts:?}");
+        // Other shells land together: only how many are down (and that none was seen, if so).
+        assert_eq!(results(&card(&landed)).len(), 1);
+        assert_eq!(results(&card(&[Landing::Unseen, Landing::Unseen])).len(), 2);
+    }
+
+    #[test]
+    fn a_shell_draws_its_blast_rings_a_cluster_shell_none() {
+        assert_eq!(rings(Some((17.0, 45.0))), vec![(Ring::Kill, 17.0), (Ring::Blast, 45.0)]);
+        assert!(rings(Some((0.0, 60.0))).is_empty());
+        assert!(rings(None).is_empty());
     }
 }

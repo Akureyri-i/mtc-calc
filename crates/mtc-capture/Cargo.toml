@@ -12,7 +12,11 @@ windows-capture = "2"
 [dependencies.windows]
 version = "0.62"
 features = [
+  "Graphics",
+  "Graphics_Capture",
   "Win32_Devices_Display",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Graphics_Capture",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
@@ -26,6 +30,22 @@ features = [
   "Win32_UI_WindowsAndMessaging",
 ]
 
+[dev-dependencies]
+mtc-dataset = { path = "../mtc-dataset" }
+
 [dev-dependencies.windows]
 version = "0.62"
-features = ["Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"]
+features = [
+  "Graphics",
+  "Graphics_Capture",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_Storage_Xps",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+]

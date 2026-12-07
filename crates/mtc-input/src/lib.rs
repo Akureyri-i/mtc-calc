@@ -100,13 +100,36 @@ fn pass_on(events: Vec<InputEvent>, accept: &dyn Fn() -> bool, tx: &Sender<Input
     }
 }
 
+thread_local! {
+    /// The listed keys held down, by virtual-key code (low byte): when their last down (or repeat)
+    /// came.
+    static HELD: std::cell::RefCell<[Option<Instant>; 256]> = const { std::cell::RefCell::new([None; 256]) };
+}
+
+/// A held key repeats at least this often (the slowest typematic delay is 1 s): a down after a
+/// longer silence is a new press, its release having been missed (released while a window of
+/// higher privilege, or the secure desktop, was in front).
+const HELD_SILENT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 fn decode(raw: &RAWINPUT, keys: &[u16]) -> Vec<InputEvent> {
     let at = Instant::now();
     let mut events = Vec::new();
     if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
         let k = unsafe { raw.data.keyboard };
         if keys.contains(&k.VKey) {
-            events.push(InputEvent::Key { vk: k.VKey, down: k.Flags & KEY_BREAK == 0, at });
+            // A held key repeats its down (the keyboard's typematic repeat, a dozen a second): only
+            // a change is an event, so holding F is one press.
+            let down = k.Flags & KEY_BREAK == 0;
+            let changed = HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                let i = usize::from(k.VKey & 0xFF);
+                let was = held[i].is_some_and(|last| at.saturating_duration_since(last) < HELD_SILENT);
+                held[i] = down.then_some(at);
+                was != down
+            });
+            if changed {
+                events.push(InputEvent::Key { vk: k.VKey, down, at });
+            }
         }
     } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
         let flags = unsafe { raw.data.mouse.Anonymous.Anonymous };

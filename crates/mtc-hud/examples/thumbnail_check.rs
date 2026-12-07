@@ -1,11 +1,13 @@
 //! Whether every saved identification thumbnail is exactly the one made from its reference now
-//! (the HUD reads them instead of making them at start).
+//! (the HUD reads them instead of making them at start); `--save` writes the fresh one where it is
+//! not, as the HUD would on its first start.
 //!
-//! `MTC_MAP_CACHE=scratch/map-cache cargo run --release -p mtc-hud --example thumbnail_check`
+//! `MTC_MAP_CACHE=scratch/map-cache cargo run --release -p mtc-hud --example thumbnail_check [-- --save]`
 
 use mtc_vision::map::{MapReference, Thumbnail};
 
 fn main() {
+    let save = std::env::args().any(|a| a == "--save");
     let (mut same, mut checked) = (0, 0);
     for info in mtc_maps::all() {
         let Ok(reference) = std::fs::read(mtc_maps::reference_path(info)) else { continue };
@@ -18,6 +20,9 @@ fn main() {
         same += usize::from(ok);
         if !ok {
             println!("{}: {}", info.id, if saved.is_some() { "the saved one differs from a fresh one" } else { "none saved" });
+            if save {
+                std::fs::write(mtc_maps::thumbnail_path(info), fresh.to_bytes(key)).expect("thumbnail saved");
+            }
         }
     }
     println!("{same}/{checked} saved identification thumbnails are byte-identical to fresh ones");

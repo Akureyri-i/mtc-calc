@@ -7,6 +7,8 @@
 
 pub mod aim;
 pub mod bar;
+pub mod count;
+pub mod kept;
 pub mod layout;
 pub mod loading;
 pub mod loading_state;

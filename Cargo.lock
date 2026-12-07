@@ -621,6 +621,7 @@ dependencies = [
 name = "mtc-capture"
 version = "0.1.0"
 dependencies = [
+ "mtc-dataset",
  "serde",
  "windows",
  "windows-capture",
@@ -639,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "mtc-hud"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ctrlc",
  "embed-resource",
@@ -685,6 +686,8 @@ name = "mtc-overlay"
 version = "0.1.0"
 dependencies = [
  "log",
+ "mtc-ammo",
+ "mtc-ballistics",
  "mtc-capture",
  "mtc-dataset",
  "mtc-vision",

@@ -128,6 +128,9 @@ const WEAPON_BOX_TOP: i32 = 1149;
 /// the bar's.
 const WEAPON_BOX_REACH: i32 = 3;
 const WEAPON_BOX_HEIGHT: i32 = 36;
+/// Under the full map the ammo bar collapses and the weapon box sits this many rows lower (its top
+/// frame line at client y 1252, the collapsed bar under it at `STRIP_ROWS`).
+pub const FULL_MAP_WEAPON_SHIFT: i32 = 103;
 const WEAPON_BOX_SEARCH: (i32, i32) = (860, 1720);
 const MIN_WEAPON_BOX_WIDTH: i32 = 60;
 /// Rows above and below its rule the weapon box is looked for when it is not near it
@@ -377,6 +380,97 @@ fn read_bags(view: &FrameView, centre_x: f64, top_y: i32) -> u32 {
 /// card; a teammate's loading shows here, with no menu on the gunner's screen.
 pub fn gunner_bar_bags(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> u32 {
     bag_segments(view, layout.cell_x(slot), BarLayout::CELL_WIDTH, client_origin.1 + BAR_BAG_ROW, BAR_BAG_FIRST_START)
+}
+
+/// The R key box on a bar slot of a rocket whose charge is switched with R (one load fires
+/// several, and the shells come in charges): a white-edged square, its fill dark and half see-through,
+/// over the capsule's cap and first bag. Its edges' offsets from the cell's left edge, its top and
+/// bottom rows (client y), how far its place is searched (px), and how bright an edge is (lowest
+/// channel; the edges read 207–255, the dimmed capsule inside 115–150).
+const KEY_BOX_X: (i32, i32) = (5, 31);
+const KEY_BOX_Y: (i32, i32) = (1221, 1247);
+const KEY_BOX_SEARCH: i32 = 3;
+const KEY_EDGE_BRIGHT: u8 = 200;
+/// Share of an edge's rows (or columns) that must be bright.
+const KEY_EDGE_SHARE: f64 = 0.75;
+/// The R card that opens above the slot while the charge is switched: rows Low, Medium, High from
+/// this client y, each `CHARGE_ROW` high like the cards' charge panel, the selected one filled.
+const KEY_CARD_TOP: f64 = 1070.0;
+/// The card's unselected rows: dark grey (channel spread under this, brightest channel under this),
+/// at least this share of each row, and hardly any fill.
+const KEY_CARD_GREY: (u8, u8) = (20, 120);
+const KEY_CARD_MIN_GREY: f64 = 0.3;
+const KEY_CARD_MAX_FILL: f64 = 0.1;
+
+/// The R key box on slot `slot`: its left and right edges' frame x, or none. The edges sit a
+/// pixel nearer or farther apart from slot to slot (25–26 px on the recorded bars).
+fn key_box(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> Option<(i32, i32)> {
+    let (top, bottom) = (client_origin.1 + KEY_BOX_Y.0, client_origin.1 + KEY_BOX_Y.1);
+    let bright = |x: i32, y: i32| view.covers(x, y, 1, 1) && {
+        let p = view.px(x, y);
+        p[0].min(p[1]).min(p[2]) >= KEY_EDGE_BRIGHT
+    };
+    // A vertical edge: two columns, either bright, over the rows below the capsule's top.
+    let column = |x: i32| {
+        let rows = (top + 2..bottom - 1).filter(|&y| bright(x, y) || bright(x + 1, y)).count();
+        rows as f64 / f64::from(bottom - top - 3) >= KEY_EDGE_SHARE
+    };
+    let x0 = layout.cell_x(slot);
+    let width = KEY_BOX_X.1 - KEY_BOX_X.0;
+    (x0 + KEY_BOX_X.0 - KEY_BOX_SEARCH..=x0 + KEY_BOX_X.0 + KEY_BOX_SEARCH).filter(|&left| column(left)).find_map(|left| {
+        let right = (left + width - 1..=left + width + 1).find(|&right| column(right))?;
+        let base = (-1..=1).any(|dy| {
+            let cols = (left..=right).filter(|&x| bright(x, bottom + dy)).count();
+            cols as f64 / f64::from(right - left + 1) >= KEY_EDGE_SHARE
+        });
+        base.then_some((left, right))
+    })
+}
+
+/// Charge bags on slot `slot` of the gunner's bar under an R key box (a rocket whose charge is
+/// switched with R): the box covers the cap and the first bag, so the bags are one more than the
+/// white segments running on from its right edge. None without the box.
+pub fn gunner_bar_keyed_bags(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> Option<u32> {
+    let (_, right) = key_box(view, client_origin, layout, slot)?;
+    let row = client_origin.1 + BAR_BAG_ROW;
+    // From the right edge: the edge itself is 2 px; a segment past it starts on it or right after.
+    let beyond = bag_segments(view, right - 1, BarLayout::CELL_WIDTH - (right - 1 - layout.cell_x(slot)), row, (0, 3));
+    Some(1 + beyond)
+}
+
+/// The charge selected on the R card open above slot `slot`, or none when it is not open: one row
+/// filled, the other two the card's dark grey (a rocket's launch flame behind the bar turns two
+/// rows yellow at once, with no grey: 0.72–0.87 yellow, at most 0.03 grey, against a card's one
+/// row 0.88–0.96 and the others 0.46–0.93 grey).
+pub fn gunner_bar_key_card(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> Option<Charge> {
+    let (x0, x1) = (layout.cell_x(slot) + 4, layout.cell_x(slot) + BarLayout::CELL_WIDTH - 4);
+    // Each row's share of filled pixels and of the card's grey.
+    let shares = |k: usize| -> Option<(f64, f64)> {
+        let y0 = client_origin.1 + (KEY_CARD_TOP + CHARGE_ROW * k as f64) as i32 + 4;
+        let y1 = client_origin.1 + (KEY_CARD_TOP + CHARGE_ROW * (k + 1) as f64) as i32 - 4;
+        if !view.covers(x0, y0, x1 - x0, y1 - y0) {
+            return None;
+        }
+        let total = f64::from(((x1 - x0) * (y1 - y0)).max(1));
+        let (mut filled, mut grey) = (0usize, 0usize);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = view.px(x, y);
+                if is_selected_fill(p) {
+                    filled += 1;
+                }
+                let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+                if hi - lo < KEY_CARD_GREY.0 && hi < KEY_CARD_GREY.1 {
+                    grey += 1;
+                }
+            }
+        }
+        Some((filled as f64 / total, grey as f64 / total))
+    };
+    let rows = [shares(0)?, shares(1)?, shares(2)?];
+    let selected: Vec<usize> = (0..3).filter(|&k| rows[k].0 >= MIN_SELECTED_SHARE).collect();
+    let [k] = selected[..] else { return None };
+    (0..3).filter(|&j| j != k).all(|j| rows[j].1 >= KEY_CARD_MIN_GREY && rows[j].0 < KEY_CARD_MAX_FILL).then_some(CHARGES[k])
 }
 
 /// White capsule segments in a window `width` px from `x0` around row `row`: the most common
@@ -881,20 +975,8 @@ pub fn label_by_normalised<'a>(text: &str, candidates: &'a [String]) -> Option<&
 /// none and is read glyph by glyph. The loader's strip likewise.
 pub fn read_weapon_label_among(view: &FrameView, client_origin: (i32, i32), reader: &TextReader, candidates: &[String]) -> Option<String> {
     let (ox, oy) = client_origin;
-    if let Some(rect) = weapon_box(view, client_origin) {
-        if !candidates.is_empty() {
-            let scored = reader.match_label(view, TextStyle::Weapon, rect, TEXT_MIN_INK, candidates);
-            if let Some(&(i, score)) = scored.first()
-                && score >= WEAPON_MATCH_MIN_SCORE
-                && scored.get(1).is_none_or(|next| score - next.1 >= WEAPON_MATCH_MIN_LEAD)
-            {
-                return Some(candidates[i].clone());
-            }
-        }
-        if let Some(text) = reader.read(view, TextStyle::Weapon, rect, TEXT_MIN_INK) {
-            let text = digit_calibre(text, || reader.read_number(view, TextStyle::Weapon, rect, TEXT_MIN_INK));
-            return Some(label_by_normalised(&text, candidates).cloned().unwrap_or(text));
-        }
+    if let Some(label) = read_weapon_box_among(view, client_origin, reader, candidates) {
+        return Some(label);
     }
     let (x0, y0, x1, y1) = LOADER_LABEL;
     [0, DISMOUNTED_SHIFT - LOADER_SHIFT].iter().find_map(|&dy| {
@@ -913,6 +995,24 @@ pub fn read_weapon_label_among(view: &FrameView, client_origin: (i32, i32), read
         let text = reader.read_centred(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK)?;
         text.contains("mm").then(|| digit_calibre(text, || reader.read_number_centred(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK)))
     })
+}
+
+/// The gunner's weapon box alone (`read_weapon_label_among` without the loader's strip): under the
+/// full map, read with the origin `FULL_MAP_WEAPON_SHIFT` lower.
+pub fn read_weapon_box_among(view: &FrameView, client_origin: (i32, i32), reader: &TextReader, candidates: &[String]) -> Option<String> {
+    let rect = weapon_box(view, client_origin)?;
+    if !candidates.is_empty() {
+        let scored = reader.match_label(view, TextStyle::Weapon, rect, TEXT_MIN_INK, candidates);
+        if let Some(&(i, score)) = scored.first()
+            && score >= WEAPON_MATCH_MIN_SCORE
+            && scored.get(1).is_none_or(|next| score - next.1 >= WEAPON_MATCH_MIN_LEAD)
+        {
+            return Some(candidates[i].clone());
+        }
+    }
+    let text = reader.read(view, TextStyle::Weapon, rect, TEXT_MIN_INK)?;
+    let text = digit_calibre(text, || reader.read_number(view, TextStyle::Weapon, rect, TEXT_MIN_INK));
+    Some(label_by_normalised(&text, candidates).cloned().unwrap_or(text))
 }
 
 /// How far the loading countdown has run, 0–1: the share of the bar's columns filled (its fill

@@ -32,7 +32,8 @@ use mtc_maps::MapInfo;
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::{ArrowSighting, ClippedBlob, fit_clipped_blob_near, player_arrow_candidates_at};
 use mtc_vision::map::canvas::{DRAG_THRESHOLD_PX, V1Canvas, difference_px};
-use mtc_vision::map::impacts::{Impact, ImpactSighting, ImpactTracker, read_impact_under, read_impacts_among};
+use mtc_vision::map::impacts::{Impact, ImpactSighting, ImpactTracker, read_impact_under_at, read_impacts_among_at};
+use mtc_vision::map::swarm::{Swarm, SwarmSpec, SwarmWatch};
 use mtc_vision::map::markers::{MarkerReader, MarkerSighting, minimap_spot_clear};
 use mtc_vision::map::targets::{MapFrame, Target, TargetBook, TargetEvent};
 use mtc_vision::map::zoom::{Method, Registration, UNZOOMED_HINT, V1Registrar};
@@ -81,6 +82,18 @@ pub struct ExpectedImpact {
 }
 /// A decided map is re-checked this often on V3/V2 (ms).
 const RECHECK_INTERVAL_MS: u64 = 15_000;
+/// The current map is held against the thumbnails only while its own thumbnail scores within this
+/// of the best (`identify_job`): lookalikes score within a few hundredths of each other (the two
+/// Dustbowl II within 0.02 on the recordings), while on a recording switching maps the new map
+/// led by 0.16 and more.
+const HOLD_LEAD: f32 = 0.15;
+/// With no map view on screen this long (a loading screen, the lobby between matches), a map the
+/// objective layout decided is no longer held against the thumbnails (`MapPipeline::held`).
+const HOLD_WITHOUT_VIEW_MS: u64 = 20_000;
+/// The map counts as not recognised after this long of map views (no gap of
+/// `HOLD_WITHOUT_VIEW_MS`) and this many tries that decided nothing with the data in.
+const UNRECOGNISED_AFTER_MS: u64 = 20_000;
+const UNRECOGNISED_TRIES: u32 = 10;
 /// While no map is decided, identification runs at most this often (ms): a thumbnail pass over
 /// all references costs ~70 ms.
 const UNDECIDED_INTERVAL_MS: u64 = 1_000;
@@ -231,6 +244,14 @@ pub struct MapPipeline {
     library: Arc<Mutex<Option<Library>>>,
     vote: MapVote,
     current: Option<CurrentMap>,
+    /// The current map was decided by its objective layout (or confirmed by it since) and nothing
+    /// seen has contradicted it; released after `HOLD_WITHOUT_VIEW_MS` with no map view.
+    held: bool,
+    /// When a map view last showed, and when the held map was last told kept.
+    view_seen: Option<u64>,
+    held_told: Option<u64>,
+    /// No map recognised: since when, the tries that decided nothing, and whether that was told.
+    unknown: Option<(u64, u32, bool)>,
     book: TargetBook,
     last_read: [Option<u64>; 3],
     last_check: Option<u64>,
@@ -322,6 +343,8 @@ pub struct MapPipeline {
     new_impacts: Vec<Impact>,
     /// The shot log's expected landings.
     expected: Vec<ExpectedImpact>,
+    /// Cluster shells due: their bomblets' Xs, read as the yellow that turns up.
+    swarms: SwarmWatch,
     /// Development (`--replay … --under-all`): the X under every objective icon is looked for on
     /// every read, expected or not, to count what the reader makes of frames with no X there.
     under_all: bool,
@@ -340,11 +363,16 @@ struct IdentJob {
     now_ms: u64,
     /// A map is decided: the thumbnails are dropped after the job.
     decided: bool,
+    /// The current map, and whether the objective layout decided it (`MapPipeline::held`): the
+    /// thumbnails do not replace it while the objectives seen keep it (`keeps_current`).
+    current: Option<(&'static str, bool)>,
 }
 
 enum IdentOutcome {
     Decided(MapMatch, &'static MapInfo),
     Scores(Vec<f32>),
+    /// The layout did not decide and the held map stays (objectives at its places, elsewhere).
+    Held((usize, usize)),
     Nothing,
 }
 
@@ -352,6 +380,11 @@ struct IdentResult {
     view: MapView,
     now_ms: u64,
     outcome: IdentOutcome,
+    /// Objective letters read on the view (for the statistics).
+    letters: usize,
+    /// Nothing could be decided yet for want of data: the map library not made yet, or the map
+    /// found by its objective layout whose picture is still to come.
+    waiting: bool,
 }
 
 struct RegisterJob {
@@ -378,39 +411,77 @@ struct RegisterResult {
 
 /// Identifies the map on a copied container: by the objective layout, else thumbnail scores for
 /// the vote (V2, V3); a confident match only on V1 (`identify_full`).
-fn identify_job(library: &Mutex<Option<Library>>, job: &IdentJob) -> IdentOutcome {
+fn identify_job(library: &Mutex<Option<Library>>, job: &IdentJob) -> (IdentOutcome, usize, bool) {
     let mut guard = library.lock().expect("library lock");
-    let Some(library) = guard.as_mut() else { return IdentOutcome::Nothing };
+    let Some(library) = guard.as_mut() else { return (IdentOutcome::Nothing, 0, true) };
     let view = job.frame.view();
     let t = MapTransform::fixed(job.view, job.origin);
     library.identifier.set_icon_scales(job.icon_scales, job.elsewhere);
     // The objective layout first; the thumbnails (read back if dropped) only when it cannot tell.
-    let by_layout = library.identifier.identify_by_layout(&view, &t);
+    let (by_layout, letters) = library.identifier.identify_by_layout_seen(&view, &t);
+    let mut waiting = false;
     if by_layout.is_none() && !library.absent_maps.is_empty() {
         library.absent.set_icon_scales(job.icon_scales, job.elsewhere);
         if let Some(m) = library.absent.identify_by_layout(&view, &t) {
             want_picture(library.absent_maps[m.index]);
+            waiting = true;
         }
     }
+    let current = job.current.and_then(|(id, by_layout)| Some((library.maps.iter().position(|m| m.id == id)?, by_layout)));
     let outcome = match by_layout {
         Some(m) if job.view != MapView::Full || m.confident_on(MapView::Full) => IdentOutcome::Decided(m, library.maps[m.index]),
         Some(_) => IdentOutcome::Nothing,
         None => {
             library.ensure_thumbnails();
-            match library.identifier.scores(&view, &t) {
-                Some(s) if job.view == MapView::Full => {
+            let scores = library.identifier.scores(&view, &t);
+            // The layout does not decide (too few objectives read, or one misread), what is seen
+            // keeps the current map (`keeps_current`), and its thumbnail is close to the best: a
+            // lookalike (the old Dustbowl II for the reworked one) does not replace it. Another
+            // map far ahead is a real change.
+            let held = current.and_then(|(i, by_layout)| {
+                let counts = library.identifier.layout_counts(&view, &t, i);
+                let close = scores.as_ref().is_some_and(|s| s.iter().copied().fold(f32::MIN, f32::max) - s[i] < HOLD_LEAD);
+                (keeps_current(counts, by_layout) && close).then_some(counts)
+            });
+            match (held, scores) {
+                (Some(counts), _) => IdentOutcome::Held(counts),
+                (None, Some(s)) if job.view == MapView::Full => {
                     let m = MapMatch::best(&s);
                     if m.confident_on(MapView::Full) { IdentOutcome::Decided(m, library.maps[m.index]) } else { IdentOutcome::Nothing }
                 }
-                Some(s) => IdentOutcome::Scores(s),
-                None => IdentOutcome::Nothing,
+                (None, Some(s)) => IdentOutcome::Scores(s),
+                (None, None) => IdentOutcome::Nothing,
             }
         }
     };
     if job.decided {
         library.drop_thumbnails();
     }
-    outcome
+    (outcome, letters, waiting)
+}
+
+/// The statistics' view index: 0 minimap, 1 full map, 2 scope map.
+fn view_index_of(view: MapView) -> usize {
+    match view {
+        MapView::Mini => 0,
+        MapView::Full => 1,
+        MapView::Scope => 2,
+    }
+}
+
+/// Whether the current map stays against the thumbnails, given how many objectives seen are where
+/// its table has their letter and how many are not. Decided by its objective layout, it goes only
+/// when objectives are seen, none of them at its places and at least two elsewhere (another map).
+/// Decided by its thumbnail (the layout could not tell, as at 100 % scaling where letters on
+/// coloured objective icons do not read), it stays while what is seen confirms it: some objective
+/// at its places and none elsewhere; a map without an objective table is never confirmed, so a
+/// wrong first decision can still be put right.
+fn keeps_current((matched, contradicted): (usize, usize), by_layout: bool) -> bool {
+    if by_layout {
+        matched > 0 || contradicted < mtc_vision::map::objectives::LAYOUT_MIN_MATCHES
+    } else {
+        matched > 0 && contradicted == 0
+    }
 }
 
 /// The V1 registrar for the job's map (made on the worker when the map changes) and its
@@ -778,7 +849,7 @@ fn view_index(view: MapView) -> usize {
     }
 }
 
-fn view_name(view: MapView) -> &'static str {
+pub(crate) fn view_name(view: MapView) -> &'static str {
     match view {
         MapView::Full => "V1",
         MapView::Scope => "V2",
@@ -824,6 +895,10 @@ impl MapPipeline {
             library,
             vote: MapVote::default(),
             current: None,
+            held: false,
+            view_seen: None,
+            held_told: None,
+            unknown: None,
             book: TargetBook::default(),
             last_read: [None; 3],
             last_check: None,
@@ -863,7 +938,10 @@ impl MapPipeline {
             arrow_fit_on: None,
             ident: {
                 let library = library_for_ident;
-                Worker::new(background, "map-ident", move |job: IdentJob| IdentResult { view: job.view, now_ms: job.now_ms, outcome: identify_job(&library, &job) })
+                Worker::new(background, "map-ident", move |job: IdentJob| {
+                    let (outcome, letters, waiting) = identify_job(&library, &job);
+                    IdentResult { view: job.view, now_ms: job.now_ms, outcome, letters, waiting }
+                })
             },
             register: {
                 let mut current = None;
@@ -879,6 +957,7 @@ impl MapPipeline {
             impacts: ImpactTracker::default(),
             new_impacts: Vec::new(),
             expected: Vec::new(),
+            swarms: SwarmWatch::default(),
             under_all: false,
             last_mini: None,
         }
@@ -889,6 +968,17 @@ impl MapPipeline {
     /// icons near each landing.
     pub fn expect_impacts(&mut self, expected: Vec<ExpectedImpact>) {
         self.expected = expected;
+    }
+
+    /// The shot log's cluster shells on their way: while their bomblets are due, the views
+    /// showing them are read every `WATCH_INTERVAL_MS` and the yellow turning up is tallied.
+    pub fn expect_swarms(&mut self, specs: &[SwarmSpec]) {
+        self.swarms.expect(specs);
+    }
+
+    /// What the views showed of the cluster shells whose time is up, since the last call.
+    pub fn take_swarms(&mut self) -> Vec<Swarm> {
+        self.swarms.take_done()
     }
 
     /// Development: look for the X under every objective icon on every read.
@@ -909,7 +999,7 @@ impl MapPipeline {
 
     /// A landing expected at `now_ms`.
     fn watching(&self, now_ms: u64) -> bool {
-        self.expected.iter().any(|e| (e.from_ms..=e.until_ms).contains(&now_ms))
+        self.expected.iter().any(|e| (e.from_ms..=e.until_ms).contains(&now_ms)) || self.swarms.due(now_ms)
     }
 
     /// The landings whose X may still show.
@@ -947,6 +1037,7 @@ impl MapPipeline {
             log::info!("Map: {} (chosen in the settings; the full map is tracked from the input and must be at 1x when the HUD opens; a real map recognised takes over)", debug.name);
         } else if self.current.as_ref().is_some_and(|c| c.info.id == debug.id) {
             self.current = None;
+            self.held = false;
             self.no_reference = false;
             log::info!("Map: identified from the screen again (the debug map no longer chosen)");
         }
@@ -1303,6 +1394,12 @@ impl MapPipeline {
     }
 
     /// The identified map.
+    /// Map views have shown for a while and none was recognised as a map (`UNRECOGNISED_AFTER_MS`),
+    /// with the library and the pictures in: a debug map, or a map not in the library.
+    pub fn unrecognised(&self) -> bool {
+        self.current.is_none() && self.unknown.is_some_and(|(.., told)| told)
+    }
+
     pub fn map(&self) -> Option<&'static MapInfo> {
         self.current.as_ref().map(|c| c.info)
     }
@@ -1355,6 +1452,15 @@ impl MapPipeline {
     /// is held for confirmation, `compare_canvas`).
     pub fn see(&mut self, cues: &ViewCues, now_ms: u64) {
         let view = cues.primary();
+        if view.is_some() || cues.scoped() {
+            self.view_seen = Some(now_ms);
+        } else if self.view_seen.is_none_or(|t| now_ms.saturating_sub(t) >= HOLD_WITHOUT_VIEW_MS) {
+            self.unknown = None;
+        }
+        if view.is_none() && !cues.scoped() && self.held && self.view_seen.is_none_or(|t| now_ms.saturating_sub(t) >= HOLD_WITHOUT_VIEW_MS) {
+            self.held = false;
+            log::info!("Map: no map view for {} s, the map is checked afresh at the next view", HOLD_WITHOUT_VIEW_MS / 1000);
+        }
         if view == Some(MapView::Full) {
             let reopened = self.full_gone_since.take().is_some_and(|t| now_ms.saturating_sub(t) >= REOPEN_GAP_MS);
             if reopened || self.on_screen != Some(MapView::Full) {
@@ -1378,6 +1484,7 @@ impl MapPipeline {
 
     /// The container to read back at `now_ms` (monotonic), if a map view is shown and due.
     pub fn wanted(&mut self, cues: &ViewCues, origin: (i32, i32), now_ms: u64) -> Option<(MapView, (i32, i32, i32, i32))> {
+        self.swarms.tick(now_ms);
         self.see(cues, now_ms);
         let view = self.on_screen?;
         if !self.v1_moving() && self.track_stats.frames > 0 {
@@ -1502,6 +1609,14 @@ impl MapPipeline {
         if let Some(icon) = candidates.complete.map(|a| a.frame) {
             found.retain(|s| !markers.label_on_icon(s, icon));
         }
+        {
+            use crate::diag::{Event, Health, note};
+            note(Event::Health(Health::Arrow(view_index_of(view), candidates.complete.is_some())));
+            if view != MapView::Mini && self.marker_drag.is_none() {
+                let whole = found.iter().filter(|m| m.label.as_deref().is_some_and(|l| !l.starts_with(mtc_vision::map::markers::CUT_LETTER))).count();
+                note(Event::Health(Health::Markers(found.len() as u32, whole as u32)));
+            }
+        }
         lap("markers", &mut t);
         let mut settled = false;
         let mut not_taken = false;
@@ -1557,7 +1672,8 @@ impl MapPipeline {
         // read from the part in view.
         let objectives = mtc_maps::objectives(&info.id);
         let icons: Vec<(f64, f64)> = objectives.iter().map(|o| transform.to_frame(o.u, o.v)).collect();
-        let mut sightings = read_impacts_among(frame, &transform, &icons);
+        let x_scale = self.icon_scale(view);
+        let mut sightings = read_impacts_among_at(frame, &transform, &icons, x_scale);
         // An X mostly under an icon, read from its tips: only near a landing expected now (a
         // landing's X shows ~2 s), and where no X beside the icon was read.
         let px_per_m = transform.scale() / info.size_m();
@@ -1571,7 +1687,7 @@ impl MapPipeline {
             if !expected || sightings.iter().any(|s| (s.frame.0 - icon.0).abs() + (s.frame.1 - icon.1).abs() <= UNDER_ICON_PX + 15.0) {
                 continue;
             }
-            if let Some(s) = read_impact_under(frame, &transform, icon, &icons) {
+            if let Some(s) = read_impact_under_at(frame, &transform, icon, &icons, x_scale) {
                 under.push((o.letter.chars().next().unwrap_or('?'), s));
             }
         }
@@ -1586,6 +1702,8 @@ impl MapPipeline {
             self.new_impacts.push(impact);
         }
         lap("impacts", &mut t);
+        self.swarms.observe(now_ms, frame, &transform, info.size_m(), 30.0 * x_scale);
+        lap("bomblets", &mut t);
         let view_key = view_name(view);
         for &(name, ms) in &laps {
             self.add_lap(view_key, name, ms);
@@ -1639,17 +1757,49 @@ impl MapPipeline {
     /// the vote first).
     fn collect_ident(&mut self) {
         let Some(result) = self.ident.take() else { return };
+        crate::diag::note(crate::diag::Event::Health(crate::diag::Health::ObjectiveLetters(result.letters)));
+        let held = matches!(result.outcome, IdentOutcome::Held(_));
         let decided = match result.outcome {
             IdentOutcome::Decided(m, info) => Some((m, info)),
             IdentOutcome::Scores(scores) => self.vote.push(scores).and_then(|m| {
                 let guard = self.library.lock().expect("library lock");
                 guard.as_ref().map(|l| (m, l.maps[m.index]))
             }),
+            IdentOutcome::Held((matched, elsewhere)) => {
+                // Tried again at the undecided rate (the layout may decide a moment later); told at
+                // most once a recheck interval.
+                if let Some(c) = &self.current
+                    && self.held_told.is_none_or(|t| result.now_ms.saturating_sub(t) >= RECHECK_INTERVAL_MS)
+                {
+                    self.held_told = Some(result.now_ms);
+                    log::info!("Map: {} kept ({}: the objective layout did not decide, {matched} objectives at its places, {elsewhere} elsewhere)", c.info.name, view_name(result.view));
+                }
+                None
+            }
             IdentOutcome::Nothing => None,
         };
+        if decided.is_some() || self.current.is_some() || result.waiting {
+            self.unknown = None;
+        } else {
+            let (since, tries, told) = self.unknown.unwrap_or((result.now_ms, 0, false));
+            let tries = tries + 1;
+            let long = result.now_ms.saturating_sub(since) >= UNRECOGNISED_AFTER_MS && tries >= UNRECOGNISED_TRIES;
+            if long && !told {
+                log::info!("Map: not recognised after {:.0} s of map views ({tries} tries)", result.now_ms.saturating_sub(since) as f64 / 1000.0);
+            }
+            self.unknown = Some((since, tries, told || long));
+        }
+        let kind = match &decided {
+            Some((m, _)) if m.by_layout => 0,
+            Some(_) => 1,
+            None if held => 2,
+            None => 3,
+        };
+        crate::diag::note(crate::diag::Event::Health(crate::diag::Health::Identification(kind)));
         if let Some((m, info)) = decided {
             self.last_check = Some(result.now_ms);
             self.adopt(m, info, result.view);
+            self.held = m.by_layout;
         }
     }
 
@@ -1719,7 +1869,7 @@ impl MapPipeline {
             return;
         }
         self.last_attempt = Some(now_ms);
-        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view: MapView::Full, origin, icon_scales: self.icon_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some() });
+        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view: MapView::Full, origin, icon_scales: self.icon_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some(), current: self.current_id() });
         self.collect_ident();
     }
 
@@ -1735,8 +1885,14 @@ impl MapPipeline {
         }
         self.last_attempt = Some(now_ms);
         // The objective layout decides at once; the thumbnail vote is the fallback.
-        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view, origin, icon_scales: self.icon_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some() });
+        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view, origin, icon_scales: self.icon_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some(), current: self.current_id() });
         self.collect_ident();
+    }
+
+    /// The current map's id, and whether its objective layout decided it (and nothing has
+    /// contradicted it since).
+    fn current_id(&self) -> Option<(&'static str, bool)> {
+        self.current.as_ref().map(|c| (c.info.id.as_str(), self.held))
     }
 
     /// Takes `info` as the map on screen (decided on `view`), unless it already is.
@@ -1800,6 +1956,7 @@ impl MapPipeline {
         self.vote.clear();
         self.impacts = ImpactTracker::default();
         self.new_impacts.clear();
+        self.swarms = SwarmWatch::default();
     }
 
     /// The nudge that puts the remembered markers on the diamonds just read on `t`: the median of
@@ -2054,6 +2211,30 @@ fn signature(frame: &FrameView, t: &MapTransform) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decided by its layout: one objective misread among the right ones, or nothing seen, keeps
+    /// the map; objectives seen only elsewhere (another map) let the thumbnails decide again.
+    #[test]
+    fn a_layout_decided_map_goes_only_when_its_objectives_are_clearly_elsewhere() {
+        for counts in [(4, 0), (2, 1), (1, 3), (0, 1), (0, 0)] {
+            assert!(keeps_current(counts, true), "{counts:?}");
+        }
+        for counts in [(0, 2), (0, 4)] {
+            assert!(!keeps_current(counts, true), "{counts:?}");
+        }
+    }
+
+    /// A map the thumbnails decided stays only while an objective seen is at its place and none
+    /// elsewhere; with nothing read, or one elsewhere, the thumbnails decide again.
+    #[test]
+    fn a_thumbnail_decided_map_stays_only_while_objectives_confirm_it() {
+        for counts in [(1, 0), (3, 0)] {
+            assert!(keeps_current(counts, false), "{counts:?}");
+        }
+        for counts in [(0, 0), (1, 1), (0, 1), (2, 1)] {
+            assert!(!keeps_current(counts, false), "{counts:?}");
+        }
+    }
 
     /// The drag check: reads count from the cursor's passing the threshold, from frames captured
     /// after it, with the cursor on the map; two opaque reads in a row drop the drag, and once the

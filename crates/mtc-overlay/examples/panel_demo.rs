@@ -42,10 +42,11 @@ fn main() {
         }),
         shell: Some("M107".into()),
         load: PanelLoad::Loaded,
-        recommended: Some("Medium".into()),
-        charge: Some("Low".into()),
+        recommended: Some(("Medium".into(), 1)),
+        charge: Some(("Low".into(), 0)),
         gun_set: true,
         notice: None,
+        alert: None,
         precision: Some((3.6, true)),
         compact: false,
         locked: true,
@@ -54,6 +55,7 @@ fn main() {
         menu: None,
         shell_kind: None,
         charge_menu: None,
+        arc_auto: None,
     };
     overlay.show_panel(Some(state.clone()));
     overlay.show_aim(Some(AimStrip {

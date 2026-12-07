@@ -23,8 +23,9 @@ use std::collections::VecDeque;
 
 use mtc_vision::map::MapView;
 use mtc_vision::map::impacts::Impact;
+use mtc_vision::map::swarm::{Swarm, SwarmSpec};
 
-use crate::fire::{FireControl, Prediction};
+use crate::fire::{FireControl, Prediction, ShotPath};
 use crate::loading::LoadingPipeline;
 use crate::maps::{ExpectedImpact, GunSighting, MapPipeline};
 use crate::marks;
@@ -48,8 +49,9 @@ const UNSEEN_AFTER_MS: f64 = 4_000.0;
 const X_SHOWS_MS: f64 = 2_000.0;
 /// An X no shot claimed is kept this long (ms) after it landed and tried again as shots come on
 /// the record: a shot can be confirmed after its X (a short flight fired on the full map, the
-/// menu read only back on the minimap 3 s later).
-const UNCLAIMED_KEPT_MS: u64 = 15_000;
+/// menu read only back on the minimap 3 s later; a pod's rounds fired with the full map open are
+/// counted only once it closes, which may be a while after they landed).
+const UNCLAIMED_KEPT_MS: u64 = 60_000;
 /// How the readout moved before a shot is taken over this long (ms).
 const STEADY_MS: u64 = 2_000;
 /// An X no prediction explains is a shot's off-prediction landing when it lands within this long
@@ -59,6 +61,12 @@ const FAR_WITHIN_MS: f64 = 60_000.0;
 const FAR_ACROSS_M: f64 = 60.0;
 const FAR_ACROSS_SHARE: f64 = 0.04;
 const FAR_MIN_M: f64 = 30.0;
+/// A cluster shell's bomblets are looked for from its landing window's start until this long (ms)
+/// after its end: the far ones' Xs came up to 3.6 s after the predicted landing.
+const SWARM_TAIL_MS: f64 = 3_000.0;
+/// A cluster shell's bomblets are read only for a round fired within this long (ms) of when it is
+/// known to have been.
+const SWARM_FIRED_WITHIN_MS: f64 = 1_500.0;
 
 /// What surrounded a shot, for its record.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,6 +122,11 @@ pub struct Shot {
     pub shell: Option<String>,
     pub weapon: Option<String>,
     pub charge: Option<&'static str>,
+    /// Where the shell came from (`ShellPick::source`) and whether the charge was picked by hand.
+    pub shell_source: Option<&'static str>,
+    pub charge_by_hand: bool,
+    /// Its arc and the trees and houses in its way (`FireControl::shot_path`).
+    pub path: ShotPath,
     /// A press the screen did not confirm, joined to its X afterwards.
     pub backfilled: bool,
     /// Its shell is fired from a pod or belt loaded at once (`Shell::salvo`).
@@ -125,6 +138,10 @@ pub struct Shot {
     pub impact: Option<Impact>,
     /// An X off its prediction near its line of fire, kept as its landing when no X matched.
     pub far: Option<(Impact, Miss)>,
+    /// A cluster shell's bomblets as the map views showed them, once their time is up.
+    pub swarm: Option<Swarm>,
+    /// Unique over the run (rounds of a pod fired with the full map open share their times).
+    pub id: u64,
     pub context: ShotContext,
     /// Printed in full (the X faded) or given up on.
     pub done: bool,
@@ -152,6 +169,38 @@ impl Shot {
     fn join_radius_m(p: &Prediction) -> f64 {
         JOIN_DISTANCE_M.max(JOIN_DISTANCE_SHARE * p.distance_m)
     }
+
+    /// A cluster shell's: when and where its bomblets are due (`SwarmWatch`). Not for a round
+    /// known only within a long window (fired with the full map open): when they come is not known.
+    pub fn swarm_spec(&self) -> Option<SwarmSpec> {
+        if (self.dark_ms.saturating_sub(self.lit_ms) as f64) > SWARM_FIRED_WITHIN_MS {
+            return None;
+        }
+        let (p, g, (_, azimuth), lands) = (self.predicted?, self.gun?, self.reading?, self.lands_ms()?);
+        let window = self.join_window_ms(&p);
+        Some(SwarmSpec {
+            key: self.id,
+            from_ms: (lands - window).max(0.0) as u64,
+            lands_ms: lands.max(0.0) as u64,
+            until_ms: (lands + window + SWARM_TAIL_MS) as u64,
+            gun: g.map,
+            azimuth,
+            distance_m: p.distance_m,
+            half_width_m: p.half_width_m?,
+            confirmed: true,
+        })
+    }
+
+    /// Its bomblets' yellow was seen, at least an X's box of it (a stray X is not a swarm): their
+    /// centre is its landing.
+    pub fn swarm_seen(&self) -> Option<&Swarm> {
+        self.swarm.as_ref().filter(|s| s.area_m2 > 0.0 && s.area_m2 >= s.glyph_m * s.glyph_m)
+    }
+
+    /// A cluster shell whose bomblets are still being read.
+    pub fn swarm_pending(&self) -> bool {
+        self.swarm.is_none() && self.swarm_spec().is_some()
+    }
 }
 
 /// The miss of one shot from the arrow it was fired from: along the line of fire (beyond the
@@ -178,12 +227,43 @@ pub fn miss(gun: (f64, f64), azimuth: f64, predicted: &Prediction, impact: (f64,
     Miss { along_m: distance_m * off.cos() - predicted.distance_m, across_m: distance_m * off.sin(), distance_m, azimuth: bearing, late_s: (landed_ms - lands_ms) / 1000.0 }
 }
 
+/// A shot settled (its diagnostic record written): when its slot was last lit (its key over the
+/// run), how it ended (`ShotRecord::outcome`), its miss from the prediction (m) and how far off
+/// its X could be and still be joined to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settled {
+    pub key: u64,
+    pub n: u32,
+    pub outcome: &'static str,
+    pub miss_m: Option<f64>,
+    pub radius_m: Option<f64>,
+}
+
+impl Settled {
+    /// Whether the shot's pictures are worth a problem report: it came to no X of its own, or to
+    /// one well beyond the spread of shots that land as predicted (most land within 15 m).
+    pub fn worth_pictures(&self) -> bool {
+        self.outcome != "x" || self.miss_m.zip(self.radius_m).is_some_and(|(m, r)| m > r / 3.0)
+    }
+
+    /// The log line of a shot whose pictures are kept.
+    pub fn describe(&self) -> String {
+        let why = match (self.outcome, self.miss_m) {
+            ("x", Some(m)) => format!("its X {m:.0} m off the prediction"),
+            (outcome, _) => format!("ended as {outcome}"),
+        };
+        format!("Shot {}: {why}; its readout and landing pictures kept for a problem report", self.n)
+    }
+}
+
 #[derive(Default)]
 pub struct ShotLog {
     readings: VecDeque<(u64, (f64, f64))>,
     /// The player's arrow: the latest, or a finer one the latest agrees with.
     arrow: Option<GunSighting>,
     shots: Vec<Shot>,
+    /// The last `Shot::id` given.
+    next_id: u64,
     /// F presses the screen did not confirm with the gun loaded, worked out as shots: one becomes
     /// a shot when an X lands where and when it would (the X is only ever the player's own; seen
     /// with AVRE shots fired on V1 or driven away from).
@@ -193,6 +273,8 @@ pub struct ShotLog {
     map: Option<String>,
     /// Settled shots for the diagnostic data (`take_records`).
     records: Vec<crate::diag::ShotRecord>,
+    /// Shots settled since the last `take_settled`.
+    settled: Vec<Settled>,
     /// Shots numbered over the run (`Shot::n` restarts on each map).
     run_n: u32,
     /// Seat changes, entries into the driver's seat and UPDATE GUN presses so far
@@ -212,14 +294,26 @@ impl ShotLog {
         &self.shots
     }
 
+    /// The shots settled since the last call.
+    pub fn take_settled(&mut self) -> Vec<Settled> {
+        std::mem::take(&mut self.settled)
+    }
+
+    /// The shots (keys) whose X should be on screen at `now_ms` and is not joined yet: from the
+    /// predicted landing for as long as an X shows.
+    pub fn landing_due(&self, now_ms: u64) -> Vec<u64> {
+        let now = now_ms as f64;
+        self.shots.iter().filter(|s| !s.done && s.impact.is_none()).filter(|s| s.lands_ms().is_some_and(|t| now >= t && now <= t + X_SHOWS_MS)).map(|s| s.lit_ms).collect()
+    }
+
     /// The frame's state at `now_ms`: the readout, a shot the loading pipeline saw, Xs the map
     /// pipeline saw; prints each shot as it is fired and its miss once its X faded.
     pub fn update(&mut self, now_ms: u64, reading: Option<(f64, f64)>, loading: &mut LoadingPipeline, maps: &mut MapPipeline, fire: &FireControl) {
         let map = maps.map();
         if map.map(|m| m.id.clone()) != self.map {
-            self.flush(fire);
-            let (records, run_n, counters) = (std::mem::take(&mut self.records), self.run_n, self.counters);
-            *self = ShotLog { map: map.map(|m| m.id.clone()), records, run_n, counters, counters_at_shot: counters, ..ShotLog::default() };
+            self.flush();
+            let (records, settled, run_n, counters, next_id) = (std::mem::take(&mut self.records), std::mem::take(&mut self.settled), self.run_n, self.counters, self.next_id);
+            *self = ShotLog { map: map.map(|m| m.id.clone()), records, settled, run_n, counters, counters_at_shot: counters, next_id, ..ShotLog::default() };
         }
         if let Some(r) = reading {
             self.readings.push_back((now_ms, r));
@@ -239,18 +333,27 @@ impl ShotLog {
         }
         let mut added = false;
         if let Some((lit_ms, dark_ms)) = loading.take_shot() {
-            self.fired(lit_ms, dark_ms, fire);
-            added = true;
+            // With no shell known and no angle readout around the shot, nothing says it is an
+            // artillery gunner's: other vehicles show no readout, while a readout read a moment
+            // before keeps its value coming when it cannot be read. Such a shot has no prediction
+            // either, so it is not recorded.
+            if fire.shell().is_none() && !self.readout_near(lit_ms) {
+                log::info!("Fired with no shell known and no angle readout at {:.1} s: not recorded", lit_ms as f64 / 1000.0);
+            } else {
+                self.fired(lit_ms, dark_ms, fire);
+                added = true;
+            }
         }
         for key in loading.take_unconfirmed() {
             let shot = self.shot_at(key, key, fire);
             if shot.predicted.is_some() {
+                let shot = Shot { id: self.new_id(), ..shot };
                 self.candidates.push(shot);
                 added = true;
             }
         }
         for press in self.expire_presses(now_ms) {
-            self.record(&press, fire, "no_x", "press");
+            self.record(&press, "no_x", "press");
         }
         self.unclaimed.retain(|i| now_ms.saturating_sub(i.landed_ms) <= UNCLAIMED_KEPT_MS);
         if added {
@@ -265,6 +368,23 @@ impl ShotLog {
         for impact in maps.take_new_impacts() {
             self.join(impact, fire);
         }
+        for swarm in maps.take_swarms() {
+            if let Some(shot) = self.shots.iter_mut().chain(self.candidates.iter_mut()).find(|s| s.id == swarm.key && s.swarm.is_none()) {
+                log::info!("Shot {} (fired {:.1} s): bomblets read by {:.1} s, {:.0} m² of yellow over {} frames", shot.n, shot.fired_ms() / 1000.0, now_ms as f64 / 1000.0, swarm.area_m2, swarm.frames);
+                shot.swarm = Some(swarm);
+            }
+        }
+        // Presses the screen has not confirmed too (a round fired on the full map is confirmed only
+        // when its X matches), behind the confirmed shots: one that fired nothing must not take a
+        // real round's bomblets.
+        let specs: Vec<SwarmSpec> = self
+            .shots
+            .iter()
+            .filter(|s| !s.done && s.swarm.is_none())
+            .filter_map(Shot::swarm_spec)
+            .chain(self.candidates.iter().filter(|s| s.swarm.is_none()).filter_map(Shot::swarm_spec).map(|s| SwarmSpec { confirmed: false, ..s }))
+            .collect();
+        maps.expect_swarms(&specs);
         // Where and when the shots not landed yet will: read the maps more often then, and look
         // under the objective icons there.
         let expected = self
@@ -284,6 +404,15 @@ impl ShotLog {
         let mut finished = Vec::new();
         let mut unseen = Vec::new();
         for (k, shot) in self.shots.iter_mut().enumerate().filter(|(_, s)| !s.done) {
+            // A cluster shell: settled on its bomblets once they are read; on its X as any shell
+            // when none showed.
+            if shot.swarm_pending() {
+                continue;
+            }
+            if shot.swarm_seen().is_some() {
+                finished.push(k);
+                continue;
+            }
             match &shot.impact {
                 Some(i) => match active.iter().find(|a| a.id == i.id) {
                     Some(a) => shot.impact = Some(a.clone()),
@@ -313,12 +442,12 @@ impl ShotLog {
             }
         }
         for k in finished {
-            self.print_miss(k, fire);
+            self.print_miss(k);
             self.shots[k].done = true;
-            self.record_shot(k, fire, "x");
+            self.record_shot(k, "x");
         }
         for (k, outcome) in unseen {
-            self.record_shot(k, fire, outcome);
+            self.record_shot(k, outcome);
         }
     }
 
@@ -345,23 +474,47 @@ impl ShotLog {
         std::mem::take(&mut self.records)
     }
 
+    /// The shot at `lit_ms` has a readout, as `shot_at` takes one: the last read up to it within
+    /// `SURE_WITHIN_MS`, or, with none up to it (the readings start over on a new map), one after.
+    fn readout_near(&self, lit_ms: u64) -> bool {
+        match self.readings.iter().rev().find(|&&(t, _)| t <= lit_ms) {
+            Some(&(t, _)) => lit_ms - t <= SURE_WITHIN_MS,
+            None => !self.readings.is_empty(),
+        }
+    }
+
     /// The diagnostic record of shot `k`, settled as `outcome`.
-    fn record_shot(&mut self, k: usize, fire: &FireControl, outcome: &'static str) {
+    fn record_shot(&mut self, k: usize, outcome: &'static str) {
         let shot = self.shots[k].clone();
         let recorded = if shot.backfilled { "backfill" } else { "screen" };
-        self.record(&shot, fire, outcome, recorded);
+        self.record(&shot, outcome, recorded);
     }
 
     /// The diagnostic record of `shot`, settled as `outcome` and put on the record as `recorded`.
-    fn record(&mut self, shot: &Shot, fire: &FireControl, outcome: &'static str, recorded: &'static str) {
-        let Some(map) = fire.map() else { return };
-        let size_m = map.size_m();
-        // Its own X, else an X off the prediction near its line of fire.
+    fn record(&mut self, shot: &Shot, outcome: &'static str, recorded: &'static str) {
+        // The map the shot was fired on: the log's own (when the map changes, its shots are written
+        // before it is reset, while the fire control already has the new one).
+        let own = self.own_map();
+        // Its own X, else an X off the prediction near its line of fire; a cluster shell's
+        // bomblets' centre when they showed.
         let landing = shot.impact.as_ref().or(shot.far.as_ref().map(|(i, _)| i));
-        let m = match (landing, shot.predicted, shot.gun, shot.reading) {
-            (Some(i), Some(p), Some(g), Some((_, azimuth))) => Some(miss(g.map, azimuth, &p, i.map, size_m, i.landed_ms as f64, shot.lands_ms().unwrap_or(0.0))),
+        let first_x = match (landing, shot.predicted, shot.gun, shot.reading, own) {
+            (Some(i), Some(p), Some(g), Some((_, azimuth)), Some(map)) => Some(miss(g.map, azimuth, &p, i.map, map.size_m(), i.landed_ms as f64, shot.lands_ms().unwrap_or(0.0))),
             _ => None,
         };
+        let centre = own.and_then(|map| swarm_centre(shot, map.size_m()));
+        let m = centre.map(|(_, m)| m).or(first_x);
+        if recorded != "press" {
+            self.settled.push(Settled {
+                key: shot.lit_ms,
+                n: shot.n,
+                outcome,
+                miss_m: m.map(|m| m.along_m.hypot(m.across_m)),
+                radius_m: shot.predicted.as_ref().map(Shot::join_radius_m),
+            });
+        }
+        let Some(map) = own else { return };
+        let size_m = map.size_m();
         let c = shot.context;
         let r2 = |x: f64| (x * 100.0).round() / 100.0;
         let r1 = |x: f64| (x * 10.0).round() / 10.0;
@@ -378,6 +531,8 @@ impl ShotLog {
             weapon: shot.weapon.clone(),
             shell: shot.shell.clone(),
             charge: shot.charge.map(str::to_owned),
+            shell_source: shot.shell_source,
+            charge_by_hand: shot.charge_by_hand,
             launch: shot.weapon.as_deref().map(|w| match mtc_ammo::launch_point(w).1 {
                 Some(from) => format!("borrowed {from}"),
                 None => "measured".to_owned(),
@@ -395,8 +550,12 @@ impl ShotLog {
             predicted: shot.predicted.map(|p| [r5(p.map.0), r5(p.map.1)]),
             predicted_m: shot.predicted.map(|p| (p.distance_m * 10.0).round() / 10.0),
             predicted_s: shot.predicted.map(|p| (p.time_s * 100.0).round() / 100.0),
-            x: landing.map(|i| [r5(i.map.0), r5(i.map.1)]),
-            x_px_per_m: landing.map(|i| r3(i.scale / size_m)),
+            x: centre.map(|(c, _)| [r5(c.0), r5(c.1)]).or(landing.map(|i| [r5(i.map.0), r5(i.map.1)])),
+            x_px_per_m: match (shot.swarm_seen(), landing) {
+                (Some(s), _) => Some(r3(1.0 / s.m_per_px)),
+                (None, Some(i)) => Some(r3(i.scale / size_m)),
+                (None, None) => None,
+            },
             along_m: m.map(|m| (m.along_m * 10.0).round() / 10.0),
             across_m: m.map(|m| (m.across_m * 10.0).round() / 10.0),
             late_s: m.map(|m| (m.late_s * 100.0).round() / 100.0),
@@ -415,14 +574,39 @@ impl ShotLog {
             target: c.target.map(|t| [r5(t.0), r5(t.1)]),
             aim_elevation: c.aim.map(|a| r2(a.0)),
             aim_azimuth: c.aim.map(|a| r2(a.1)),
+            arc: shot.path.high.map(|high| if high { "high" } else { "low" }),
+            path: shot.predicted.map(|_| match shot.path.objects {
+                None => "no_layer",
+                Some(None) => "clear",
+                Some(Some(_)) => "objects",
+            }),
+            objects_m: shot.path.objects.flatten().map(r1),
+            swarm: shot.swarm.as_ref().zip(shot.predicted.and_then(|p| p.half_width_m)).map(|(s, half)| crate::diag::SwarmRecord {
+                half_width_m: r1(half),
+                area_m2: s.area_m2.round(),
+                along_m: r1(s.along_m),
+                across_m: r1(s.across_m),
+                along_q: s.along_q.map(r1),
+                across_q: s.across_q.map(r1),
+                first_s: r2(s.first_s),
+                last_s: r2(s.last_s),
+                cell_m: s.cell_m,
+                cells: s.cells.clone(),
+                frames: s.frames,
+                views: s.views.iter().map(|v| crate::maps::view_name(*v)).collect(),
+                m_per_px: r3(s.m_per_px),
+                glyph_m: r1(s.glyph_m),
+                clipped: r3(s.clipped),
+                first_x_m: first_x.map(|m| [r1(m.along_m), r1(m.across_m)]),
+            }),
         });
     }
 
     /// Prints the misses of shots whose X is still showing (the end of a replay).
-    pub fn flush(&mut self, fire: &FireControl) {
+    pub fn flush(&mut self) {
         for k in 0..self.shots.len() {
             if !self.shots[k].done && self.shots[k].impact.is_some() {
-                self.print_miss(k, fire);
+                self.print_miss(k);
                 self.shots[k].done = true;
             }
         }
@@ -431,9 +615,15 @@ impl ShotLog {
     fn fired(&mut self, lit_ms: u64, dark_ms: u64, fire: &FireControl) {
         let mut shot = self.shot_at(lit_ms, dark_ms, fire);
         shot.n = self.shots.len() as u32 + 1;
+        shot.id = self.new_id();
         self.print_fired(&shot, fire, "");
         self.commit(&shot, fire);
         self.shots.push(shot);
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
     }
 
     /// A shot is on the record: what "since the previous shot" counts from.
@@ -496,8 +686,13 @@ impl ShotLog {
         let weapon = pick.map(|p| p.weapon.clone());
         let charge = pick.and_then(|p| p.loaded_charge()).map(|c| c.word());
         let salvo = pick.is_some_and(|p| p.shell.salvo());
+        let (shell_source, charge_by_hand) = (pick.and_then(|p| p.source), pick.is_some_and(|p| p.charge_by_hand));
+        let path = match (gun, reading, predicted) {
+            (Some(g), Some(r), Some(p)) => fire.shot_path(g.map, r, &p),
+            _ => ShotPath::default(),
+        };
         let context = self.context(lit_ms, gun, fire);
-        Shot { n: 0, lit_ms, dark_ms, reading, unsure, shell, weapon, charge, backfilled: false, salvo, gun, predicted, impact: None, far: None, context, done: false }
+        Shot { n: 0, lit_ms, dark_ms, reading, unsure, shell, weapon, charge, shell_source, charge_by_hand, path, backfilled: false, salvo, gun, predicted, impact: None, far: None, swarm: None, id: 0, context, done: false }
     }
 
     fn print_fired(&self, shot: &Shot, fire: &FireControl, note: &str) {
@@ -584,9 +779,37 @@ impl ShotLog {
         }
     }
 
-    fn print_miss(&self, k: usize, fire: &FireControl) {
+    /// The map this log's shots were fired on.
+    fn own_map(&self) -> Option<&'static mtc_maps::MapInfo> {
+        self.map.as_deref().and_then(mtc_maps::by_id_or_debug)
+    }
+
+    fn print_miss(&self, k: usize) {
         let shot = &self.shots[k];
-        let (Some(impact), Some(p), Some(gun), Some((_, azimuth)), Some(map)) = (&shot.impact, shot.predicted, shot.gun, shot.reading, fire.map()) else { return };
+        if let Some(s) = shot.swarm_seen() {
+            let views: Vec<&str> = s.views.iter().map(|v| crate::maps::view_name(*v)).collect();
+            let first = shot.impact.as_ref().map_or(String::new(), |i| format!("; impact #{} was its first bomblet's X", i.id));
+            log::info!(
+                "Shot {} bomblets: centre {:+.1} m along, {:+.1} m across against the prediction; 5–95 % {:+.0} to {:+.0} m along, {:+.0} to {:+.0} m across (an X {:.0} m across included); came down {:+.1} to {:+.1} s from the predicted landing; {:.0} m² over {} frames on {} at {:.2} m per pixel, {:.0} % at the view's edge{first}",
+                shot.n,
+                s.along_m,
+                s.across_m,
+                s.along_q[0],
+                s.along_q[4],
+                s.across_q[0],
+                s.across_q[2],
+                s.glyph_m,
+                s.first_s,
+                s.last_s,
+                s.area_m2,
+                s.frames,
+                views.join(", "),
+                s.m_per_px,
+                s.clipped * 100.0
+            );
+            return;
+        }
+        let (Some(impact), Some(p), Some(gun), Some((_, azimuth)), Some(map)) = (&shot.impact, shot.predicted, shot.gun, shot.reading, self.own_map()) else { return };
         let m = miss(gun.map, azimuth, &p, impact.map, map.size_m(), impact.landed_ms as f64, shot.lands_ms().unwrap_or(0.0));
         let when = if m.late_s >= 0.0 { format!("{:.1} s late", m.late_s) } else { format!("{:.1} s early", -m.late_s) };
         let caveat = shot.unsure.as_ref().map_or(String::new(), |u| format!("; this shot's miss is not reliable ({u})"));
@@ -601,6 +824,18 @@ impl ShotLog {
             map.size_m() / impact.scale
         );
     }
+}
+
+/// Where a cluster shell's bomblets showed (normalised map coordinates) and that centre's miss
+/// from the prediction, once they showed.
+fn swarm_centre(shot: &Shot, size_m: f64) -> Option<((f64, f64), Miss)> {
+    let (s, p, g, (_, azimuth)) = (shot.swarm_seen()?, shot.predicted?, shot.gun?, shot.reading?);
+    let (fx, fy) = (azimuth.to_radians().sin(), -azimuth.to_radians().cos());
+    let (along, across) = (p.distance_m + s.along_m, s.across_m);
+    let map = (g.map.0 + (along * fx - across * fy) / size_m, g.map.1 + (along * fy + across * fx) / size_m);
+    let distance_m = along.hypot(across);
+    let bearing = (azimuth + across.atan2(along).to_degrees() + 360.0) % 360.0;
+    Some((map, Miss { along_m: s.along_m, across_m: s.across_m, distance_m, azimuth: bearing, late_s: s.first_s }))
 }
 
 /// The shot an X no prediction explains most likely is: fired before it landed (within
@@ -643,13 +878,13 @@ mod tests {
     fn a_miss_splits_along_and_across_the_line_of_fire() {
         let size = 1000.0;
         let gun = (0.2, 0.5);
-        let p = Prediction { map: (0.7, 0.5), distance_m: 500.0, time_s: 3.0 };
+        let p = Prediction { map: (0.7, 0.5), distance_m: 500.0, time_s: 3.0, half_width_m: None };
         let m = miss(gun, 90.0, &p, (0.74, 0.51), size, 10_300.0, 10_000.0);
         assert!((m.along_m - 40.0).abs() < 0.2, "{m:?}");
         assert!((m.across_m - 10.0).abs() < 0.2, "{m:?}");
         assert!((m.late_s - 0.3).abs() < 1e-9);
         // North (0°), the X left of the line: across negative.
-        let p = Prediction { map: (0.2, 0.3), distance_m: 200.0, time_s: 2.0 };
+        let p = Prediction { map: (0.2, 0.3), distance_m: 200.0, time_s: 2.0, half_width_m: None };
         let m = miss(gun, 0.0, &p, (0.19, 0.3), size, 0.0, 0.0);
         assert!((m.across_m + 10.0).abs() < 0.1 && m.along_m.abs() < 0.5, "{m:?}");
     }
@@ -677,12 +912,17 @@ mod tests {
             shell: None,
             weapon: None,
             charge: None,
+            shell_source: None,
+            charge_by_hand: false,
+            path: ShotPath::default(),
             backfilled: false,
             salvo,
             gun: None,
-            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4 }),
+            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4, half_width_m: None }),
             impact: None,
             far: None,
+            swarm: None,
+            id: 0,
             context: ShotContext::default(),
             done: false,
         };
@@ -711,13 +951,18 @@ mod tests {
             shell: None,
             weapon: None,
             charge: None,
+            shell_source: None,
+            charge_by_hand: false,
+            path: ShotPath::default(),
             backfilled: false,
             salvo: false,
             gun: Some(gun),
             // 2700 m east of the gun, landing after 7.4 s.
-            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4 }),
+            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4, half_width_m: None }),
             impact: None,
             far: None,
+            swarm: None,
+            id: 0,
             context: ShotContext::default(),
             done: false,
         };

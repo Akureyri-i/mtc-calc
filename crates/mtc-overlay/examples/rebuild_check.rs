@@ -32,6 +32,7 @@ fn show(overlay: &Overlay, k: i32) {
         charge: None,
         gun_set: false,
         notice: None,
+        alert: None,
         precision: None,
         compact: false,
         locked: true,
@@ -40,6 +41,7 @@ fn show(overlay: &Overlay, k: i32) {
         menu: None,
         shell_kind: None,
         charge_menu: None,
+        arc_auto: None,
     }));
     overlay.show_aim(Some(AimStrip {
         right: OFF + 400,

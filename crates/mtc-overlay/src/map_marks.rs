@@ -105,9 +105,25 @@ pub struct Blast {
     pub kill_px: f32,
     /// Damage reach in metres, written when the circle hides under the diamond.
     pub reach_m: f32,
-    /// Area a cluster shell's submunitions cover (radius).
-    pub spread_px: Option<f32>,
+    /// A cluster shell's bomblets: how far to either side of the line of fire they come down
+    /// (drawn instead of the blast; how far along it they go is not known).
+    pub spread: Option<Spread>,
 }
+
+/// A cluster shell's bomblets' lateral reach at the map's scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spread {
+    /// To either side of the line of fire (screen px, and m for its label).
+    pub half_px: f32,
+    pub half_m: f32,
+    /// The line of fire on screen (unit vector, gun to target).
+    pub dir: (f32, f32),
+}
+
+/// A cluster shell's lateral reach is drawn as a rail each side, this many times the half-width
+/// long each way along the line of fire (at least `SPREAD_RAIL_MIN_PX`), fading out at its ends.
+const SPREAD_RAIL_SHARE: f32 = 1.25;
+const SPREAD_RAIL_MIN_PX: f32 = 16.0;
 
 /// The charges' colours, Low to High: muted (saturation 0.39-0.58; the game keeps saturated
 /// colour for meaning — teams, markers, selection), at least 5:1 on the label plate, and apart
@@ -258,7 +274,9 @@ impl MapMarks {
         if let Some(b) = m.blast.as_mut() {
             b.reach_px /= k;
             b.kill_px /= k;
-            b.spread_px = b.spread_px.map(|s| s / k);
+            if let Some(sp) = b.spread.as_mut() {
+                sp.half_px /= k;
+            }
         }
         if let Some(p) = m.planning.as_mut() {
             if p.gun != NO_GUN {
@@ -670,6 +688,8 @@ const PLATE: (u8, u8, u8, f32) = (24, 30, 34, 0.89);
 const TAG_H: f32 = 24.0;
 const TAG_LINE: f32 = 18.0;
 const TAG_PAD: f32 = 7.0;
+/// An arc's icon with the space after it, before its name in the hover card (px).
+const HOVER_ARC_W: f32 = 26.0;
 const TAG_GAP: f32 = 8.0;
 
 fn diamond(cx: f32, cy: f32, half: f32) -> [(f32, f32); 4] {
@@ -952,12 +972,27 @@ impl MapWindow {
         if let (Some(blast), Some(m)) = (marks.blast, marks.marks.iter().find(|m| m.selected)) {
             let (cx, cy) = (m.x - ox + if m.objective { 0.0 } else { centre.0 }, m.y - oy + if m.objective { 0.0 } else { centre.1 });
             s.push_clip(D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 });
-            s.circle(cx, cy, blast.reach_px, rgba(232, 62, 50, 0.10));
-            s.ring(cx, cy, blast.reach_px, rgba(232, 62, 50, 0.55), 1.0);
-            s.circle(cx, cy, blast.kill_px, rgba(232, 62, 50, 0.20));
-            s.ring(cx, cy, blast.kill_px, rgba(232, 62, 50, 0.75), 1.0);
-            if let Some(spread) = blast.spread_px {
-                s.dashed_ring(cx, cy, spread, amber, 1.5, 32);
+            match blast.spread {
+                // A cluster shell: its bomblets' lateral reach, a rail each side of the line of
+                // fire, with the full width beside the right-hand one.
+                Some(sp) => {
+                    let (dx, dy) = sp.dir;
+                    let (rx, ry) = (-dy, dx);
+                    let len = (sp.half_px * SPREAD_RAIL_SHARE).max(SPREAD_RAIL_MIN_PX);
+                    let mids = [-1.0f32, 1.0].map(|k| (cx + k * rx * sp.half_px, cy + k * ry * sp.half_px));
+                    for (mx, my) in mids {
+                        s.rail((mx - dx * len, my - dy * len), (mx + dx * len, my + dy * len), amber, 2.0, outline)?;
+                    }
+                    let (lx, ly) = if mids[0].0 > mids[1].0 { mids[0] } else { mids[1] };
+                    let text = format!("{:.0} m", sp.half_m * 2.0);
+                    s.outlined_text(&text, &self.small, D2D_RECT_F { left: lx + 6.0, top: ly - 8.0, right: lx + 90.0, bottom: ly + 8.0 }, amber, outline);
+                }
+                None => {
+                    s.circle(cx, cy, blast.reach_px, rgba(232, 62, 50, 0.10));
+                    s.ring(cx, cy, blast.reach_px, rgba(232, 62, 50, 0.55), 1.0);
+                    s.circle(cx, cy, blast.kill_px, rgba(232, 62, 50, 0.20));
+                    s.ring(cx, cy, blast.kill_px, rgba(232, 62, 50, 0.75), 1.0);
+                }
             }
             s.pop_clip();
         }
@@ -995,7 +1030,7 @@ impl MapWindow {
                 s.outlined_text(&text, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py - LABEL_BOTTOM - 3.0, right: px + 200.0, bottom: py - LABEL_TOP + 3.0 }, if coarse { amber } else { white }, outline);
             }
             // The blast circle hides under the diamonds: its size in words, a line lower.
-            if let Some(blast) = marks.blast.filter(|b| marks.planning.is_none() && m.selected && b.spread_px.is_none() && b.reach_px < selected_half + STROKE) {
+            if let Some(blast) = marks.blast.filter(|b| marks.planning.is_none() && m.selected && b.spread.is_none() && b.reach_px < selected_half + STROKE) {
                 let line = 15.0;
                 let text = crate::lang::tf("marks.blast", &[&format!("{:.1}", blast.reach_m)]);
                 s.outlined_text(&text, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py - LABEL_BOTTOM - 3.0 + line, right: px + 200.0, bottom: py - LABEL_TOP + 3.0 + line }, white, outline);
@@ -1237,18 +1272,23 @@ impl MapWindow {
             s.ring(cx, cy, radius, rgba(0, 0, 0, 0.45), 4.5);
             s.ring(cx, cy, radius, white, 1.5);
             let caption = rgba(201, 208, 211, 1.0);
-            let color = hover.charge.as_ref().map_or(dim, |(_, c)| charge_color(Some(*c)));
-            let charge_text = hover.charge.as_ref().map_or(crate::lang::t("common.out_of_range").to_owned(), |(n, _)| n.clone());
-            // The arc in use carries the charge's colour, as the small label's flight time did.
+            // The charge as its bags only (drawn below), its name out: beside the arcs' LOW and
+            // HIGH a charge's Low or High reads as an arc. Out of range: said in words.
+            let charge_text = if hover.charge.is_some() { String::new() } else { crate::lang::t("common.out_of_range").to_owned() };
+            // Each arc after its icon (drawn below); the one in use white, its flight time in the
+            // charge's colour as on the small label (the time depends on the charge; the arcs have
+            // no colour of their own), the other arc dimmer.
+            let time_colour = hover.charge.as_ref().map_or(white, |(_, c)| charge_color(Some(*c)));
             let arc_row = |name: &str, arc: Option<(f32, f32)>, used: bool| -> [(String, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F); 3] {
+                let (name_colour, value, time) = if used { (caption, white, time_colour) } else { (dim, dim, dim) };
                 [
-                    (name.to_owned(), caption),
-                    (arc.map_or("—".to_owned(), |a| format!("{:.2}°", a.0)), white),
-                    (arc.map_or(String::new(), |a| format!("{:.1} s", a.1)), if used && arc.is_some() { color } else { white }),
+                    (name.to_owned(), name_colour),
+                    (arc.map_or("—".to_owned(), |a| format!("{:.2}°", a.0)), value),
+                    (arc.map_or(String::new(), |a| format!("{:.1} s", a.1)), time),
                 ]
             };
             let mut rows: Vec<[(String, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F); 3]> = vec![
-                [(hover.label.clone(), white), (charge_text, color), (format!("{:.1} km", hover.distance_m / 1000.0), white)],
+                [(hover.label.clone(), white), (charge_text, dim), (format!("{:.1} km", hover.distance_m / 1000.0), white)],
                 arc_row(crate::lang::t("common.low"), hover.low, !hover.high_chosen),
                 arc_row(crate::lang::t("common.high"), hover.high, hover.high_chosen),
             ];
@@ -1268,7 +1308,13 @@ impl MapWindow {
             let mut widths = [0.0f32; 3];
             for (i, row) in rows.iter().enumerate().take(3) {
                 for (j, (text, _)) in row.iter().enumerate() {
-                    widths[j] = widths[j].max(s.text_width(text, if i == 0 { &self.tag_first.0 } else { &self.tag.0 })?);
+                    // The arcs' names come after their icons; the charge's bags take a name's room.
+                    let extra = match (i, j) {
+                        (1 | 2, 0) => HOVER_ARC_W,
+                        (0, 1) if hover.charge.is_some() => 22.0,
+                        _ => 0.0,
+                    };
+                    widths[j] = widths[j].max(s.text_width(text, if i == 0 { &self.tag_first.0 } else { &self.tag.0 })? + extra);
                 }
             }
             let col1 = widths[0].max(42.0) + 10.0;
@@ -1301,7 +1347,15 @@ impl MapWindow {
             for (i, row) in rows.iter().enumerate() {
                 let rcy = sy + 8.0 + 12.0 + 24.0 * i as f32;
                 let first = if i == 0 { &self.tag_first } else { &self.tag };
-                s.text_on_caps(&row[0].0, &first.0, &first.1, sx + TAG_PAD + 3.0, sx + pw, rcy, row[0].1);
+                let mut name_x = sx + TAG_PAD + 3.0;
+                if i == 1 || i == 2 {
+                    s.arc_glyph(name_x, rcy + 4.5, 20.0, 10.0, i == 2, row[0].1, 1.8)?;
+                    name_x += HOVER_ARC_W;
+                }
+                if let (0, Some((_, index))) = (i, &hover.charge) {
+                    s.charge_bags(sx + TAG_PAD + 3.0 + col1, rcy, index + 1, charge_color(Some(*index)));
+                }
+                s.text_on_caps(&row[0].0, &first.0, &first.1, name_x, sx + pw, rcy, row[0].1);
                 s.text_on_caps(&row[1].0, &first.0, &first.1, sx + TAG_PAD + 3.0 + col1, sx + pw, rcy, row[1].1);
                 s.text_on_caps(&row[2].0, &self.tag_right.0, &self.tag_right.1, sx, sx + pw - TAG_PAD - 3.0, rcy, row[2].1);
             }

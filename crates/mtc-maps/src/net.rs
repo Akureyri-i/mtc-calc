@@ -41,8 +41,13 @@ pub struct DownloadSummary {
     pub not_connected: u32,
     pub stalled: u32,
     pub other: u32,
-    /// Reads that waited `STALL` or longer and went on.
+    /// Reads that waited `STALL` or longer and went on, and of them those that waited under 10 s,
+    /// 10–20 s and 20 s up to `READ_TIMEOUT`.
     pub stalls: u32,
+    pub stall_waits: [u32; 3],
+    /// Bytes of downloads that failed part way (fetched again from the start: the map service
+    /// sends whole files only, a byte range is answered with all of it).
+    pub lost_bytes: u64,
     /// Bytes of the files that arrived whole, and the seconds they took.
     pub bytes: u64,
     pub seconds: f64,
@@ -59,6 +64,8 @@ static SUMMARY: Mutex<DownloadSummary> = Mutex::new(DownloadSummary {
     stalled: 0,
     other: 0,
     stalls: 0,
+    stall_waits: [0; 3],
+    lost_bytes: 0,
     bytes: 0,
     seconds: 0.0,
     via_proxy: 0,
@@ -217,9 +224,19 @@ fn fetch_body(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
     let mut chunk = vec![0u8; 64 << 10];
     loop {
         let waited = Instant::now();
-        let n = reader.read(&mut chunk).map_err(|e| if timed_out(&e) { Failure::Stalled(e.to_string()) } else { Failure::Other(e.to_string()) })?;
-        if waited.elapsed() >= STALL {
-            summary().stalls += 1;
+        let read = reader.read(&mut chunk);
+        let wait = waited.elapsed();
+        let n = match read {
+            Ok(n) => n,
+            Err(e) => {
+                summary().lost_bytes += bytes.len() as u64;
+                return Err(if timed_out(&e) { Failure::Stalled(e.to_string()) } else { Failure::Other(e.to_string()) });
+            }
+        };
+        if wait >= STALL {
+            let mut s = summary();
+            s.stalls += 1;
+            s.stall_waits[if wait < Duration::from_secs(10) { 0 } else if wait < Duration::from_secs(20) { 1 } else { 2 }] += 1;
         }
         if n == 0 {
             break;
@@ -229,6 +246,7 @@ fn fetch_body(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
     if let Some(n) = expected
         && n != bytes.len()
     {
+        summary().lost_bytes += bytes.len() as u64;
         return Err(Failure::Other(format!("cut short: {} of {n} bytes", bytes.len())));
     }
     Ok(bytes)

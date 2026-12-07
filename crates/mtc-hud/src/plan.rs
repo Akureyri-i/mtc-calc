@@ -1,9 +1,9 @@
 //! The V1 plan panel's contents, from the fire control, the map and the loading
 //! pipelines: live, and in replays that render it.
 
-use mtc_overlay::{PanelLoad, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, TerrainNote};
+use mtc_overlay::{ObstacleKind, PanelLoad, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, ProfileObstacle, TerrainNote};
 
-use crate::fire::FireControl;
+use crate::fire::{FireControl, Kind};
 use crate::loading::LoadingPipeline;
 use crate::maps::MapPipeline;
 use crate::marks;
@@ -114,10 +114,16 @@ pub fn plan_state(at: (i32, i32), sources: &PlanSources) -> PlanState {
             azimuth: s.azimuth,
             precision: if a.objective { None } else { precision(&a.label) },
             blast_m: shell.and_then(|p| p.shell.explosive.as_ref()).map(|e| (e.radius as f32, e.kill_radius as f32)),
+            width_m: shell.filter(|p| p.shell.cluster.is_some()).zip(plan).and_then(|(p, pc)| {
+                let launch = mtc_ammo::launch_point(&p.weapon).0;
+                let diameter = mtc_ballistics::submunition_blast_diameter(&p.shell.projectile(), pc.arc.elevation, s.height_m - launch.height_m);
+                diameter.is_finite().then(|| mtc_ballistics::studs_to_meters(diameter) as f32)
+            }),
             low: arc(plan.and_then(|p| p.low), plan.and_then(|p| p.low_blocked), plan.and_then(|p| p.low_hint)),
             high: arc(plan.and_then(|p| p.high), plan.and_then(|p| p.high_blocked), plan.and_then(|p| p.high_hint)),
             high_chosen: high,
             auto: plan.is_none_or(|p| p.auto),
+            arc_switch: true,
             charges,
             terrain: plan.zip(fire.terrain().filter(|t| t.label == a.label)).map(|(p, t)| terrain(&p, s.stopped, t)),
         }
@@ -216,10 +222,25 @@ fn terrain(plan: &crate::fire::PlanCharge, stopped: Option<crate::fire::PlanChar
         distance_m: t.distance_m as f32,
         target_m: t.target_m as f32,
         ground: t.ground.iter().copied().map(pair).collect(),
+        obstacles: t
+            .obstacles
+            .iter()
+            .map(|o| ProfileObstacle {
+                kind: match o.kind {
+                    Kind::Tree => ObstacleKind::Tree,
+                    Kind::House => ObstacleKind::House,
+                    Kind::Other => ObstacleKind::Other,
+                },
+                from_m: o.from_m as f32,
+                to_m: o.to_m as f32,
+                top_m: o.top_m as f32,
+            })
+            .chain(t.water.iter().map(|w| ProfileObstacle { kind: ObstacleKind::Water, from_m: w.from_m as f32, to_m: w.to_m as f32, top_m: w.surface_m as f32 }))
+            .collect(),
         arcs: t
             .arcs
             .iter()
-            .map(|a| ProfileArc { points: a.points.iter().copied().map(pair).collect(), high: a.high, charge: a.charge.map(charge_index), used: a.used, stopped: a.stopped.map(pair) })
+            .map(|a| ProfileArc { points: a.points.iter().copied().map(pair).collect(), high: a.high, charge: a.charge.map(charge_index), used: a.used, stopped: a.stopped.map(pair), hint: a.hint })
             .collect(),
         skims: t.skims.map(pair),
         note,

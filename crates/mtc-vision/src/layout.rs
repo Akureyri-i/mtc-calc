@@ -215,6 +215,37 @@ impl UiLayout {
         let s = self.hud_scale();
         TextScale { label: ((lx / s) as f32, (ly / s) as f32), digits: ((digits / s) as f32, (digits / s) as f32) }
     }
+
+    /// The readout's drop shadow offsets for the reader to try, nearest first, in the reference
+    /// geometry the bottom group is mapped to. The game offsets the shadow by 2 px times the HUD
+    /// scale and each text line lands on whole pixels on its own, so a line's shadow sits the whole
+    /// pixel below or above that on each axis (measured at nine configurations, 100–150 %); the
+    /// unrounded offset last, for lines the mapping's resampling leaves between the two.
+    pub fn readout_shadow(&self) -> Vec<(f32, f32)> {
+        if self.is_reference() {
+            return vec![(2.0, 2.0)];
+        }
+        let s = self.hud_scale();
+        let exact = 2.0 * s;
+        let mut whole = vec![exact.floor().max(1.0), exact.ceil().max(1.0)];
+        whole.dedup();
+        whole.sort_by(|a, b| (a - exact).abs().total_cmp(&(b - exact).abs()));
+        let view = |px: f64| (px / s) as f32;
+        let mut out: Vec<(f32, f32)> = whole.iter().map(|&w| (view(w), view(w))).collect();
+        for &x in &whole {
+            for &y in &whole {
+                if x != y {
+                    out.push((view(x), view(y)));
+                }
+            }
+        }
+        let digits = self.readout_text().digits;
+        let unrounded = (2.0 * digits.0, 2.0 * digits.1);
+        if !out.contains(&unrounded) {
+            out.push(unrounded);
+        }
+        out
+    }
 }
 
 /// The minimap's and the full map's containers as found on screen (`crate::locate`): (left, top,
@@ -263,6 +294,12 @@ impl Placement {
 
     pub fn new(origin: (i32, i32), layout: UiLayout) -> Self {
         Self { origin, layout, located: Located::NONE, bottom_shift: (0, 0) }
+    }
+
+    /// This placement with the bottom group's part read through it moved `shift` (reference
+    /// geometry) off its rule: the readout and the weapon box with its group are found apart.
+    pub fn bottom_moved(&self, shift: (i32, i32)) -> Self {
+        Self { bottom_shift: shift, ..*self }
     }
 
     /// A map view's container in the client (left, top, side): as found on screen, else by rule.
@@ -631,6 +668,19 @@ mod tests {
         assert!(l.bottom().is_identity());
         assert!((l.hud_scale() - 1.0).abs() < 1e-4);
         assert_eq!(l.readout_text(), TextScale::REFERENCE);
+    }
+
+    #[test]
+    fn readout_shadow_offsets_follow_the_hud_scale() {
+        // 100 %, 1920x1080: the shadow 1 px right and down, then 2 px, then the mixes, then the
+        // unrounded offset.
+        let l = UiLayout { width: 1920, height: 1080, dpi: 96 };
+        let s = l.hud_scale() as f32;
+        let offsets = l.readout_shadow();
+        assert!((offsets[0].0 - 1.0 / s).abs() < 1e-4 && (offsets[0].1 - 1.0 / s).abs() < 1e-4);
+        assert!((offsets[1].0 - 2.0 / s).abs() < 1e-4);
+        assert_eq!(offsets.len(), 5);
+        assert_eq!(UiLayout::REFERENCE.readout_shadow(), vec![(2.0, 2.0)]);
     }
 
     #[test]

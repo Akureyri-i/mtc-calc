@@ -31,14 +31,15 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_TRAILING, IDWriteTextFormat,
 };
 
-use crate::lang::{t, tf};
+use crate::lang::t;
 use crate::render::{Graphics, Surface, rgba};
 use crate::window;
 
 /// Window width and largest height in physical pixels.
 pub const WIDTH: i32 = 336;
-/// Tall enough for the full card with the shell list open (eight rows).
-const MAX_HEIGHT: i32 = 560;
+/// Tall enough for the full card with the shell list open (eight rows) and the administrator
+/// notice above it.
+const MAX_HEIGHT: i32 = 560 + ADMIN_H as i32 + SWITCH_H as i32;
 /// The surface is made for scales up to this; the window shows the scaled card.
 const MAX_SCALE: f32 = 1.6;
 const SURFACE: (u32, u32) = ((WIDTH as f32 * MAX_SCALE) as u32, (MAX_HEIGHT as f32 * MAX_SCALE) as u32);
@@ -55,8 +56,21 @@ const LABEL_LEFT: f32 = PAD + 42.0;
 /// The gun button's width, at the right of the header.
 const GUN_W: f32 = 106.0;
 const HEADER_H: f32 = 34.0;
+/// The administrator notice: what is wrong on one line, what to do on the next.
+/// The alert above the header: its title row, and a row per line of what to do.
+const ALERT_TITLE_H: f32 = 27.0;
+const ALERT_LINE_H: f32 = 17.0;
+const ALERT_PAD: f32 = 6.0;
+/// At most this many lines of what to do.
+const ALERT_LINES: usize = 2;
+const ADMIN_H: f32 = ALERT_TITLE_H + ALERT_LINES as f32 * ALERT_LINE_H + ALERT_PAD;
+const SWITCH_H: f32 = 28.0;
 const CELL_H: f32 = 36.0;
 const ROW_H: f32 = 30.0;
+/// A charge's bags with the space after them, and where an arc cell's angle starts after its icon
+/// (px).
+const BAGS_W: f32 = 28.0;
+const ARC_TEXT: f32 = 33.0;
 /// The shell list's left edge: under the SHELL row's value.
 const MENU_LEFT: f32 = PAD + 68.0;
 
@@ -103,6 +117,12 @@ pub enum MenuPick {
     More(usize),
     /// Back a page (drawn with a "‹"): the guns from this one on, or the shells (`None`).
     Back(Option<usize>),
+}
+
+/// A charge's colour (`CHARGE_COLORS`).
+fn charge_colour(index: u8) -> D2D1_COLOR_F {
+    let (r, g, b) = crate::map_marks::CHARGE_COLORS[usize::from(index.min(2))];
+    rgba(r, g, b, 1.0)
 }
 
 /// A list row's text: a page back with a "‹" before it, the next page with a "›" after.
@@ -162,13 +182,18 @@ pub struct PanelState {
     /// Its data `type` ("TIME FUZE"): the game's icon before the name.
     pub shell_kind: Option<String>,
     pub load: PanelLoad,
-    /// The charge of the current shell ("Low"), when it has charges.
-    pub charge: Option<String>,
-    /// Recommended charge ("High"), when the shell has charges.
-    pub recommended: Option<String>,
+    /// The charge of the current shell ("Low") and its colour index (`CHARGE_COLORS`, the bags
+    /// filled less one), when it has charges.
+    pub charge: Option<(String, u8)>,
+    /// Recommended charge ("High") and its index, when the shell has charges.
+    pub recommended: Option<(String, u8)>,
     pub gun_set: bool,
     /// Shown in place of the arcs when there is something to fix.
     pub notice: Option<String>,
+    /// Something in the way, above the header: what it is in amber, what to do in white (Roblox
+    /// runs as administrator and keys and clicks do not reach the calculator; the map data did not
+    /// download). Not in the scoped line.
+    pub alert: Option<PanelAlert>,
     /// The selected marker's location precision (m) and whether it is too coarse.
     pub precision: Option<(f32, bool)>,
     /// Scoped: one line with the selected target, its distance and the charge.
@@ -183,6 +208,16 @@ pub struct PanelState {
     pub menu: Option<PanelMenu>,
     /// The charge list behind the CHARGE row (`None`: no shell with charges).
     pub charge_menu: Option<PanelMenu>,
+    /// The selected target's arc is picked automatically (`Some(true)`) or is the one the player
+    /// clicked (`Some(false)`): a switch over the arcs. `None`: no switch.
+    pub arc_auto: Option<bool>,
+}
+
+/// A problem shown above the panel's header (`PanelState::alert`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelAlert {
+    pub title: String,
+    pub fix: String,
 }
 
 /// The diagnostics buttons in the settings window.
@@ -218,6 +253,8 @@ pub enum PanelAction {
     UpdateGun,
     /// Aim with the high arc (`true`) or the low arc.
     Arc(bool),
+    /// Go back to the automatic arc for the selected target.
+    ArcAuto,
     /// Lock (`true`) or unlock the card's position.
     Lock(bool),
     /// The card was dropped with its bottom-right corner here (screen px).
@@ -238,6 +275,10 @@ pub enum PanelAction {
     ChargeMenu(bool),
     /// A row of the shell list.
     Pick(MenuPick),
+    /// The status card's cross: this problem (`StatusCard::kind`) not shown again this run.
+    Dismiss(String),
+    /// Open (`true`) or close the checklist window.
+    Checklist(bool),
 }
 
 /// A press on the card: where (window px and screen px) and where the card was then.
@@ -537,6 +578,27 @@ impl PanelWindow {
         self.hover.is_some_and(|p| inside(r, p))
     }
 
+    /// A charge right-aligned at `right` on `cy`: its bags and its name in its colour, after "Use"
+    /// in amber when it is the advice.
+    fn charge_right(&self, advice: bool, name: &str, index: u8, right: f32, cy: f32, format: &IDWriteTextFormat) -> windows::core::Result<()> {
+        let p = palette();
+        let s = &self.surface;
+        let colour = charge_colour(index);
+        let name_w = s.text_width(name, format)?;
+        let bags_x = right - name_w - BAGS_W;
+        // A box exactly the measured width can trim the text by rounding.
+        s.flat_text(name, format, rect(bags_x + BAGS_W - 6.0, cy - ROW_H / 2.0, right, cy + ROW_H / 2.0), colour);
+        s.charge_bags(bags_x, cy, index + 1, colour);
+        if advice {
+            // "Use {0}": the words around the charge in amber, the charge itself as above.
+            let template = t("panel.use");
+            let before = template.split("{0}").next().unwrap_or("").trim_end();
+            let before_w = s.text_width(before, format)?;
+            s.flat_text(before, format, rect(bags_x - 6.0 - before_w - 2.0, cy - ROW_H / 2.0, bags_x - 6.0, cy + ROW_H / 2.0), p.amber);
+        }
+        Ok(())
+    }
+
     /// An open list from `y` down: a framed drop-down under the value column, a darker box of
     /// rows; the y under it and its rows' clickable areas. The row in use is tinted and framed
     /// amber, the icons keep their own colours.
@@ -548,7 +610,11 @@ impl PanelWindow {
         let mut hits = Vec::new();
         s.fill_rect(rect(left, top + 4.0, right, top + ROW_H * menu.items.len() as f32), rgba(10, 13, 15, 0.55));
         // Names line up after the icon column when any row has an icon.
-        let iconned = menu.items.iter().any(|i| i.kind.as_deref().and_then(crate::shell_icons::for_kind).is_some());
+        let bags = |item: &MenuItem| match item.pick {
+            MenuPick::Charge(Some(index)) => Some(index),
+            _ => None,
+        };
+        let iconned = menu.items.iter().any(|i| i.kind.as_deref().and_then(crate::shell_icons::for_kind).is_some() || bags(i).is_some());
         for (i, item) in menu.items.iter().enumerate() {
             let r = rect(left, y + if i == 0 { 4.0 } else { 0.0 }, right, y + ROW_H);
             if item.current {
@@ -561,6 +627,9 @@ impl PanelWindow {
             let text_left = if iconned { left + 36.0 } else { left + 8.0 };
             if let Some(icon) = item.kind.as_deref().and_then(crate::shell_icons::for_kind) {
                 s.image(icon, crate::shell_icons::SIDE, rect(left + 6.0, y + 3.0, left + 30.0, y + 27.0))?;
+            }
+            if let Some(index) = bags(item) {
+                s.charge_bags(left + 7.0, y + ROW_H / 2.0, index + 1, charge_colour(index));
             }
             s.flat_text(&menu_label(item), &self.value, rect(text_left, y + 1.0, right - 90.0, y + ROW_H + 1.0), p.white);
             if let Some(d) = &item.detail {
@@ -592,12 +661,12 @@ impl PanelWindow {
         } else if let Some(sol) = &state.solution {
             s.flat_text(&format!("{:.0} m", sol.distance_m), &self.value, rect(x, 0.0, x + 100.0, h), p.white);
             let charge = match (&state.charge, &state.recommended) {
-                (now, Some(best)) if now.as_ref() != Some(best) => Some((tf("panel.use", &[&best]), p.amber)),
-                (Some(now), _) => Some((now.clone(), p.white)),
+                (now, Some(best)) if now.as_ref() != Some(best) => Some((true, best)),
+                (Some(now), _) => Some((false, now)),
                 (None, _) => None,
             };
-            if let Some((text, color)) = charge {
-                s.flat_text(&text, &self.value_right, rect(w - PAD - 150.0, 0.0, w - PAD, h), color);
+            if let Some((advice, (name, index))) = charge {
+                self.charge_right(advice, name, *index, w - PAD, h / 2.0, &self.value_right)?;
             }
         } else if state.selected.is_none() {
             s.flat_text(t("panel.no_target"), &self.label, rect(x, 0.0, w - PAD, h), p.dim);
@@ -623,23 +692,41 @@ impl PanelWindow {
         s.fill_rect(rect(0.0, 0.0, w, h), rgba(10, 13, 15, 0.60));
         let line = |y: f32| s.fill_rect(rect(0.0, y, w, y + 1.0), p.line);
 
+        // Something in the way: on top, the rest of the card where it was.
+        let top = match &state.alert {
+            Some(alert) => {
+                let lines = crate::status::wrap(s, &alert.fix, &self.caption, w - 2.0 * PAD)?;
+                let lines = &lines[..lines.len().min(ALERT_LINES)];
+                s.flat_text(&alert.title, &self.label, rect(PAD, 4.0, w - PAD, 28.0), p.amber);
+                let mut y = ALERT_TITLE_H;
+                for l in lines {
+                    s.flat_text(l, &self.caption, rect(PAD, y, w - PAD, y + ALERT_LINE_H), p.white);
+                    y += ALERT_LINE_H;
+                }
+                let h = y + ALERT_PAD;
+                line(h);
+                h
+            }
+            None => 0.0,
+        };
+
         // Header: the padlock, the label and the gun button.
-        let lock = rect(0.0, 0.0, GEAR_LEFT - 2.0, HEADER_H);
+        let lock = rect(0.0, top, GEAR_LEFT - 2.0, top + HEADER_H);
         let lock_color = if !state.locked { p.amber } else if self.hovered(&lock) { p.white } else { p.grey };
-        padlock(s, LOCK_LEFT, (HEADER_H - 15.0) / 2.0, state.locked, lock_color)?;
+        padlock(s, LOCK_LEFT, top + (HEADER_H - 15.0) / 2.0, state.locked, lock_color)?;
         self.hits.push((lock, PanelAction::Lock(!state.locked)));
-        let gear = rect(GEAR_LEFT - 2.0, 0.0, LABEL_LEFT - 6.0, HEADER_H);
+        let gear = rect(GEAR_LEFT - 2.0, top, LABEL_LEFT - 6.0, top + HEADER_H);
         let gear_color = if state.settings_open { p.amber } else if self.hovered(&gear) { p.white } else { p.grey };
-        crate::settings::gear(s, GEAR_LEFT + 8.0, HEADER_H / 2.0, gear_color)?;
+        crate::settings::gear(s, GEAR_LEFT + 8.0, top + HEADER_H / 2.0, gear_color)?;
         self.hits.push((gear, PanelAction::Settings(!state.settings_open)));
-        s.flat_text(t("common.targets"), &self.label, rect(LABEL_LEFT, 0.0, 200.0, HEADER_H), p.grey);
+        s.flat_text(t("common.targets"), &self.label, rect(LABEL_LEFT, top, 200.0, top + HEADER_H), p.grey);
         // Too coarse a location: what to do, in the free space of the header; the
         // amber precision under it names the target.
         if let (Some((_, true)), Some(_)) = (state.precision, &state.selected) {
             let x = LABEL_LEFT + s.text_width(t("common.targets"), &self.label)? + 8.0;
-            s.flat_text(t("panel.zoom_in_v1"), &self.caption, rect(x, 0.0, w - PAD - GUN_W - 4.0, HEADER_H), p.amber);
+            s.flat_text(t("panel.zoom_in_v1"), &self.caption, rect(x, top, w - PAD - GUN_W - 4.0, top + HEADER_H), p.amber);
         }
-        let gun = rect(w - PAD - GUN_W, 6.0, w - PAD, HEADER_H - 6.0);
+        let gun = rect(w - PAD - GUN_W, top + 6.0, w - PAD, top + HEADER_H - 6.0);
         let gun_hover = self.hovered(&gun);
         if state.gun_set {
             if gun_hover {
@@ -652,7 +739,7 @@ impl PanelWindow {
             s.flat_text(t("common.set_gun"), &self.button, gun, p.ink);
         }
         self.hits.push((gun, PanelAction::UpdateGun));
-        let mut y = HEADER_H;
+        let mut y = top + HEADER_H;
         line(y);
 
         // Target cells: a row of markers, a row of objectives.
@@ -711,9 +798,15 @@ impl PanelWindow {
             s.flat_text(&format!("{:06.2}°", sol.azimuth), &self.value_right, rect(w - PAD - 110.0, value_y + 1.0, w - PAD, value_y + 28.0), p.white);
             y += 54.0;
             if state.notice.is_none() {
+                if let Some(auto) = state.arc_auto {
+                    line(y);
+                    let hits = self.arc_switch(auto, y, w)?;
+                    self.hits.extend(hits);
+                    y += SWITCH_H;
+                }
                 line(y);
                 // Two cells like the target cells: the chosen arc amber, the other one to click.
-                for (i, (name, arc)) in [(t("common.low"), sol.low), (t("common.high"), sol.high)].into_iter().enumerate() {
+                for (i, arc) in [sol.low, sol.high].into_iter().enumerate() {
                     let x = i as f32 * w / 2.0;
                     let cell = rect(x, y + 1.0, x + w / 2.0, y + ROW_H);
                     let chosen = arc.is_some_and(|a| a.active);
@@ -725,7 +818,9 @@ impl PanelWindow {
                     if i > 0 {
                         s.fill_rect(rect(x, y, x + 1.0, y + ROW_H), p.line);
                     }
-                    s.flat_text(name, &self.label, rect(x + PAD, y, x + PAD + 48.0, y + ROW_H), if chosen { p.ink } else { p.grey });
+                    // The arc as the plan panel's icon (flat or lobbed), not a word: LOW and HIGH
+                    // read as the charges' Low and High.
+                    s.arc_glyph(x + PAD + 1.0, y + ROW_H / 2.0 + 5.0, 22.0, 11.0, i == 1, if chosen { p.ink } else { p.grey }, 2.0)?;
                     match arc {
                         Some(a) => {
                             // Beyond the gun's reach: amber on the dark cell, dark red on the amber one.
@@ -735,12 +830,12 @@ impl PanelWindow {
                                 (false, true) => p.ink,
                                 (false, false) => p.white,
                             };
-                            s.flat_text(&format!("{:.2}°", a.elevation), &self.value, rect(x + PAD + 48.0, y, x + PAD + 110.0, y + ROW_H), angle_color);
+                            s.flat_text(&format!("{:.2}°", a.elevation), &self.value, rect(x + PAD + ARC_TEXT, y, x + PAD + 110.0, y + ROW_H), angle_color);
                             // Seconds written like the game's countdown ("17.1s").
                             s.flat_text(&format!("{:.1}s", a.time_of_flight), &self.label_right, rect(x + PAD + 100.0, y, x + w / 2.0 - PAD, y + ROW_H), if chosen { p.ink } else { p.white });
                             self.hits.push((cell, PanelAction::Arc(i == 1)));
                         }
-                        None => s.flat_text("—", &self.value, rect(x + PAD + 48.0, y, x + PAD + 110.0, y + ROW_H), p.dim),
+                        None => s.flat_text("—", &self.value, rect(x + PAD + ARC_TEXT, y, x + PAD + 110.0, y + ROW_H), p.dim),
                     }
                 }
                 y += ROW_H;
@@ -825,9 +920,12 @@ impl PanelWindow {
             s.flat_text(t("common.charge"), &self.label, rect(PAD, y, PAD + 76.0, y + ROW_H), p.grey);
             let mut caret_x = PAD + 76.0;
             match &state.charge {
-                Some(now) => {
-                    s.flat_text(now, &self.value, rect(PAD + 76.0, y, PAD + 170.0, y + ROW_H), p.white);
-                    caret_x += s.text_width(now, &self.value)?;
+                Some((now, index)) => {
+                    // The bags, then the name in the charge's colour, as everywhere a charge shows.
+                    let colour = charge_colour(*index);
+                    s.charge_bags(PAD + 76.0, y + ROW_H / 2.0, index + 1, colour);
+                    s.flat_text(now, &self.value, rect(PAD + 76.0 + BAGS_W, y, PAD + 200.0, y + ROW_H), colour);
+                    caret_x += BAGS_W + s.text_width(now, &self.value)?;
                 }
                 // A shell with charges whose loaded charge was not read.
                 None if state.charge_menu.is_some() && state.shell.is_some() => {
@@ -852,8 +950,8 @@ impl PanelWindow {
                 s.polygon(&caret, Some(if hovered || menu.open { p.white } else { p.grey }), None)?;
                 self.hits.push((charge_box, PanelAction::ChargeMenu(!menu.open)));
             }
-            if let Some(best) = state.recommended.as_ref().filter(|r| state.charge.as_ref() != Some(*r)) {
-                s.flat_text(&tf("panel.use", &[&best]), &self.value_right, rect(w - PAD - 150.0, y, w - PAD, y + ROW_H), p.amber);
+            if let Some((best, index)) = state.recommended.as_ref().filter(|r| state.charge.as_ref() != Some(*r)) {
+                self.charge_right(true, best, *index, w - PAD, y + ROW_H / 2.0, &self.value_right)?;
             }
             y += ROW_H;
         }
@@ -864,8 +962,52 @@ impl PanelWindow {
     }
 
     /// Height of the card for `state`, section by section as `draw` lays them out.
+    /// Automatic or the player's arc: a caption, then two segments at the right, the one in force
+    /// framed amber. Only AUTO is clicked (to go back); choosing the other arc makes it MANUAL.
+    fn arc_switch(&self, auto: bool, y: f32, w: f32) -> windows::core::Result<Vec<(D2D_RECT_F, PanelAction)>> {
+        let p = palette();
+        let s = &self.surface;
+        s.flat_text(t("panel.arc"), &self.caption, rect(PAD, y, 160.0, y + SWITCH_H), p.grey);
+        let segments = [(t("plan.auto"), true), (t("common.manual"), false)];
+        let mut widths = [0.0f32; 2];
+        for (i, (name, _)) in segments.iter().enumerate() {
+            widths[i] = s.text_width(name, &self.caption)? + 22.0;
+        }
+        let (top, bottom) = (y + 5.0, y + SWITCH_H - 5.0);
+        let mut x = w - PAD - widths.iter().sum::<f32>();
+        let mut hits = Vec::new();
+        for ((name, value), width) in segments.iter().zip(widths) {
+            let r = rect(x, top, x + width, bottom);
+            let on = *value == auto;
+            let clickable = !on && *value;
+            if on {
+                s.stroke_rect(rect(r.left + 0.75, r.top + 0.75, r.right - 0.75, r.bottom - 0.75), p.amber, 1.5);
+            } else {
+                if clickable && self.hovered(&r) {
+                    s.fill_rect(r, p.hover);
+                }
+                s.stroke_rect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), p.line, 1.0);
+            }
+            if clickable {
+                hits.push((r, PanelAction::ArcAuto));
+            }
+            let tw = s.text_width(name, &self.caption)?;
+            let color = if on { p.amber } else if clickable { p.grey } else { p.dim };
+            s.flat_text(name, &self.caption, rect(r.left + (width - tw) / 2.0, r.top, r.right, r.bottom), color);
+            x += width;
+        }
+        Ok(hits)
+    }
+
+    /// The alert's height above the header (0 without one).
+    fn alert_height(&self, state: &PanelState) -> f32 {
+        let Some(alert) = &state.alert else { return 0.0 };
+        let lines = crate::status::wrap(&self.surface, &alert.fix, &self.caption, WIDTH as f32 - 2.0 * PAD).map_or(1, |l| l.len().clamp(1, ALERT_LINES));
+        ALERT_TITLE_H + lines as f32 * ALERT_LINE_H + ALERT_PAD
+    }
+
     fn height(&self, state: &PanelState) -> i32 {
-        let mut h = HEADER_H;
+        let mut h = HEADER_H + self.alert_height(state);
         for objective in [false, true] {
             if state.targets.iter().any(|t| t.objective == objective) {
                 h += CELL_H;
@@ -874,7 +1016,7 @@ impl PanelWindow {
         if state.selected.is_some() && state.solution.is_some() {
             h += 54.0;
             if state.notice.is_none() {
-                h += ROW_H;
+                h += ROW_H + if state.arc_auto.is_some() { SWITCH_H } else { 0.0 };
             }
         } else if state.notice.is_none() && !state.targets.is_empty() {
             h += ROW_H;

@@ -33,6 +33,11 @@ pub struct HintRowSearch {
 }
 
 impl HintRowSearch {
+    /// Where the full map's hint row was found off its rule (px).
+    pub fn shift(&self) -> (i32, i32) {
+        self.shift
+    }
+
     /// Whether the band is to be read back and looked along on this frame.
     pub fn due(&self, now_ms: u64) -> bool {
         let since_scan = |ms: u64| self.last_scan.is_none_or(|t| now_ms.saturating_sub(t) >= ms);

@@ -40,7 +40,7 @@ fn arc(apex: f32, end: f32, charge: u8, used: bool, high: bool, ridge: f32) -> P
             break;
         }
     }
-    ProfileArc { points, high, charge: Some(charge), used, stopped }
+    ProfileArc { points, high, charge: Some(charge), used, stopped, hint: false }
 }
 
 fn composite(image: &mut RgbImage, layer: &mtc_overlay::Layer) {
@@ -63,6 +63,10 @@ fn composite(image: &mut RgbImage, layer: &mtc_overlay::Layer) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--zh`: the calculator's text in Chinese.
+    if args.iter().any(|a| a == "--zh") {
+        mtc_overlay::lang::set_language(mtc_overlay::lang::Language::Chinese);
+    }
     let mut image = RgbImage::load_png(Path::new(&args[0])).expect("frame");
     // Sample data from the panel's design mockup.
     let row = |label: &str, objective: bool, d: f64, charge: Option<(&str, u8)>, t: Option<f64>, precision: Option<(f32, bool)>| PlanRow {
@@ -109,11 +113,12 @@ fn main() {
             height_m: 18.4,
             azimuth: 194.47,
             precision: Some((6.4, true)),
-            blast_m: Some((49.7, 20.7)),
+            blast_m: Some((49.7, 20.7)), width_m: None,
             low: Some(PlanArc { elevation: 24.61, time_s: 14.2, beyond_reach: false, blocked_m: None, hint_m: None }),
             high: Some(PlanArc { elevation: 66.93, time_s: 33.8, beyond_reach: false, blocked_m: None, hint_m: None }),
             high_chosen: false,
             auto: true,
+            arc_switch: false,
             charges: vec![
                 boxed("Low", 0, (0.3, 2.4), None, true, false),
                 boxed("Medium", 1, (0.9, 3.6), Some(14.2), false, true),
@@ -144,8 +149,8 @@ fn main() {
     let end = d * 1.06;
     let line = |ridge: f32| -> Vec<(f32, f32)> { (0..=160).map(|i| end * i as f32 / 160.0).map(|x| (x, ground(x, ridge))).collect() };
     const RIDGE: f32 = 110.0;
-    let terrain = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(RIDGE), arcs, skims: None, note };
-    let open_ground = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(12.0), arcs, skims: None, note };
+    let terrain = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(RIDGE), obstacles: Vec::new(), arcs, skims: None, note };
+    let open_ground = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(12.0), obstacles: Vec::new(), arcs, skims: None, note };
     let with = |high_chosen: bool, auto: bool, low_blocked: Option<f32>, high_blocked: Option<f32>, terrain: PlanTerrain, open: bool| {
         let mut s = state.clone();
         let detail = s.detail.as_mut().expect("detail");
@@ -166,7 +171,7 @@ fn main() {
         ("other_arc", with(true, true, Some(low_at), None, terrain(vec![arc(1900.0, d, 1, true, true, RIDGE), low_stopped.clone()], TerrainNote::OtherArc { high: false, at_m: low_at, auto: true, hard: true }), true)),
         ("skims", {
             // A crest 95 m high: the low arc passes 1.3 m under it, within the barrel's height.
-            let skim = PlanTerrain { distance_m: d, target_m: 18.4, ground: line(95.0), arcs: vec![arc(400.0, d, 1, true, false, 95.0)], skims: Some((3250.0, ground(3250.0, 95.0))), note: TerrainNote::Skims { high: false, at_m: 3250.0 } };
+            let skim = PlanTerrain { distance_m: d, target_m: 18.4, ground: line(95.0), obstacles: Vec::new(), arcs: vec![arc(400.0, d, 1, true, false, 95.0)], skims: Some((3250.0, ground(3250.0, 95.0))), note: TerrainNote::Skims { high: false, at_m: 3250.0 } };
             with(false, true, None, None, skim, true)
         }),
         ("loaded_charge", {

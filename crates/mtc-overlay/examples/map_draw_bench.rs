@@ -30,7 +30,7 @@ fn main() {
         small: false,
         marks: (0..6).map(|i| mark(i, i == 2)).collect(),
         coarse_m: 2.0,
-        blast: Some(Blast { reach_px: 60.0, kill_px: 25.0, reach_m: 49.7, spread_px: None }),
+        blast: Some(Blast { reach_px: 60.0, kill_px: 25.0, reach_m: 49.7, spread: None }),
         planning: None,
         follow: None,
         pred: None,

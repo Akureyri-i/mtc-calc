@@ -329,6 +329,10 @@ pub struct ArtilleryWeapon {
     /// The turrets' vertical traverse (degrees, relative to the hull; the widest over all mounts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wiki_elevation: Option<(f64, f64)>,
+    /// The turrets' traverse speeds (degrees a second, horizontal and vertical; the fastest over
+    /// all mounts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_speed: Option<(f64, f64)>,
     /// The vehicles and placeables that carry it (the wiki's entity names), for picking a gun by
     /// hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,6 +386,7 @@ impl WeaponTable {
         }
         let mut flagged = BTreeMap::<String, bool>::new();
         let mut limits = BTreeMap::<String, (f64, f64)>::new();
+        let mut speeds = BTreeMap::<String, (f64, f64)>::new();
         let mut carriers = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
         for source in sources {
             let root: Value = serde_json::from_str(source).map_err(|e| e.to_string())?;
@@ -401,11 +406,19 @@ impl WeaponTable {
                         continue;
                     }
                     let vertical = &module["data"]["traverse"]["vertical"];
-                    let (Some(lo), Some(hi)) = (vertical["min"].as_f64(), vertical["max"].as_f64()) else { continue };
+                    let speed = &module["data"]["traverse"]["speed"];
+                    let range = vertical["min"].as_f64().zip(vertical["max"].as_f64());
+                    let rate = speed["horizontal"].as_f64().zip(speed["vertical"].as_f64());
                     for weapon in module["data"]["weapons"].as_array().into_iter().flatten() {
                         let Some(name) = weapon.as_str().and_then(|r| table.get(r)).and_then(weapon_name) else { continue };
-                        let range = limits.entry(name).or_insert((lo, hi));
-                        *range = (range.0.min(lo), range.1.max(hi));
+                        if let Some((lo, hi)) = range {
+                            let r = limits.entry(name.clone()).or_insert((lo, hi));
+                            *r = (r.0.min(lo), r.1.max(hi));
+                        }
+                        if let Some((h, v)) = rate {
+                            let r = speeds.entry(name).or_insert((h, v));
+                            *r = (r.0.max(h), r.1.max(v));
+                        }
                     }
                 }
             }
@@ -413,7 +426,12 @@ impl WeaponTable {
         let weapons: Vec<ArtilleryWeapon> = flagged
             .into_iter()
             .filter(|(_, artillery)| *artillery)
-            .map(|(name, _)| ArtilleryWeapon { wiki_elevation: limits.get(&name).copied(), vehicles: carriers.get(&name).map(|v| v.iter().cloned().collect()).unwrap_or_default(), name })
+            .map(|(name, _)| ArtilleryWeapon {
+                wiki_elevation: limits.get(&name).copied(),
+                wiki_speed: speeds.get(&name).copied(),
+                vehicles: carriers.get(&name).map(|v| v.iter().cloned().collect()).unwrap_or_default(),
+                name,
+            })
             .collect();
         if weapons.is_empty() {
             return Err("no weapon flagged artillery".into());
@@ -431,6 +449,12 @@ impl WeaponTable {
     pub fn current() -> &'static WeaponTable {
         WEAPON_TABLE.get_or_init(Self::compiled)
     }
+}
+
+/// How fast the weapon's turret turns (degrees a second, horizontal and vertical), when the wiki
+/// says.
+pub fn traverse_speed(weapon: &str) -> Option<(f64, f64)> {
+    WeaponTable::current().weapons.iter().find(|w| w.name == weapon).and_then(|w| w.wiki_speed)
 }
 
 /// The vehicles and placeables that carry an artillery weapon (none known: empty).

@@ -57,6 +57,9 @@ const LABEL_H: usize = 18;
 const LABEL_SCALED_MARGIN: usize = 3;
 /// Green ink strength: value above this on green-hued pixels.
 const LABEL_INK_FLOOR: f32 = 90.0;
+/// Where the map behind a label is ink-hued itself, glyph ink is this much stronger than its
+/// median (glyphs 100-240 green there, their shadow 50-80).
+const LABEL_BACKGROUND_MARGIN: f32 = 10.0;
 /// Left and top edge of the label's ink box relative to the marked point (frame px), measured on
 /// complete labelled sightings in V1 at zoom 1–5 and V2 (`examples/marker_label_offset.rs`):
 /// +9.32 ± 0.38, −26.96 ± 0.45.
@@ -75,6 +78,9 @@ const LABEL_MIN_GLYPH_ROWS: usize = 6;
 /// Label glyph blobs: rows and columns.
 const GLYPH_ROWS: (usize, usize) = (8, 13);
 const GLYPH_COLS: (usize, usize) = (2, 14);
+/// Touching glyphs are split no nearer than this to the blob's ends (the narrowest digit, 1, is
+/// about five columns).
+const SPLIT_COLS: usize = 4;
 /// Glyphs of one label: tops within this many px, horizontal gap at most this.
 const WORD_TOP_TOLERANCE: usize = 2;
 const WORD_MAX_GAP: usize = 5;
@@ -129,6 +135,11 @@ struct FullGeometry {
     letter_gap: f64,
     glyph_rows: (usize, usize),
     glyph_cols: (usize, usize),
+    /// Labels drawn smaller than the reference (`k` < 1): a glyph blob wider than `glyph_cols.1` is
+    /// touching glyphs, split no nearer than `split_cols` to its ends (`split_touching`). At the
+    /// reference the gap stays and wide blobs are other things (icons, outlines).
+    split: bool,
+    split_cols: usize,
     word_top: usize,
     word_gap: usize,
     label_match: f64,
@@ -161,6 +172,8 @@ impl FullGeometry {
             letter_gap: MAX_LETTER_GAP * k,
             glyph_rows: (u(GLYPH_ROWS.0), u(GLYPH_ROWS.1)),
             glyph_cols: (u(GLYPH_COLS.0).max(1), u(GLYPH_COLS.1)),
+            split: k < 1.0,
+            split_cols: u(SPLIT_COLS).max(2),
             word_top: u(WORD_TOP_TOLERANCE),
             word_gap: u(WORD_MAX_GAP),
             label_match: LABEL_MATCH_PX * k,
@@ -186,6 +199,32 @@ const SPOT_RADIUS: i32 = 8;
 const SPOT_MAX_ICON_PIXELS: usize = 2;
 const SPOT_WHITE: u8 = 190;
 const SPOT_SATURATED: u8 = 90;
+
+/// The glyph box(es) of the ink blob spanning columns `x0..=x1`, rows `y0..=y1` of an `n`-wide ink
+/// mask: the blob itself, or, while a piece is wider than `max_cols`, touching glyphs split at
+/// the column with the least ink no nearer than `min_cols` to either end (a label drawn smaller
+/// than the reference loses the one-column gap between its letter and a digit). The splitting
+/// column goes to neither side; each side keeps the rows its own ink spans. Left to right.
+fn split_touching(ink: &[bool], n: usize, blob: (usize, usize, usize, usize), max_cols: usize, min_cols: usize) -> Vec<(usize, usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut todo = vec![blob];
+    while let Some((x0, y0, x1, y1)) = todo.pop() {
+        if x1 - x0 < max_cols || x1 - x0 < 2 * min_cols {
+            out.push((x0, y0, x1, y1));
+            continue;
+        }
+        let column = |x: usize| (y0..=y1).filter(|&y| ink[y * n + x]).count();
+        let cut = (x0 + min_cols..=x1 - min_cols).min_by_key(|&x| (column(x), x.abs_diff((x0 + x1) / 2))).expect("a column between");
+        for (a, b) in [(x0, cut - 1), (cut + 1, x1)] {
+            let rows: Vec<usize> = (y0..=y1).filter(|&y| (a..=b).any(|x| ink[y * n + x])).collect();
+            if let (Some(&top), Some(&bottom)) = (rows.first(), rows.last()) {
+                todo.push((a, top, b, bottom));
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
 
 /// Whether the minimap shows plain map around `map`: nothing there that could be a marker or hide
 /// one. A target missing from a plain spot is gone; a covered spot says nothing.
@@ -371,9 +410,11 @@ impl MarkerReader {
                     }
                 }
             }
-            let (rows, cols) = (gy1 - gy0 + 1, gx1 - gx0 + 1);
-            if (g.glyph_rows.0..=g.glyph_rows.1).contains(&rows) && (g.glyph_cols.0..=g.glyph_cols.1).contains(&cols) {
-                glyphs.push((gx0, gy0, gx1, gy1));
+            for (gx0, gy0, gx1, gy1) in split_touching(&ink, n, (gx0, gy0, gx1, gy1), if g.split { g.glyph_cols.1 } else { usize::MAX }, g.split_cols) {
+                let (rows, cols) = (gy1 - gy0 + 1, gx1 - gx0 + 1);
+                if (g.glyph_rows.0..=g.glyph_rows.1).contains(&rows) && (g.glyph_cols.0..=g.glyph_cols.1).contains(&cols) {
+                    glyphs.push((gx0, gy0, gx1, gy1));
+                }
             }
         }
         // Words: glyphs left to right with aligned tops and small gaps.
@@ -444,7 +485,7 @@ impl MarkerReader {
     /// cut there and not read.
     fn read_label_at(&self, view: &FrameView, at: (i32, i32), word_right: Option<i32>, edge: i32) -> Option<String> {
         let ink = self.label_ink(view, at, word_right, edge)?;
-        let (letter, number) = self.glyphs.read_marker_text(&ink, LABEL_W, self.full.ref_h)?;
+        let (letter, number) = self.glyphs.read_marker_text(&ink, LABEL_W, self.full.ref_h, self.full.split)?;
         Some(format!("{}{number}", letter.unwrap_or(CUT_LETTER)))
     }
 
@@ -453,7 +494,7 @@ impl MarkerReader {
     pub fn label_glyphs(&self, view: &FrameView, point: (f64, f64)) -> Option<Vec<(usize, Vec<f32>)>> {
         let centre = (point.0 + self.full.icon_offset.0, point.1 + self.full.icon_offset.1);
         let ink = self.label_ink(view, (centre.0.floor() as i32 + self.full.label_dx, centre.1.floor() as i32 + self.full.label_dy), None, i32::MAX)?;
-        self.glyphs.marker_glyphs(&ink, LABEL_W, self.full.ref_h)
+        self.glyphs.marker_glyphs(&ink, LABEL_W, self.full.ref_h, self.full.split)
     }
 
     /// The label with its letter replaced by `CUT_LETTER` when the glyph boxes (left, right;
@@ -529,7 +570,18 @@ impl MarkerReader {
         if !view.covers(bx, by, lw as i32, lh as i32) {
             return Vec::new();
         }
-        let ink: Vec<bool> = (0..lw * lh).map(|i| is_label_ink(view.px(bx + (i % lw) as i32, by + (i / lw) as i32))).collect();
+        let strength: Vec<f32> = (0..lw * lh).map(|i| label_ink_strength(view.px(bx + (i % lw) as i32, by + (i / lw) as i32))).collect();
+        // On a map green and bright enough to pass for faint ink (olive grass at green 88-99),
+        // most of the box is ink-hued: then ink is only what stands out from that background.
+        let hued = strength.iter().filter(|&&s| s > 0.0).count();
+        let floor = if 2 * hued > strength.len() {
+            let mut sorted = strength.clone();
+            sorted.sort_unstable_by(f32::total_cmp);
+            sorted[sorted.len() / 2] + LABEL_BACKGROUND_MARGIN
+        } else {
+            0.0
+        };
+        let ink: Vec<bool> = strength.iter().map(|&s| s > floor).collect();
         let mut seen = vec![false; ink.len()];
         let mut boxes = Vec::new();
         let mut stack = Vec::new();
@@ -556,8 +608,10 @@ impl MarkerReader {
                     }
                 }
             }
-            if cy1 - cy0 + 1 >= g.min_glyph_rows {
-                boxes.push((bx + cx0 as i32, by + cy0 as i32, (cx1 - cx0 + 1) as i32, (cy1 - cy0 + 1) as i32));
+            for (cx0, cy0, cx1, cy1) in split_touching(&ink, lw, (cx0, cy0, cx1, cy1), if g.split { g.glyph_cols.1 } else { usize::MAX }, g.split_cols) {
+                if cy1 - cy0 + 1 >= g.min_glyph_rows {
+                    boxes.push((bx + cx0 as i32, by + cy0 as i32, (cx1 - cx0 + 1) as i32, (cy1 - cy0 + 1) as i32));
+                }
             }
         }
         boxes.sort_unstable();
@@ -635,6 +689,26 @@ fn is_label_ink(p: [u8; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two glyphs joined by one row of ink (a letter and a digit scaled up) come apart at the
+    /// thinnest column; a glyph of normal width stays whole.
+    #[test]
+    fn touching_glyphs_split_at_the_thinnest_column() {
+        let (n, h) = (16usize, 8usize);
+        let mut ink = vec![false; n * h];
+        for y in 0..h {
+            for x in [0, 1, 5, 6, 9, 10, 14] {
+                ink[y * n + x] = true;
+            }
+        }
+        for x in 0..=14 {
+            ink[(h - 1) * n + x] = true;
+        }
+        let pieces = super::split_touching(&ink, n, (0, 0, 14, h - 1), 9, 3);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        assert!(pieces[0].2 < pieces[1].0);
+        assert_eq!(super::split_touching(&ink, n, (0, 0, 6, h - 1), 9, 3), vec![(0, 0, 6, h - 1)]);
+    }
 
     fn by_label(frame: (f64, f64)) -> MarkerSighting {
         MarkerSighting { frame, map: (0.0, 0.0), label: Some("?1".into()), complete: true, from_label: true }

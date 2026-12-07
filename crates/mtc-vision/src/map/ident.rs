@@ -316,14 +316,22 @@ impl MapIdentifier {
     /// [`LAYOUT_MIN_MATCHES`] letters in place and none out of place. Maps sharing the layout are
     /// separated by thumbnail score (lead of [`LAYOUT_TIE_MIN_MARGIN`]).
     pub fn identify_by_layout(&self, view: &FrameView, t: &MapTransform) -> Option<MapMatch> {
-        let index = MapView::ALL.iter().position(|&v| v == t.view).unwrap_or(0);
-        let seen = if self.elsewhere { self.objectives.read_elsewhere(view, t, self.icon_scales[index]) } else { self.objectives.read_at(view, t, self.icon_scales[index]) };
+        self.identify_by_layout_seen(view, t).0
+    }
+
+    /// As `identify_by_layout`, with how many objective letters were read on the view.
+    pub fn identify_by_layout_seen(&self, view: &FrameView, t: &MapTransform) -> (Option<MapMatch>, usize) {
+        let seen = self.objectives_seen(view, t);
+        (self.layout_match(&seen, view, t), seen.len())
+    }
+
+    fn layout_match(&self, seen: &[crate::map::objectives::ObjectiveSighting], view: &FrameView, t: &MapTransform) -> Option<MapMatch> {
         if seen.len() < LAYOUT_MIN_MATCHES {
             return None;
         }
         let candidates: Vec<usize> = (0..self.layouts.len())
             .filter(|&i| {
-                let (matched, contradicted) = layout_fit(&seen, &self.layouts[i]);
+                let (matched, contradicted) = layout_fit(seen, &self.layouts[i]);
                 matched >= LAYOUT_MIN_MATCHES && contradicted == 0
             })
             .collect();
@@ -340,6 +348,19 @@ impl MapIdentifier {
             None => (false, scored[0].1),
         };
         (!tied).then(|| MapMatch { index: scored[0].0, score: scored[0].1, margin, by_layout: true })
+    }
+
+    /// The objective icons read on this view, at the configuration's icon scale.
+    fn objectives_seen(&self, view: &FrameView, t: &MapTransform) -> Vec<crate::map::objectives::ObjectiveSighting> {
+        let index = MapView::ALL.iter().position(|&v| v == t.view).unwrap_or(0);
+        if self.elsewhere { self.objectives.read_elsewhere(view, t, self.icon_scales[index]) } else { self.objectives.read_at(view, t, self.icon_scales[index]) }
+    }
+
+    /// The objectives seen on this view against map `index`'s objective table: how many are where
+    /// the table has their letter, and how many are not.
+    pub fn layout_counts(&self, view: &FrameView, t: &MapTransform, index: usize) -> (usize, usize) {
+        let seen = self.objectives_seen(view, t);
+        self.layouts.get(index).map_or((0, seen.len()), |table| layout_fit(&seen, table))
     }
 
     /// Best single-frame match for an unzoomed view: by objective layout when it decides,

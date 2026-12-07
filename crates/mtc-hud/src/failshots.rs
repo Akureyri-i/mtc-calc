@@ -1,9 +1,11 @@
 //! Pictures of recent recognition failures, for problem reports: the regions the program had just
 //! read when a recognizer failed (the angle readout lost right after it was read, or read but not
 //! made out; no view after M or X; a loading whose charge or shell was not read), kept in memory.
-//! A report with screenshots ticked carries them with the moment each was taken (seconds since
-//! start, as the log counts), so a failure that comes and goes is in the report even when the
-//! picture at the moment of the report reads fine.
+//! A shot's pictures (the readout as it was fired, the map as it was due to land) are held until
+//! the shot is settled and kept only when it came to no usable X. A report with screenshots ticked
+//! carries them with the moment each was taken (seconds since start, as the log counts), so a
+//! failure that comes and goes is in the report even when the picture at the moment of the report
+//! reads fine.
 
 use std::collections::VecDeque;
 
@@ -14,13 +16,18 @@ use mtc_dataset::image::RgbImage;
 const EVERY_S: f64 = 1.0;
 
 /// The kinds and how many pictures of each are kept: a dozen of the readout's narrow strip, fewer
-/// of the loading area (a few MB a picture on a large screen).
-const KINDS: [(&str, usize); 4] = [("readout-lost", 12), ("readout-unread", 8), ("view-none", 8), ("loading-unread", 2)];
+/// of the loading area and the map (a few MB a picture on a large screen).
+const KINDS: [(&str, usize); 6] = [("readout-lost", 12), ("readout-unread", 8), ("view-none", 8), ("loading-unread", 2), ("shot-readout", 6), ("landing-map", 3)];
+
+/// Pictures held for shots not settled yet, at most (the oldest dropped first).
+const HELD_MAX: usize = 8;
 
 #[derive(Default)]
 pub struct FailShots {
     /// Per kind (as `KINDS`): when the last picture was taken and the pictures kept, oldest first.
-    kept: [(Option<f64>, VecDeque<(f64, Vec<RgbImage>)>); 4],
+    kept: [(Option<f64>, VecDeque<(f64, Vec<RgbImage>)>); 6],
+    /// Pictures waiting on their shot (its key), oldest first: kind, when, the picture.
+    held: VecDeque<(u64, usize, f64, RgbImage)>,
 }
 
 impl FailShots {
@@ -47,6 +54,42 @@ impl FailShots {
         while shots.len() > KINDS[i].1 {
             shots.pop_front();
         }
+    }
+
+    /// Holds the region read at `now_s` as a picture of `kind` for the shot `key` (`release` keeps
+    /// it, `forget` drops it).
+    pub fn hold(&mut self, kind: &str, key: u64, now_s: f64, region: &Region) {
+        let Some(i) = Self::slot(kind) else { return };
+        if region.width == 0 || region.height == 0 {
+            return;
+        }
+        self.held.push_back((key, i, now_s, image_of(region, None)));
+        while self.held.len() > HELD_MAX {
+            self.held.pop_front();
+        }
+    }
+
+    /// Whether a picture of `kind` is held for the shot `key`.
+    pub fn holds(&self, kind: &str, key: u64) -> bool {
+        Self::slot(kind).is_some_and(|i| self.held.iter().any(|(k, j, ..)| *k == key && *j == i))
+    }
+
+    /// The shot `key` came to no usable X: its pictures are kept for a report.
+    pub fn release(&mut self, key: u64) {
+        let (mine, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.held).into_iter().partition(|(k, ..)| *k == key);
+        self.held = rest;
+        for (_, i, at, image) in mine {
+            let shots = &mut self.kept[i].1;
+            shots.push_back((at, vec![image]));
+            while shots.len() > KINDS[i].1 {
+                shots.pop_front();
+            }
+        }
+    }
+
+    /// The shot `key` landed as predicted: its pictures are dropped.
+    pub fn forget(&mut self, key: u64) {
+        self.held.retain(|(k, ..)| *k != key);
     }
 
     /// Every picture kept: its kind, when, its parts.
@@ -102,5 +145,22 @@ mod tests {
         assert!(!f.wants("no such kind", 0.0));
         let (_, _, parts) = f.all().next().expect("a picture");
         assert_eq!(&parts[0].data[..3], &[30, 20, 10]);
+    }
+
+    /// A shot's pictures wait on it: kept when it is released, dropped when forgotten.
+    #[test]
+    fn shot_pictures_wait_on_the_shot() {
+        let mut f = FailShots::default();
+        let r = region(2, 1, [10, 20, 30, 255]);
+        f.hold("shot-readout", 1, 10.0, &r);
+        f.hold("shot-readout", 2, 12.0, &r);
+        f.hold("landing-map", 1, 15.0, &r);
+        assert!(f.holds("landing-map", 1) && !f.holds("landing-map", 2));
+        assert_eq!(f.all().count(), 0, "nothing in a report before the shot is settled");
+        f.forget(2);
+        f.release(1);
+        let kept: Vec<(&str, f64)> = f.all().map(|(k, t, _)| (k, t)).collect();
+        assert_eq!(kept, vec![("shot-readout", 10.0), ("landing-map", 15.0)]);
+        assert!(f.held.is_empty());
     }
 }

@@ -1,5 +1,6 @@
 //! Keeps the in-memory history (QOI-compressed), encodes saved frames to PNG on a small thread
-//! pool and appends their metadata to `frames.jsonl`.
+//! pool (keeping what `--keep` says, `mtc_vision::kept`) and appends their metadata to
+//! `frames.jsonl`; stops the recording when the disk runs low or the session gets too large.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -12,6 +13,9 @@ use std::thread::JoinHandle;
 use crossbeam_channel::{Receiver, Sender};
 use mtc_capture::window::WindowGeometry;
 use mtc_dataset::{FrameMeta, SaveReason};
+use mtc_vision::FrameView;
+use mtc_vision::kept::{self, Keep};
+use mtc_vision::layout::UiLayout;
 
 use crate::{Args, Control};
 
@@ -46,7 +50,12 @@ enum Pixels {
 struct Job {
     meta: FrameMeta,
     pixels: Pixels,
+    /// Saved whole whatever `--keep` says.
+    whole: bool,
 }
+
+/// Saved frames checked against the disk's free space this often.
+const FREE_SPACE_EVERY: u64 = 25;
 
 struct HistoryEntry {
     meta: FrameMeta,
@@ -65,6 +74,7 @@ impl Writer {
         let (meta_sender, metas) = crossbeam_channel::unbounded::<FrameMeta>();
         let mut threads = Vec::new();
 
+        let (keep, min_free, max_bytes) = (args.keep, (args.min_free_gb * 1e9) as u64, (args.max_gb * 1e9) as u64);
         for _ in 0..args.encoders.max(1) {
             let jobs = jobs.clone();
             let meta_sender = meta_sender.clone();
@@ -72,11 +82,21 @@ impl Writer {
             let control = control.clone();
             threads.push(std::thread::spawn(move || {
                 for job in jobs {
-                    match encode(&dir, &job) {
-                        Ok(bytes) => {
-                            control.saved.fetch_add(1, Ordering::Relaxed);
-                            control.saved_bytes.fetch_add(bytes, Ordering::Relaxed);
-                            let _ = meta_sender.send(job.meta);
+                    match encode(&dir, &job, keep) {
+                        Ok((bytes, meta)) => {
+                            let saved = control.saved.fetch_add(1, Ordering::Relaxed) + 1;
+                            let total = control.saved_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                            let _ = meta_sender.send(meta);
+                            if max_bytes > 0 && total > max_bytes && !control.stop.swap(true, Ordering::SeqCst) {
+                                println!("The session passed {:.1} GB (--max-gb): recording stopped.", max_bytes as f64 / 1e9);
+                            }
+                            if saved % FREE_SPACE_EVERY == 0
+                                && let Some(free) = free_space(&dir)
+                                && free < min_free
+                                && !control.stop.swap(true, Ordering::SeqCst)
+                            {
+                                println!("Only {:.1} GB left on the disk (--min-free-gb {:.0}): recording stopped.", free as f64 / 1e9, min_free as f64 / 1e9);
+                            }
                         }
                         Err(error) => eprintln!("Saving {} failed: {error}", job.meta.file),
                     }
@@ -90,8 +110,9 @@ impl Writer {
         threads.push(std::thread::spawn(move || write_metas(&jsonl, metas)));
 
         let history_ms = (args.history * 1000.0) as u64;
+        let full_every_ms = (args.full_every * 1000.0) as u64;
         threads.push(std::thread::spawn(move || {
-            dispatch(packets, job_sender, history_ms, &control);
+            dispatch(packets, job_sender, history_ms, full_every_ms, &control);
         }));
 
         Self { sender, threads }
@@ -122,11 +143,23 @@ fn meta_for(c: &Captured, reason: SaveReason, mark: Option<u32>) -> FrameMeta {
         geometry: c.geometry,
         cursor: c.cursor,
         roblox_foreground: c.foreground,
+        kept: None,
     }
 }
 
-fn dispatch(packets: Receiver<Packet>, jobs: Sender<Job>, history_ms: u64, control: &Control) {
+/// Free bytes on the disk holding `dir`.
+fn free_space(dir: &Path) -> Option<u64> {
+    let mut free = 0u64;
+    let path = windows::core::HSTRING::from(dir.as_os_str());
+    // SAFETY: the out pointer is valid for the call; the others are null (not asked for).
+    unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&path, Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+fn dispatch(packets: Receiver<Packet>, jobs: Sender<Job>, history_ms: u64, full_every_ms: u64, control: &Control) {
     let mut history: VecDeque<HistoryEntry> = VecDeque::new();
+    // Capture time of the last periodic frame kept whole.
+    let mut last_whole: Option<u64> = None;
     let mut history_bytes = 0usize;
     // Capture times already saved, so a mark never writes the same frame twice.
     let mut saved: BTreeSet<u64> = BTreeSet::new();
@@ -155,9 +188,22 @@ fn dispatch(packets: Receiver<Packet>, jobs: Sender<Job>, history_ms: u64, contr
                 if let Some(reason) = captured.save {
                     saved.insert(captured.t_ms);
                     let meta = meta_for(&captured, reason, captured.mark);
+                    // Marks and snapshots are asked for, whole; periodic frames now and then.
+                    let whole = match reason {
+                        SaveReason::Snapshot | SaveReason::MarkFollow | SaveReason::MarkHistory => true,
+                        SaveReason::Periodic => {
+                            let due = full_every_ms > 0 && last_whole.is_none_or(|t| captured.t_ms >= t + full_every_ms);
+                            if due {
+                                last_whole = Some(captured.t_ms);
+                            }
+                            due
+                        }
+                        _ => false,
+                    };
                     let _ = jobs.send(Job {
                         meta,
                         pixels: Pixels::Bgra(captured.pixels),
+                        whole,
                     });
                 }
                 if let Some(&oldest) = history.front().map(|e| &e.meta.t_ms) {
@@ -174,6 +220,7 @@ fn dispatch(packets: Receiver<Packet>, jobs: Sender<Job>, history_ms: u64, contr
                     let _ = jobs.send(Job {
                         meta,
                         pixels: Pixels::Qoi(entry.qoi.clone()),
+                        whole: true,
                     });
                 }
             }
@@ -181,7 +228,8 @@ fn dispatch(packets: Receiver<Packet>, jobs: Sender<Job>, history_ms: u64, contr
     }
 }
 
-fn encode(dir: &Path, job: &Job) -> std::io::Result<u64> {
+/// Writes the job's frame; its size and metadata (with what it keeps).
+fn encode(dir: &Path, job: &Job, keep: Keep) -> std::io::Result<(u64, FrameMeta)> {
     let decoded;
     let bgra: &[u8] = match &job.pixels {
         Pixels::Bgra(pixels) => pixels,
@@ -192,11 +240,29 @@ fn encode(dir: &Path, job: &Job) -> std::io::Result<u64> {
             &decoded
         }
     };
-    let rgb: Vec<u8> = bgra
+    let mut rgb: Vec<u8> = bgra
         .chunks_exact(4)
         .flat_map(|p| [p[2], p[1], p[0]])
         .collect();
-    let path = dir.join(&job.meta.file);
+    let mut meta = job.meta.clone();
+    if !job.whole {
+        let g = &meta.geometry;
+        let (cw, ch) = (g.client.width as u32, g.client.height as u32);
+        let layout = UiLayout { width: cw, height: ch, dpi: g.dpi };
+        // Maximised (no side border): the recorded client is right; restored: from the pixels.
+        let origin = if meta.width == cw {
+            let c = g.client_in_frame();
+            (c.x, c.y)
+        } else {
+            kept::client_origin(&rgb, meta.width, meta.height)
+        };
+        let regions = kept::regions(keep, &FrameView::rgb(&rgb, meta.width, meta.height), origin, layout);
+        if let Some((regions, _)) = regions {
+            kept::black_out(&mut rgb, meta.width, meta.height, &regions);
+            meta.kept = Some(keep.name().to_owned());
+        }
+    }
+    let path = dir.join(&meta.file);
     let mut encoder = png::Encoder::new(
         BufWriter::new(File::create(&path)?),
         job.meta.width,
@@ -210,7 +276,7 @@ fn encode(dir: &Path, job: &Job) -> std::io::Result<u64> {
         .write_image_data(&rgb)
         .map_err(std::io::Error::other)?;
     writer.finish().map_err(std::io::Error::other)?;
-    Ok(std::fs::metadata(&path)?.len())
+    Ok((std::fs::metadata(&path)?.len(), meta))
 }
 
 fn write_metas(path: &Path, metas: Receiver<FrameMeta>) {

@@ -238,10 +238,10 @@ mod tests {
 
     #[test]
     fn a_short_or_common_name_only_as_a_path_segment() {
-        for name in ["Map", "15203", "Owner"] {
+        for name in ["Map", "40917", "Owner"] {
             let s = scrubber(name);
-            let line = format!(r"Map: Rohkstov · 15203 frames · Owner row · D:\Games\{name}\fonts");
-            assert_eq!(s.apply(&line), format!(r"Map: Rohkstov · 15203 frames · Owner row · D:\Games\{USER_TOKEN}\fonts"), "{name}");
+            let line = format!(r"Map: Rohkstov · 40917 frames · Owner row · D:\Games\{name}\fonts");
+            assert_eq!(s.apply(&line), format!(r"Map: Rohkstov · 40917 frames · Owner row · D:\Games\{USER_TOKEN}\fonts"), "{name}");
         }
         // Inside a longer segment it stays.
         assert_eq!(scrubber("Map").apply(r"D:\Maps\x"), r"D:\Maps\x");

@@ -3,8 +3,10 @@
 //! On V1 the X is 30 px across in ~(210, 180, 5), arms about 7 px wide horizontally, drawn on whole
 //! pixels; it shows at full strength from the first frame and fades linearly to nothing in about
 //! 2.0 s (11 impacts on the unzoomed V1 of the debug map). Objective icons are drawn over it. It is
-//! drawn at screen size, 30 px on the minimap as well (see `side`); the size on V2 is taken from V1
-//! (map icons are drawn at screen size, the markers' diamonds are 30 px on both).
+//! 30 px on the minimap as well (see `side`); the size on V2 is taken from V1 (map icons are drawn
+//! at screen size, the markers' diamonds are 30 px on both). On a view resampled from another
+//! display configuration it is drawn at that view's icon scale, as the markers are (26 px at icon
+//! scale 0.878 on V1, 29 px at 1.0 on the minimap).
 //!
 //! A faded X is the X colour mixed over whatever is behind it, so every pixel is read as an
 //! amount of X colour over a local background: alpha = (p − bg)·(X − bg) / |X − bg|², with what is
@@ -52,11 +54,11 @@ const SHAPE: [&str; 30] = [
     "#####....................#####",
 ];
 
-/// Side of the X (px) on each view: drawn at screen size, 30 px on the minimap too (eight
-/// recordings show it there at 30×30, fading as on V1; the 12 px once assumed, as for the markers'
-/// diamonds, never matched one).
-fn side(_view: MapView) -> i32 {
-    30
+/// Side of the X (px) on each view at icon scale `k` (`Placement::map_icon_scale`): 30 px at the
+/// reference on the minimap too (seen there at 30×30, fading as on V1; the 12 px once assumed, as
+/// for the markers' diamonds, never matched one).
+fn side(_view: MapView, k: f64) -> i32 {
+    (30.0 * k).round() as i32
 }
 
 /// Seeds: X colour this much stronger than both neighbours `SEED_REACH` px to the side.
@@ -272,10 +274,20 @@ pub fn read_impacts(frame: &FrameView, t: &MapTransform) -> Vec<ImpactSighting> 
     read_impacts_among(frame, t, &[])
 }
 
+/// As `read_impacts` on a view whose icons are drawn `k` times their reference size.
+pub fn read_impacts_at(frame: &FrameView, t: &MapTransform, k: f64) -> Vec<ImpactSighting> {
+    read_impacts_among_at(frame, t, &[], k)
+}
+
 /// As `read_impacts`, with the objective icons drawn at `icons` (frame px centres): an X partly
 /// under one is read from the part in view.
 pub fn read_impacts_among(frame: &FrameView, t: &MapTransform, icons: &[(f64, f64)]) -> Vec<ImpactSighting> {
-    let n = side(t.view);
+    read_impacts_among_at(frame, t, icons, 1.0)
+}
+
+/// As `read_impacts_among` with the X drawn `k` times its reference size.
+pub fn read_impacts_among_at(frame: &FrameView, t: &MapTransform, icons: &[(f64, f64)], k: f64) -> Vec<ImpactSighting> {
+    let n = side(t.view, k);
     let (arms, gaps) = template(n);
     let reach = (n / 5).max(2);
     let x_lo = (t.left.ceil() as i32).max(frame.origin.0) + reach;
@@ -503,7 +515,12 @@ enum Tip {
 /// out (the X is drawn 29–31 px wide, as it falls on the pixels). Needs tips on both diagonals.
 /// An X less covered is `read_impacts_among`'s.
 pub fn read_impact_under(frame: &FrameView, t: &MapTransform, icon: (f64, f64), icons: &[(f64, f64)]) -> Option<ImpactSighting> {
-    let n = side(t.view);
+    read_impact_under_at(frame, t, icon, icons, 1.0)
+}
+
+/// As `read_impact_under` with the X drawn `k` times its reference size.
+pub fn read_impact_under_at(frame: &FrameView, t: &MapTransform, icon: (f64, f64), icons: &[(f64, f64)], k: f64) -> Option<ImpactSighting> {
+    let n = side(t.view, k);
     let half = n / 2;
     let (arms, gaps) = template(n);
     let mut arm_grid = vec![false; (n * n) as usize];

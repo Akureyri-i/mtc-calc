@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use mtc_overlay::{ChargeRule, LabelFields, Setting, SettingsState, Stepper, ToleranceMode};
+use mtc_overlay::{ChargeRule, FlightView, LabelFields, Setting, SettingsState, Stepper, ToleranceMode};
 use serde::{Deserialize, Serialize};
 
 /// The angle tolerance's range and step (°), and its value when the player switches to it.
@@ -49,6 +49,8 @@ pub struct Prefs {
     pub show_flight: bool,
     /// Its cards are folded to their text rows.
     pub flight_folded: bool,
+    /// What its cards show beside the profile.
+    pub flight_view: FlightView,
     pub tolerance_mode: ToleranceMode,
     /// Elevation and azimuth tolerance by angle (°).
     pub tolerance_angle: (f64, f64),
@@ -80,6 +82,12 @@ pub struct Prefs {
     /// size), per display configuration, when not the table's (`card_fit`).
     #[serde(default)]
     pub card_text_fits: Vec<(String, f32)>,
+    /// Rows (reference geometry) the angle readout and the weapon box with its group sit off their
+    /// rules, per display configuration, when they do (`readout_rows`, `bottom`).
+    #[serde(default)]
+    pub readout_rows: Vec<(String, i32)>,
+    #[serde(default)]
+    pub box_rows: Vec<(String, i32)>,
     /// `DEFAULTS_VERSION` when the file was written (0: before it existed, so a file without it
     /// reads 0, not the new default's version).
     #[serde(default)]
@@ -98,6 +106,8 @@ impl Default for Prefs {
             language: None,
             readout_fits: Vec::new(),
             card_text_fits: Vec::new(),
+            readout_rows: Vec::new(),
+            box_rows: Vec::new(),
             panel_gunner_offset: None,
             panel_loader_offset: None,
             panel_gunner: None,
@@ -107,6 +117,7 @@ impl Default for Prefs {
             show_pred: true,
             show_flight: true,
             flight_folded: false,
+            flight_view: FlightView::Terrain,
             tolerance_mode: ToleranceMode::Impact,
             tolerance_angle: (DEFAULT_ANGLE, DEFAULT_ANGLE),
             tolerance_impact: (DEFAULT_IMPACT, DEFAULT_IMPACT),
@@ -133,6 +144,24 @@ fn stepped(value: f64, steps: i32, (min, max, step): (f64, f64, f64)) -> f64 {
 }
 
 impl Prefs {
+    /// Rows the readout (`box_part` false) or the weapon box's group sits off its rule at a display
+    /// configuration, as remembered.
+    pub fn rows_off(&self, layout: &mtc_vision::layout::UiLayout, box_part: bool) -> Option<i32> {
+        let key = layout_key(layout);
+        let list = if box_part { &self.box_rows } else { &self.readout_rows };
+        list.iter().find(|r| r.0 == key).map(|r| r.1)
+    }
+
+    /// Remembers the rows a part sits off its rule at a display configuration (forgotten at 0).
+    pub fn remember_rows_off(&mut self, layout: &mtc_vision::layout::UiLayout, box_part: bool, rows: i32) {
+        let key = layout_key(layout);
+        let list = if box_part { &mut self.box_rows } else { &mut self.readout_rows };
+        list.retain(|r| r.0 != key);
+        if rows != 0 {
+            list.push((key, rows));
+        }
+    }
+
     /// The readout fit remembered for a display configuration.
     pub fn readout_fit(&self, layout: &mtc_vision::layout::UiLayout) -> Option<mtc_vision::aim::ReadoutFit> {
         let key = layout_key(layout);
@@ -196,6 +225,7 @@ impl Prefs {
             Setting::Pred(on) => self.show_pred = on,
             Setting::Flight(on) => self.show_flight = on,
             Setting::FlightFold(on) => self.flight_folded = on,
+            Setting::FlightView(v) => self.flight_view = v,
             Setting::Mode(mode) => self.tolerance_mode = mode,
             Setting::Rule(rule) => self.charge_rule = rule,
             Setting::Label(field, on) => self.map_labels.set(field, on),
@@ -239,6 +269,7 @@ impl Prefs {
         m.insert("show_prediction", self.show_pred.to_string());
         m.insert("show_flight", self.show_flight.to_string());
         m.insert("flight_folded", self.flight_folded.to_string());
+        m.insert("flight_view", format!("{:?}", self.flight_view));
         m.insert("map_labels", format!("{:?}", self.map_labels));
         m.insert("drag_offset_ms", self.drag_offset_ms.to_string());
         m.insert("panel_moved", (self.panel_gunner_offset.is_some() || self.panel_loader_offset.is_some()).to_string());
@@ -257,6 +288,7 @@ impl Prefs {
             centre,
             pred: self.show_pred,
             flight: self.show_flight,
+            flight_view: self.flight_view,
             mode: self.tolerance_mode,
             angle: self.tolerance_angle,
             impact: self.tolerance_impact,
@@ -336,6 +368,21 @@ mod tests {
         assert_eq!(p.card_text_fit(&other), None);
         p.remember_card_text_fit(&full, 1.0);
         assert_eq!(p.card_text_fit(&full), None, "the table's own size is not kept");
+    }
+
+    #[test]
+    fn rows_off_are_remembered_per_configuration_and_part() {
+        use mtc_vision::layout::UiLayout;
+        let full = UiLayout { width: 2560, height: 1440, dpi: 96 };
+        let other = UiLayout { width: 1920, height: 1080, dpi: 96 };
+        let mut p = Prefs::default();
+        p.remember_rows_off(&full, false, 10);
+        p.remember_rows_off(&full, true, -4);
+        let mut p: Prefs = serde_json::from_str(&serde_json::to_string(&p).expect("write")).expect("parse");
+        assert_eq!((p.rows_off(&full, false), p.rows_off(&full, true)), (Some(10), Some(-4)));
+        assert_eq!(p.rows_off(&other, false), None);
+        p.remember_rows_off(&full, false, 0);
+        assert_eq!((p.rows_off(&full, false), p.rows_off(&full, true)), (None, Some(-4)));
     }
 
     #[test]

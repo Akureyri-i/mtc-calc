@@ -51,6 +51,9 @@ const SUBSAMPLES: i32 = 4;
 pub const MIN_SHAPE_SCORE: f32 = 0.65;
 /// A blob touching the container's edge needs this many px (the rest may be cut off).
 const CLIPPED_MIN_AREA: u32 = 40;
+/// On a resampled view, a blob this close to the container's edge (px) that is not a whole arrow
+/// is fitted as cut.
+const NEAR_EDGE_PX: i32 = 2;
 /// A clipped fit needs this share of the template's mass inside the container.
 const CLIPPED_MIN_VISIBLE: f32 = 0.25;
 /// Coarse poses refined in a clipped fit.
@@ -120,6 +123,13 @@ pub struct WhiteBlob {
     pub size: (u32, u32),
     /// Touches the container's edge (part of it may be cut off).
     pub clipped: bool,
+    /// Within `NEAR_EDGE_PX` of the container's edge: the white of a cut arrow can start there
+    /// (`white_blobs_at`).
+    pub near_edge: bool,
+    /// Area and sides in a whole arrow's range.
+    pub whole_sized: bool,
+    /// Bounding box in frame pixels: left, top, right, bottom (inclusive).
+    pub bbox: (i32, i32, i32, i32),
 }
 
 #[inline]
@@ -149,6 +159,7 @@ pub fn white_blobs_sized(view: &FrameView, t: &MapTransform, area: (u32, u32), s
 /// the cut blob's least area, the vehicle-icon reach and the pivot's lead scale with them.
 fn white_blobs_at(view: &FrameView, t: &MapTransform, area: (u32, u32), side: (u32, u32), k: f64) -> Vec<WhiteBlob> {
     let clipped_min_area = (f64::from(CLIPPED_MIN_AREA) * k * k).round() as u32;
+    let resampled = view.format == crate::view::PixelFormat::BgraPeak;
     let icon_reach = (f64::from(ICON_REACH) * k).round() as i32;
     let pivot_ahead = PIVOT_AHEAD * k;
     let x0 = t.left.floor() as i32;
@@ -194,11 +205,15 @@ fn white_blobs_at(view: &FrameView, t: &MapTransform, area: (u32, u32), side: (u
         let (bw, bh) = ((maxx - minx) as u32 + 1, (maxy - miny) as u32 + 1);
         // Touching the container's edge: part of it may lie outside, smaller than a whole arrow.
         let clipped = minx == 0.0 || miny == 0.0 || maxx == (w - 1) as f64 || maxy == (h - 1) as f64;
-        let sized = if clipped {
-            (clipped_min_area..=area.1).contains(&count) && bw <= side.1 && bh <= side.1
-        } else {
-            (area.0..=area.1).contains(&count) && (side.0..=side.1).contains(&bw) && (side.0..=side.1).contains(&bh)
-        };
+        // A view resampled from another configuration blends the container's outer rows with the
+        // border: there the white of an arrow cut by the edge can start up to two rows in. Captured
+        // as drawn, a cut arrow's white reaches the outer row, and blobs just inside it are icons
+        // (an empty vehicle's white boxes sitting at the edge).
+        let m = if resampled { f64::from(NEAR_EDGE_PX) } else { 0.0 };
+        let near_edge = clipped || minx <= m || miny <= m || maxx >= (w - 1) as f64 - m || maxy >= (h - 1) as f64 - m;
+        let sized_cut = (clipped_min_area..=area.1).contains(&count) && bw <= side.1 && bh <= side.1;
+        let sized_whole = (area.0..=area.1).contains(&count) && (side.0..=side.1).contains(&bw) && (side.0..=side.1).contains(&bh);
+        let sized = if clipped { sized_cut } else { sized_whole || (near_edge && sized_cut) };
         if !sized {
             continue;
         }
@@ -244,6 +259,9 @@ fn white_blobs_at(view: &FrameView, t: &MapTransform, area: (u32, u32), side: (u
             mounted,
             size: (bw, bh),
             clipped,
+            near_edge,
+            whole_sized: sized_whole,
+            bbox: (x0 + minx as i32, y0 + miny as i32, x0 + maxx as i32, y0 + maxy as i32),
         });
     }
     blobs
@@ -552,8 +570,22 @@ pub fn player_arrow_candidates_at(view: &FrameView, t: &MapTransform, icon_scale
         }
         let shape = template.score(&b);
         let min_shape = if view.format == crate::view::PixelFormat::BgraPeak { ELSEWHERE_MIN_SHAPE } else { MIN_SHAPE_SCORE };
-        if shape >= min_shape && out.complete.as_ref().is_none_or(|c| shape > c.shape) {
-            out.complete = Some(ArrowSighting { frame: b.pivot, map: t.to_map(b.pivot.0, b.pivot.1), heading_deg: b.heading_deg, mounted: b.mounted, shape, clipped: false });
+        if b.whole_sized && shape >= min_shape {
+            if out.complete.as_ref().is_none_or(|c| shape > c.shape) {
+                out.complete = Some(ArrowSighting { frame: b.pivot, map: t.to_map(b.pivot.0, b.pivot.1), heading_deg: b.heading_deg, mounted: b.mounted, shape, clipped: false });
+            }
+        } else if b.near_edge {
+            // Not a whole arrow but just off the edge: fitted as cut, the visible area ending
+            // where its white does.
+            let (l, tp, r, bt) = b.bbox;
+            let at = |v: i32, edge: f64| (f64::from(v) - edge).abs() < f64::from(NEAR_EDGE_PX) + 0.5;
+            let near = (
+                if at(l, bounds.0) { f64::from(l) } else { bounds.0 },
+                if at(tp, bounds.1) { f64::from(tp) } else { bounds.1 },
+                if at(r + 1, bounds.2) { f64::from(r + 1) } else { bounds.2 },
+                if at(bt + 1, bounds.3) { f64::from(bt + 1) } else { bounds.3 },
+            );
+            out.clipped.push(ClippedBlob { pixels: b.pixels, bounds: near, mounted: b.mounted, transform: *t, icon_scale });
         }
     }
     out

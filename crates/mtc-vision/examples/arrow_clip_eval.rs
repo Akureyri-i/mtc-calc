@@ -35,7 +35,7 @@ fn old_estimate(pixels: &[(i32, i32)]) -> Option<(f64, f64)> {
     let skew: f64 = pixels.iter().map(|p| ((f64::from(p.0) - cx) * ax + (f64::from(p.1) - cy) * ay).powi(3)).sum();
     let (fx, fy) = if skew >= 0.0 { (ax, ay) } else { (-ax, -ay) };
     let pivot = (cx + 0.5 + PIVOT_AHEAD * fx, cy + 0.5 + PIVOT_AHEAD * fy);
-    let blob = WhiteBlob { pixels: pixels.to_vec(), pivot, forward: (fx, fy), heading_deg: 0.0, mounted: true, size: (bw, bh), clipped: false };
+    let blob = WhiteBlob { pixels: pixels.to_vec(), pivot, forward: (fx, fy), heading_deg: 0.0, mounted: true, size: (bw, bh), clipped: false, near_edge: false, whole_sized: true, bbox: (0, 0, 0, 0) };
     (template().score(&blob) >= MIN_SHAPE_SCORE).then_some(pivot)
 }
 

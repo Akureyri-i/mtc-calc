@@ -72,6 +72,10 @@ pub struct FrameMeta {
     /// Cursor in frame coordinates (can lie outside the frame).
     pub cursor: Option<(i32, i32)>,
     pub roblox_foreground: bool,
+    /// What the saved frame keeps (`mtc_vision::kept::Keep`: "hud", "bottom"), the rest painted
+    /// black; absent for a whole frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 /// A game key (F, M, X, 1–6) pressed or released while Roblox was in front.

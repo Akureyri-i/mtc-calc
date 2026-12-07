@@ -37,7 +37,7 @@ use crate::window;
 /// Window size at 150 % display scaling (physical pixels; `SettingsState::scale` times this on
 /// screen).
 pub const WIDTH: i32 = 880;
-const HEIGHT: i32 = 1100;
+const HEIGHT: i32 = 1156;
 const PAD: f32 = 32.0;
 const HEADER_H: f32 = 64.0;
 /// A section's caption, with the space above it.
@@ -54,6 +54,16 @@ const CONTROL_H: f32 = 42.0;
 /// A stepper: − and + buttons round the value.
 const STEP_W: f32 = 46.0;
 const STEP_VALUE_W: f32 = 132.0;
+
+/// What the flight cards show beside the profile: the ground around the landing drawn from the map's
+/// layers, the game's own map picture there, or nothing (narrower cards).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlightView {
+    #[default]
+    Terrain,
+    Map,
+    Off,
+}
 
 /// How the aim strip judges "on target".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +159,8 @@ pub enum Setting {
     Flight(bool),
     /// The flight panel's cards folded to their text rows (its own button, not this window).
     FlightFold(bool),
+    /// What the flight cards show beside the profile.
+    FlightView(FlightView),
     Mode(ToleranceMode),
     /// One step down (−1) or up (+1).
     Step(Stepper, i32),
@@ -171,6 +183,7 @@ pub struct SettingsState {
     pub pred: bool,
     /// The flight panel under the minimap is shown.
     pub flight: bool,
+    pub flight_view: FlightView,
     pub mode: ToleranceMode,
     /// Elevation and azimuth tolerance by angle (°).
     pub angle: (f64, f64),
@@ -205,6 +218,47 @@ pub struct ConsentState {
     /// As `SettingsState::scale`.
     pub scale: f32,
 }
+
+/// The checklist: what the calculator sees at each step and what is in the way, drawn in the
+/// settings window's style, centred on the game window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChecklistState {
+    /// Screen position of the game window's client centre.
+    pub centre: (i32, i32),
+    /// As `SettingsState::scale`.
+    pub scale: f32,
+    pub sections: Vec<ChecklistSection>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChecklistSection {
+    pub title: String,
+    pub items: Vec<ChecklistItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChecklistItem {
+    pub name: String,
+    pub value: String,
+    pub status: CheckStatus,
+    /// What to do, under the name.
+    pub fix: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok,
+    /// In the way: what to do is under the name.
+    Problem,
+    /// Not reached yet (no shell loaded, no target).
+    Waiting,
+}
+
+/// The checklist's rows at 150 % (physical px): a step, a step with what to do under it, the
+/// buttons' row.
+const CHECK_ROW_H: f32 = 44.0;
+const CHECK_FIX_ROW_H: f32 = 62.0;
+const CHECK_CAPTION_H: f32 = 38.0;
 
 /// The question's card at 150 % (physical px).
 const CONSENT_W: f32 = 780.0;
@@ -279,6 +333,8 @@ pub struct SettingsWindow {
     scale: f32,
     /// This window shows the startup question instead (`show_consent`).
     consent: Option<ConsentState>,
+    /// This window shows the checklist instead (`show_checklist`).
+    checklist: Option<ChecklistState>,
 }
 
 impl SettingsWindow {
@@ -331,7 +387,7 @@ impl SettingsWindow {
             cell: font(15.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             value: font(18.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         };
-        Ok(Self { hwnd, surface, fonts, shown: None, drawn_in: crate::lang::Language::English, placed: None, hover: None, hits: Vec::new(), pressed: None, scale: 1.0, consent: None })
+        Ok(Self { hwnd, surface, fonts, shown: None, drawn_in: crate::lang::Language::English, placed: None, hover: None, hits: Vec::new(), pressed: None, scale: 1.0, consent: None, checklist: None })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -340,13 +396,16 @@ impl SettingsWindow {
 
     /// On screen.
     pub fn visible(&self) -> bool {
-        (self.shown.is_some() || self.consent.is_some()) && self.placed.is_some()
+        (self.shown.is_some() || self.consent.is_some() || self.checklist.is_some()) && self.placed.is_some()
     }
 
     pub fn rebuild(&mut self) -> windows::core::Result<()> {
         self.surface.rebuild()?;
         if let Some(consent) = self.consent.take() {
             return self.show_consent(Some(&consent));
+        }
+        if let Some(checklist) = self.checklist.take() {
+            return self.show_checklist(Some(&checklist));
         }
         match self.shown.take() {
             Some(shown) => self.show(Some(&shown)),
@@ -424,6 +483,114 @@ impl SettingsWindow {
         self.surface.end()
     }
 
+    /// The checklist drawn offscreen where it would show.
+    pub fn render_checklist_offscreen(graphics: &Rc<Graphics>, state: &ChecklistState, hover: Option<(i32, i32)>) -> windows::core::Result<crate::Layer> {
+        let mut window = Self::with_surface(HWND::default(), Surface::offscreen(graphics, WIDTH as u32, HEIGHT as u32)?)?;
+        window.scale = state.scale;
+        window.hover = hover.map(|p| window.unscaled(p));
+        window.draw_checklist(state)?;
+        let (x, y, w, h) = Self::checklist_rect(state);
+        let full = window.surface.pixels()?;
+        let row = WIDTH as usize * 4;
+        let bgra = (0..h as usize).flat_map(|y| full[y * row..y * row + w as usize * 4].iter().copied()).collect();
+        Ok(crate::Layer { x, y, width: w as u32, height: h as u32, bgra })
+    }
+
+    /// The checklist's height at scale 1.
+    fn checklist_height(state: &ChecklistState) -> f32 {
+        let rows: f32 = state.sections.iter().map(|s| CHECK_CAPTION_H + s.items.iter().map(|i| if i.fix.is_some() { CHECK_FIX_ROW_H } else { CHECK_ROW_H }).sum::<f32>()).sum();
+        (HEADER_H + 8.0 + rows + 18.0 + CONTROL_H + BOTTOM_PAD).min(HEIGHT as f32)
+    }
+
+    /// Where the checklist shows on screen: (left, top, width, height).
+    fn checklist_rect(state: &ChecklistState) -> (i32, i32, i32, i32) {
+        let (w, h) = ((WIDTH as f32 * state.scale).ceil() as i32, (Self::checklist_height(state) * state.scale).ceil() as i32);
+        (state.centre.0 - w / 2, state.centre.1 - h / 2, w, h)
+    }
+
+    /// Shows the checklist, or hides it with `None`.
+    pub fn show_checklist(&mut self, state: Option<&ChecklistState>) -> windows::core::Result<()> {
+        let Some(state) = state else {
+            if self.checklist.take().is_some() {
+                window::hide(self.hwnd);
+                self.placed = None;
+                self.hover = None;
+            }
+            return Ok(());
+        };
+        if self.checklist.as_ref() == Some(state) && self.drawn_in == crate::lang::language() {
+            return Ok(());
+        }
+        self.scale = state.scale;
+        self.draw_checklist(state)?;
+        let (x, y, w, h) = Self::checklist_rect(state);
+        if self.placed != Some((x, y)) {
+            window::place_sized(self.hwnd, x, y, w, h);
+            self.placed = Some((x, y));
+        }
+        self.checklist = Some(state.clone());
+        self.drawn_in = crate::lang::language();
+        Ok(())
+    }
+
+    /// Draws the checklist: a section per stage, each step's state right (a dot: green in order,
+    /// amber in the way, grey not reached) and what to do under it; a problem report and the log
+    /// folder at the bottom.
+    fn draw_checklist(&mut self, state: &ChecklistState) -> windows::core::Result<()> {
+        use crate::panel::DiagAction;
+        let (p, sh) = (palette(), shades());
+        let (w, h) = (WIDTH as f32, Self::checklist_height(state));
+        let right = w - PAD;
+        self.hits.clear();
+        self.surface.set_scale(self.scale);
+        self.surface.begin();
+        self.surface.fill_rect(rect(0.0, 0.0, w, h), sh.card);
+        self.surface.fill_rect(rect(0.0, 0.0, w, HEADER_H), sh.strip);
+        self.txt(t("checklist.title"), &self.fonts.title, PAD, w - HEADER_H, HEADER_H / 2.0, p.white);
+        let close = rect(w - HEADER_H, 0.0, w, HEADER_H);
+        if self.hovered(&close) {
+            self.surface.fill_rect(close, p.hover);
+        }
+        let cross = if self.hovered(&close) { p.white } else { p.grey };
+        let (cx, cy) = (w - HEADER_H / 2.0, HEADER_H / 2.0);
+        self.surface.polyline(&[(cx - 7.0, cy - 7.0), (cx + 7.0, cy + 7.0)], cross, 1.8)?;
+        self.surface.polyline(&[(cx - 7.0, cy + 7.0), (cx + 7.0, cy - 7.0)], cross, 1.8)?;
+        self.hits.push((close, PanelAction::Checklist(false)));
+        self.surface.fill_rect(rect(0.0, HEADER_H - 1.0, w, HEADER_H), sh.edge);
+        let mut y = HEADER_H + 8.0;
+        for section in &state.sections {
+            self.txt(&section.title, &self.fonts.caption, PAD, right, y + CHECK_CAPTION_H - 12.0, p.grey);
+            y += CHECK_CAPTION_H;
+            for item in &section.items {
+                let row_h = if item.fix.is_some() { CHECK_FIX_ROW_H } else { CHECK_ROW_H };
+                let colour = match item.status {
+                    CheckStatus::Ok => p.green,
+                    CheckStatus::Problem => p.amber,
+                    CheckStatus::Waiting => p.grey,
+                };
+                let name_cy = y + CHECK_ROW_H / 2.0;
+                let value_w = self.surface.text_width(&item.value, &self.fonts.name.format)?;
+                self.txt(&item.name, &self.fonts.name, PAD, right - value_w - 40.0, name_cy, p.white);
+                // A box exactly the measured width can trim the text by rounding.
+                self.txt(&item.value, &self.fonts.name, right - value_w, right + 6.0, name_cy, colour);
+                let dot = rect(right - value_w - 20.0, name_cy - 5.0, right - value_w - 10.0, name_cy + 5.0);
+                self.surface.fill_rect(dot, colour);
+                if let Some(fix) = &item.fix {
+                    self.txt(fix, &self.fonts.line, PAD, right, y + CHECK_ROW_H + 6.0, sh.line);
+                }
+                y += row_h;
+                self.surface.fill_rect(rect(PAD, y - 1.0, right, y), sh.rule);
+            }
+        }
+        let cy = h - BOTTOM_PAD - CONTROL_H / 2.0;
+        let logs_w = 210.0;
+        let report_w = 240.0;
+        self.cells(right - logs_w, cy, logs_w, &[(t("checklist.logs"), false, PanelAction::Diag(DiagAction::OpenLogs))], false)?;
+        self.cells(right - logs_w - 12.0 - report_w, cy, report_w, &[(t("checklist.report"), false, PanelAction::Diag(DiagAction::CreateReport))], false)?;
+        self.surface.stroke_rect(rect(0.5, 0.5, w - 0.5, h - 0.5), sh.edge, 1.0);
+        self.surface.end()
+    }
+
     pub fn show(&mut self, state: Option<&SettingsState>) -> windows::core::Result<()> {
         let Some(state) = state else {
             if self.shown.take().is_some() {
@@ -467,6 +634,8 @@ impl SettingsWindow {
         if before != after {
             if let Some(consent) = self.consent.clone() {
                 self.draw_consent(&consent)?;
+            } else if let Some(checklist) = self.checklist.clone() {
+                self.draw_checklist(&checklist)?;
             } else if let Some(state) = self.shown.clone() {
                 self.draw(&state)?;
             }
@@ -651,6 +820,12 @@ impl SettingsWindow {
         rule(&self.surface, y);
         self.named(y, SHORT_ROW_H, t("settings.flight"), None, right - 240.0);
         self.cells(right - 240.0, y + SHORT_ROW_H / 2.0, 120.0, &[(t("settings.show"), state.flight, PanelAction::Set(Setting::Flight(true))), (t("settings.hide"), !state.flight, PanelAction::Set(Setting::Flight(false)))], false)?;
+        y += SHORT_ROW_H;
+        rule(&self.surface, y);
+        self.named(y, SHORT_ROW_H, t("settings.flight_view"), None, right - 300.0);
+        let view = |v: FlightView| (state.flight_view == v, PanelAction::Set(Setting::FlightView(v)));
+        let ((terrain, a), (map, b), (off, c)) = (view(FlightView::Terrain), view(FlightView::Map), view(FlightView::Off));
+        self.cells(right - 300.0, y + SHORT_ROW_H / 2.0, 100.0, &[(t("settings.view_terrain"), terrain, a), (t("settings.view_map"), map, b), (t("settings.off"), off, c)], false)?;
         y += SHORT_ROW_H;
         rule(&self.surface, y);
         self.named(y, SHORT_ROW_H, t("settings.labels"), None, right);

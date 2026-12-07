@@ -44,8 +44,14 @@ fn card(distance: f32, time_s: f32, peak: f32, fired_at: Instant) -> FlightCard 
         charge: Some(("Medium".to_owned(), 1)),
         kind: Some("HE".to_owned()),
         ground: vec![(0.0, 0.0), (distance * 1.06, 0.0)],
+        obstacles: Vec::new(),
+        hit_m: None,
         path,
-        shells: vec![FlightShell { fired_at, time_s, landed: Landing::Flying }],
+        salvo: false,
+        blast: Some((20.7, 49.7)),
+        azimuth: 30.0,
+        top: None,
+        shells: vec![FlightShell { fired_at, time_s, landed: Landing::Flying, offset_m: (0.0, 0.0), window_s: 0.0 }],
     }
 }
 
@@ -55,7 +61,7 @@ fn main() {
     let seconds: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(15);
     let start = Instant::now();
     if std::env::args().any(|a| a == "--offscreen") {
-        let state = FlightState { right: 1500, top: 300, scale: 1.5, folded: false, cards: vec![card(1400.0, 7.0, 60.0, start), card(3500.0, 30.0, 1100.0, start)] };
+        let state = FlightState { right: 1500, top: 300, scale: 1.5, folded: false, view: true, cards: vec![card(1400.0, 7.0, 60.0, start), card(3500.0, 30.0, 1100.0, start)] };
         let took = mtc_overlay::flight_draw_cost(&roblox_font_dir(), &state, 300).expect("draw cost");
         println!("offscreen: {:.3} ms a redraw", took.as_secs_f64() * 1000.0 / 300.0);
         return;
@@ -65,7 +71,7 @@ fn main() {
         let since = now - start;
         let flat = start + Duration::from_secs_f32((since.as_secs_f32() / 7.0).floor() * 7.0);
         let lob = start + Duration::from_secs_f32((since.as_secs_f32() / 30.0).floor() * 30.0);
-        FlightState { right: 1500, top: 300, scale: 1.5, folded: false, cards: vec![card(1400.0, 7.0, 60.0, flat), card(3500.0, 30.0, 1100.0, lob)] }
+        FlightState { right: 1500, top: 300, scale: 1.5, folded: false, view: true, cards: vec![card(1400.0, 7.0, 60.0, flat), card(3500.0, 30.0, 1100.0, lob)] }
     };
     overlay.show_flight(Some(state(start)));
     std::thread::sleep(Duration::from_secs(1));

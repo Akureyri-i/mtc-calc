@@ -16,11 +16,12 @@ use mtc_overlay::{MenuItem, MenuPick, PanelMenu};
 use mtc_vision::FrameView;
 use mtc_vision::bar::{BarLayout, BarReader};
 use crate::card_fit::CardHealth;
-use mtc_vision::loading::{CardCharge, CardText, Charge, CountdownBox, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_progress_in, countdown_shown_in, find_countdown, gunner_bar_bags, gunner_bar_highlight, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_label_among};
+use mtc_vision::loading::{CardCharge, CardText, Charge, CountdownBox, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_progress_in, countdown_shown_in, find_countdown, gunner_bar_bags, gunner_bar_highlight, gunner_bar_key_card, gunner_bar_keyed_bags, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_label_among};
 
 /// The loader layout counts as on screen this long after it was last seen (ms): three reads.
 const LOADER_SEEN_MS: u64 = 600;
 use mtc_vision::loading_state::{Loaded, LoadingEvent, LoadingFrame, LoadingTracker, SlotCharge};
+use mtc_vision::count::CountReader;
 use mtc_vision::text::TextReader;
 
 const READ_INTERVAL_MS: u64 = 200;
@@ -129,6 +130,34 @@ fn charge_word(c: ChargeLevel) -> &'static str {
 const RAN_OUT_MARGIN_MS: u64 = 500;
 /// A new loaded slot or charge on the gunner's bar is taken after this many reads in a row.
 const BAR_SWITCH_READS: u32 = 2;
+/// The cards' value text at the reference (px, `UiLayout::ui_text_px`): the count under the slots
+/// scales about as it does. Its size steps with the game's font sizes, so elsewhere it is found on
+/// the first reads: these multiples of that estimate are all tried, and the one whose reads score
+/// most (summed over their digits: a size that loses a digit scores less) is kept after this many
+/// reads that read something.
+const COUNT_REFERENCE_PX: f64 = 15.45;
+const COUNT_FIT_MULTIPLES: [f32; 7] = [0.88, 0.92, 0.96, 1.0, 1.04, 1.08, 1.12];
+const COUNT_FIT_READS: u32 = 12;
+/// The count is right-aligned: a reading whose units digit sits this share of a digit's spacing
+/// or more off the settled one's lost a digit (10 read as 1, its 0 missed). Read so this many
+/// times in a row it is taken as the count instead (the settled one was the misread), with no
+/// rounds.
+const UNITS_SLACK: f32 = 0.5;
+const COUNT_RETAKE_READS: u32 = 3;
+/// A pod's slot is watched this long (ms) after another slot lights: an emptied pod's last round
+/// shows only as its count turning 0 while the game moves to the next slot.
+const EMPTY_WATCH_MS: u64 = 3_000;
+/// A pod's count dropping more than this between two reads is a misread, not rounds fired; and
+/// between reads close together (`COUNT_GAP_MS`), more than one round and this many a second (the
+/// fastest seen is a BM-21's ripple, about 2 a second; a digit lost to the count's rolling
+/// animation or to the shell icon, 32 read as 3 or 14 as 4, drops ten or more at once).
+const MAX_COUNT_DROP: u32 = 60;
+const MAX_ROUNDS_PER_S: f64 = 3.0;
+/// Rounds of a drop with no F press of their own are timed between the two reads when these are at
+/// most this far apart (ms); after a longer spell out of sight (the full map) only a window is
+/// known. An F press this long before that spell may still be held (a held F fires on its own).
+const COUNT_GAP_MS: u64 = 2_000;
+const HELD_FIRE_MS: u64 = 60_000;
 /// The bar showing no lit slot this many reads in a row, over at least a read interval, after a
 /// loading: fired.
 const FIRED_READS: u32 = 2;
@@ -183,6 +212,10 @@ pub struct ShellPick {
     pub charge_known: bool,
     /// The charge was picked by hand for this shot.
     pub charge_by_hand: bool,
+    /// Where the shell came from: "card" (its loading card), "data" (the only shell flying so at
+    /// the charge), "bar" (the ammo bar's icon), "hand" (picked in the shell list); `None` when
+    /// the read it was taken from did not say.
+    pub source: Option<&'static str>,
 }
 
 impl ShellPick {
@@ -302,6 +335,28 @@ pub struct LoadingPipeline {
     keys_live: bool,
     /// A shot not yet taken by the shot log: between these reads (ms).
     shot: Option<(u64, u64)>,
+    /// A weapon that loads a pod or belt at once (`Shell::salvo`) fires a round each time the count
+    /// under its lit slot drops: the count as settled (slot, value, the last read that showed it),
+    /// another value read once (slot, value, when), and the rounds so told not yet taken (between
+    /// these reads, or at their F press).
+    counts: CountReader,
+    /// Elsewhere than the reference, the template sizes being tried (`COUNT_FIT_MULTIPLES`): each
+    /// with its score so far, and the reads that read something.
+    count_fit: Option<(Vec<(CountReader, f32)>, u32)>,
+    /// The count as settled: slot, value, the last read that showed it (ms) and where its units
+    /// digit sits (px in the count's area).
+    count: Option<(usize, u32, u64, f32)>,
+    /// The F presses of the last `HELD_FIRE_MS` (ms), whether or not a shot took them.
+    recent_fire_keys: std::collections::VecDeque<u64>,
+    /// The bar the count was read on: another (another vehicle, its label not read again yet)
+    /// starts the count over.
+    count_bar: Option<BarLayout>,
+    /// When another slot lit while a pod's slot was counted (`EMPTY_WATCH_MS`).
+    count_left: Option<u64>,
+    /// Another reading: slot, value, its first read (ms), its units digit, and how many reads in a
+    /// row showed it.
+    count_new: Option<(usize, u32, u64, f32, u32)>,
+    rounds: std::collections::VecDeque<(u64, u64)>,
     /// The last shot was timed by an F press (not between screen reads).
     shot_keyed: bool,
     /// The latest time the last shot recorded may have been fired (ms).
@@ -548,6 +603,14 @@ impl LoadingPipeline {
         refresh_wiki_data(std::env::var_os("MTC_AMMO_DATA").is_none());
         Self {
             bar: BarReader::new(),
+            counts: CountReader::new(),
+            count_fit: None,
+            count: None,
+            recent_fire_keys: std::collections::VecDeque::new(),
+            count_bar: None,
+            count_left: None,
+            count_new: None,
+            rounds: std::collections::VecDeque::new(),
             reader: TextReader::new(),
             elsewhere: false,
             countdown_box: None,
@@ -629,9 +692,15 @@ impl LoadingPipeline {
     /// asset at the reference, templates drawn for the configuration elsewhere.
     /// `elsewhere`: the configuration is not the reference, where the countdown bar is looked for
     /// on screen again (it does not follow the bottom group's rule, `find_countdown`).
-    pub fn set_reader(&mut self, reader: TextReader, elsewhere: bool) {
+    pub fn set_reader(&mut self, reader: TextReader, layout: mtc_vision::layout::UiLayout) {
+        let elsewhere = !layout.is_reference();
         self.reader = reader;
         self.elsewhere = elsewhere;
+        // The count under the slots: its text scaled as the cards' values are, in the reference
+        // geometry the bar is read in.
+        let scale = if elsewhere { (f64::from(layout.ui_text_px()[2]) / COUNT_REFERENCE_PX / layout.hud_scale()) as f32 } else { 1.0 };
+        self.counts = CountReader::with_scale(scale);
+        self.count_fit = elsewhere.then(|| (COUNT_FIT_MULTIPLES.iter().map(|k| (CountReader::with_scale(scale * k), 0.0)).collect(), 0));
         self.countdown_box = None;
         self.countdown_finds.clear();
         // Card names read with the old templates (another configuration, or the text size before a
@@ -817,6 +886,9 @@ impl LoadingPipeline {
     }
 
     pub fn take_shot(&mut self) -> Option<(u64, u64)> {
+        if let Some(round) = self.rounds.pop_front() {
+            return Some(round);
+        }
         let shot = self.shot.take();
         shot.filter(|_| self.artillery || self.weapon.is_none())
     }
@@ -860,6 +932,10 @@ impl LoadingPipeline {
     /// F, the fire key, went down at `key_ms` (Roblox in front): the shot it may be is confirmed by
     /// the screen within `FIRE_CONFIRM_MS`, timed at the key.
     pub fn fire_key(&mut self, key_ms: u64) {
+        self.recent_fire_keys.push_back(key_ms);
+        while self.recent_fire_keys.front().is_some_and(|&k| k + 2 * HELD_FIRE_MS < key_ms) {
+            self.recent_fire_keys.pop_front();
+        }
         self.fire_keys.retain(|p| p.until >= key_ms);
         let early = self.last_progress.is_some_and(|(t, p)| key_ms.saturating_sub(t) <= 2 * READ_INTERVAL_MS && p < EARLY_PROGRESS);
         let cannot_fire = early;
@@ -980,7 +1056,8 @@ impl LoadingPipeline {
         let menu = read_menu(view, origin);
         if !full {
             // A probe between full reads: only what tells a shot.
-            let (_, _, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
+            let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
+            self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map, now_ms);
             let (countdown, progress) = self.read_countdown(view, origin, now_ms);
             self.shot_by_menu(menu.is_some(), false, None, now_ms);
             self.shot_by_slot(menu.is_some(), lit, countdown, progress, false, full_map, now_ms);
@@ -988,7 +1065,16 @@ impl LoadingPipeline {
         }
         let loader_bar = read_loader_bar(view, origin);
         let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
-        self.label_other = self.label_watch && !full_map && self.watched_label(view, origin) == WatchedLabel::Other;
+        self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map, now_ms);
+        // A rocket whose charge is switched with R (one load fires several, its shells come in
+        // charges): an R key box covers the capsule's cap and first bag, and pressing R opens a
+        // card above the loaded slot with the charge picked, over the weapon's label.
+        let keyed = self.ammo.as_ref().zip(self.weapon.as_ref()).is_some_and(|(a, w)| {
+            let shells = a.shells(w);
+            !shells.is_empty() && shells.iter().all(|s| s.salvo()) && shells.iter().any(|s| s.charge().is_some())
+        });
+        let key_card = layout.as_ref().zip(gunner_slot).filter(|_| keyed).and_then(|(l, slot)| gunner_bar_key_card(view, origin, l, slot));
+        self.label_other = self.label_watch && !full_map && key_card.is_none() && self.watched_label(view, origin) == WatchedLabel::Other;
         let held_bar = label_x.is_none() && held_x.is_some_and(|x| self.bar.layout(view, origin, x).is_some());
         if layout.is_some() || held_bar || menu.as_ref().is_some_and(|m| m.seat == MenuSeat::Gunner) {
             self.gunner_seen = Some(now_ms);
@@ -1001,11 +1087,13 @@ impl LoadingPipeline {
             !shells.is_empty() && shells.iter().all(|s| s.charge().is_none())
         });
         let bar_loaded = layout.as_ref().zip(gunner_slot).and_then(|(l, slot)| {
-            let charge = match (uncharged, gunner_bar_bags(view, origin, l, slot)) {
-                (true, 0 | 1) => SlotCharge::None,
-                (false, 1) => SlotCharge::Selected(Charge::Low),
-                (false, 2) => SlotCharge::Selected(Charge::Medium),
-                (false, 3) => SlotCharge::Selected(Charge::High),
+            let bags = if keyed { gunner_bar_keyed_bags(view, origin, l, slot)? } else { gunner_bar_bags(view, origin, l, slot) };
+            let charge = match (key_card, uncharged, bags) {
+                (Some(c), _, _) => SlotCharge::Selected(c),
+                (None, true, 0 | 1) => SlotCharge::None,
+                (None, false, 1) => SlotCharge::Selected(Charge::Low),
+                (None, false, 2) => SlotCharge::Selected(Charge::Medium),
+                (None, false, 3) => SlotCharge::Selected(Charge::High),
                 _ => return None,
             };
             // Only this weapon's shell types compete (cluster and incendiary look alike).
@@ -1096,9 +1184,10 @@ impl LoadingPipeline {
         }
         let every = if self.weapon.is_none() { WEAPON_SEARCH_MS } else { WEAPON_RECHECK_MS };
         let due = self.last_weapon_read.is_none_or(|t| now_ms.saturating_sub(t) >= every);
-        // Under the full map there is no label where it is read (the vehicle cannot change there).
-        if due && !full_map {
-            self.read_weapon(view, origin, now_ms);
+        // Under the full map too: a player who opens it on boarding would wait for the label until
+        // it closes, with the last vehicle's weapon standing meanwhile.
+        if due {
+            self.read_weapon(view, origin, full_map, now_ms);
         }
         let started = events.iter().any(|e| matches!(e, LoadingEvent::Started { .. }));
         let spent = events.iter().find_map(|e| match e {
@@ -1213,6 +1302,204 @@ impl LoadingPipeline {
     /// gone (`spent`: when that loading began) is a shot whatever else was seen, unless one was
     /// recorded since it began (a shell loaded from the loader seat can go unseen, and the wait for
     /// it then held back the shots after).
+    /// The weapon loads a pod or belt at once (every shell of it `Shell::salvo`).
+    fn salvo_weapon(&self) -> bool {
+        self.ammo.as_ref().zip(self.weapon.as_ref()).is_some_and(|(a, w)| {
+            let shells = a.shells(w);
+            !shells.is_empty() && shells.iter().all(|s| s.salvo())
+        })
+    }
+
+    /// A pod's rounds are being told by its count (`read_count`), and every F press that may have
+    /// fired one was taken by it: the slot going dark with the last round is no round of its own. A
+    /// press the count has not answered (reads far apart, or another vehicle's gun fired before its
+    /// label was read again: a menu popping up after F is never a rocket's) leaves the shot to the
+    /// screen rules.
+    fn counting(&self, now_ms: u64) -> bool {
+        self.salvo_weapon() && self.count.is_some() && !self.fire_keys.iter().any(|p| !p.cannot_fire && Self::open(p.at, p.until, now_ms))
+    }
+
+    /// The count under the gunner's lit slot (or the slot last counted: an emptied pod's slot goes
+    /// dark with its last round), for an artillery weapon. A new value counts once read twice in a
+    /// row. A weapon that loads a pod or belt at once fires a round each time it drops
+    /// (`count_drop`); a gun's drops as each loading starts, only logged. A rise is a refill. Not
+    /// under the menu or on the full map (`hidden`), where the count does not show.
+    fn read_count(&mut self, view: &FrameView, origin: (i32, i32), layout: Option<BarLayout>, lit: Option<usize>, hidden: bool, now_ms: u64) {
+        // Artillery only: a tank's autocannon also carries a spread in the data.
+        if hidden || !self.artillery {
+            return;
+        }
+        let Some(layout) = layout else { return };
+        if self.count_bar != Some(layout) {
+            if self.count.is_some() {
+                log::info!("Slot count: another ammo bar ({} cells), counted again", layout.cells);
+            }
+            self.count = None;
+            self.count_new = None;
+            self.count_bar = Some(layout);
+        }
+        let salvo = self.salvo_weapon();
+        // A pod's slot no longer lit (emptied, the game lights the next slot or Z): watched a moment
+        // longer for its last rounds, its count turning a red 0.
+        let left = match self.count {
+            Some((s, ..)) if lit.is_some() && lit != Some(s) => *self.count_left.get_or_insert(now_ms),
+            _ => {
+                self.count_left = None;
+                now_ms
+            }
+        };
+        if salvo
+            && let Some((s, v, last, units)) = self.count
+            && lit != Some(s)
+            && v > 0
+            && s < layout.shell_slots
+            && now_ms.saturating_sub(left) <= EMPTY_WATCH_MS
+        {
+            if self.counts.read(view, origin, &layout, s).is_some_and(|c| c.value == 0) {
+                if self.count_new.is_some_and(|n| n.0 == s && n.1 == 0) {
+                    let first = self.count_new.take().map_or(now_ms, |n| n.2);
+                    self.count = Some((s, 0, now_ms, units));
+                    self.count_drop(s, v, 0, last, first);
+                } else {
+                    self.count_new = Some((s, 0, now_ms, units, 1));
+                }
+            }
+            return;
+        }
+        let Some(slot) = lit.or(self.count.map(|c| c.0).filter(|_| salvo)).filter(|&s| s < layout.shell_slots) else { return };
+        let read = match self.count_fit.as_mut() {
+            // Every size being tried reads; this read takes the best of them.
+            Some((sizes, reads)) => {
+                let all: Vec<Option<mtc_vision::count::Count>> = sizes.iter().map(|(r, _)| r.read(view, origin, &layout, slot)).collect();
+                for ((_, sum), c) in sizes.iter_mut().zip(&all) {
+                    *sum += c.map_or(0.0, |c| c.total);
+                }
+                *reads += u32::from(all.iter().any(Option::is_some));
+                let best = all.iter().flatten().copied().max_by(|a, b| a.total.total_cmp(&b.total));
+                if *reads >= COUNT_FIT_READS {
+                    let (sizes, _) = self.count_fit.take().expect("count fit");
+                    let (reader, sum) = sizes.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).expect("sizes");
+                    log::info!("Slot count: digits read at {:.3} times the reference size (scored {sum:.1} over {COUNT_FIT_READS} reads)", reader.scale());
+                    self.counts = reader;
+                }
+                best
+            }
+            None => self.counts.read(view, origin, &layout, slot),
+        };
+        crate::diag::note(crate::diag::Event::Health(crate::diag::Health::SlotCount(usize::from(read.is_none()))));
+        let Some(read) = read else { return };
+        let (value, units) = (read.value, read.units_x);
+        let slack = UNITS_SLACK * self.counts.pitch();
+        let same_place = |a: f32| (a - units).abs() <= slack;
+        if let Some((s, v, _, u)) = self.count
+            && s == slot
+            && v == value
+            && same_place(u)
+        {
+            self.count = Some((s, v, now_ms, u));
+            self.count_new = None;
+            return;
+        }
+        let reads = match self.count_new {
+            Some((s, v, first, u, n)) if s == slot && v == value && same_place(u) => {
+                self.count_new = Some((s, v, first, u, n + 1));
+                n + 1
+            }
+            _ => {
+                self.count_new = Some((slot, value, now_ms, units, 1));
+                1
+            }
+        };
+        let first = self.count_new.map_or(now_ms, |n| n.2);
+        match self.count {
+            // A digit lost or gained by the count's own place: a misread, unless it holds.
+            Some((s, v, _, u)) if s == slot && !same_place(u) => {
+                if reads >= COUNT_RETAKE_READS {
+                    log::info!("Slot count (slot {}): {v} -> {value} read {reads} times with its units digit moved: taken as the count, no rounds", slot + 1);
+                    self.count = Some((slot, value, now_ms, units));
+                    self.count_new = None;
+                    crate::diag::note(crate::diag::Event::Health(crate::diag::Health::SlotCount(2)));
+                }
+            }
+            Some((s, v, last, _)) if s == slot && reads >= 2 => {
+                self.count_new = None;
+                let gap = first.saturating_sub(last);
+                if value < v && gap <= COUNT_GAP_MS && f64::from(v - value) > 1.0 + gap as f64 / 1000.0 * MAX_ROUNDS_PER_S {
+                    log::info!("Slot count (slot {}): {v} -> {value} read {gap} ms apart, faster than rounds fire: taken as a misread", slot + 1);
+                    crate::diag::note(crate::diag::Event::Health(crate::diag::Health::SlotCount(2)));
+                    return;
+                }
+                self.count = Some((slot, value, now_ms, units));
+                match (value < v, salvo) {
+                    (true, true) => self.count_drop(slot, v, value, last, first),
+                    (true, false) => log::info!("Slot count (slot {}): {v} -> {value}", slot + 1),
+                    (false, _) => log::info!("Slot count (slot {}): {v} -> {value}, refilled", slot + 1),
+                }
+            }
+            Some((s, ..)) if s == slot => {}
+            _ if reads >= 2 => {
+                self.count = Some((slot, value, now_ms, units));
+                self.count_new = None;
+                log::info!("Slot count (slot {}): {value}", slot + 1);
+            }
+            _ => {}
+        }
+    }
+
+    /// The count of `slot` went from `from` to `to` between the reads at `last` (the last to show
+    /// `from`) and `first` (the first to show `to`): that many rounds. Each takes an F press made
+    /// in between (the latest ones, a press showing `SHOWN_AFTER_MS` after it). The rest, fired
+    /// with F held, are timed between the two reads; after a spell out of sight (the full map,
+    /// longer than `COUNT_GAP_MS`) they have no time of their own: each is recorded as fired
+    /// somewhere from the spell's first press (or the last read) to the read that showed it, so its
+    /// X is matched by place within that window. With no F pressed in a long while before, a drop
+    /// is no rounds.
+    fn count_drop(&mut self, slot: usize, from: u32, to: u32, last: u64, first: u64) {
+        let n = from - to;
+        if n > MAX_COUNT_DROP {
+            log::info!("Pod count (slot {}): {from} -> {to} read, too great a drop: taken as a misread", slot + 1);
+            return;
+        }
+        let (soonest, latest) = SHOWN_AFTER_MS;
+        let mut presses: Vec<u64> = self.fire_keys.iter().filter(|p| !p.cannot_fire && p.at + soonest <= first && p.at + latest > last).map(|p| p.at).collect();
+        presses.sort_unstable();
+        let spell_from = presses.first().copied().filter(|&k| k > last).unwrap_or(last);
+        let keyed = presses.split_off(presses.len() - presses.len().min(n as usize));
+        let mut unkeyed = n as usize - keyed.len();
+        // A round the screen rules recorded between the two reads (its press then still open, the
+        // slot went dark first) is one of these.
+        let screened = unkeyed > 0 && self.last_shot_ms.is_some_and(|t| t > last && t <= first);
+        if screened {
+            unkeyed -= 1;
+        }
+        let gap = first - last;
+        let held = self.recent_fire_keys.iter().any(|&k| k + HELD_FIRE_MS >= last && k <= first);
+        let (window, note) = if unkeyed == 0 {
+            (None, String::new())
+        } else if gap <= COUNT_GAP_MS {
+            (Some((last, first)), String::new())
+        } else if held {
+            (Some((spell_from, first)), format!(", {unkeyed} fired out of sight, known only between {:.2} and {:.2} s", spell_from as f64 / 1000.0, first as f64 / 1000.0))
+        } else {
+            (None, format!(", {unkeyed} not recorded (no F pressed before)"))
+        };
+        if let Some(w) = window {
+            self.rounds.extend(std::iter::repeat_n(w, unkeyed));
+        }
+        self.rounds.extend(keyed.iter().map(|&k| (k, k)));
+        self.fire_keys.retain(|p| p.at > first || !(p.at + latest > last));
+        self.last_shot_ms = Some(first);
+        log::info!(
+            "Fired: pod count (slot {}) {from} -> {to} between {:.2} and {:.2} s: {n} round{}, {} at F{}{note}",
+            slot + 1,
+            last as f64 / 1000.0,
+            first as f64 / 1000.0,
+            if n == 1 { "" } else { "s" },
+            keyed.len(),
+            if screened { ", 1 recorded already as the slot went dark" } else { "" },
+        );
+    }
+
     fn shot_by_menu(&mut self, menu_shown: bool, started: bool, spent: Option<u64>, now_ms: u64) {
         let loaded_before = self.tracker.loaded().is_some() || self.ran_out || self.lit_since_shot;
         let menu_popped = menu_shown && !self.menu_was_shown;
@@ -1260,6 +1547,15 @@ impl LoadingPipeline {
                 return;
             }
             self.lit_since_shot = false;
+            if self.counting(now_ms) {
+                self.fired = true;
+                self.fired_reads = 0;
+                self.awaiting_load = true;
+                self.reload_seen = false;
+                self.reload_low = None;
+                log::info!("{what}: the pod's rounds are told by its count");
+                return;
+            }
             let keys = self.no_key_note(by_screen, now_ms);
             match self.timed_by_key(by_screen, now_ms) {
                 Some(shot) => {
@@ -1356,6 +1652,13 @@ impl LoadingPipeline {
                     self.lit_since_shot = false;
                     let change = self.unlit_since.unwrap_or(dark);
                     let by_screen = (self.last_lit_ms.filter(|&t| t <= change).unwrap_or(change), change);
+                    if self.counting(now_ms) {
+                        self.awaiting_load = true;
+                        self.reload_seen = false;
+                        self.reload_low = None;
+                        log::info!("No lit slot on the ammo bar: the pod's rounds are told by its count");
+                        return;
+                    }
                     let keys = self.no_key_note(by_screen, now_ms);
                     match self.timed_by_key(by_screen, now_ms) {
                         Some(shot) => {
@@ -1406,6 +1709,7 @@ impl LoadingPipeline {
             by_hand: false,
             charge_known: true,
             charge_by_hand: false,
+            source: Some("bar"),
         };
         let name = pick.shell.name.clone();
         self.current = Some(pick);
@@ -1441,14 +1745,20 @@ impl LoadingPipeline {
         self.cost[slot].1 += 1;
     }
 
-    fn read_weapon(&mut self, view: &FrameView, origin: (i32, i32), now_ms: u64) {
-        // An attempt counts whether or not a label shows (none under the full map): at most one
-        // per `WEAPON_RECHECK_MS`.
+    fn read_weapon(&mut self, view: &FrameView, origin: (i32, i32), full_map: bool, now_ms: u64) {
+        // An attempt counts whether or not a label shows: at most one per `WEAPON_RECHECK_MS`.
         self.last_weapon_read = Some(now_ms);
         let c = crate::stats::cycles();
-        let label = read_weapon_label_among(view, origin, &self.reader, &self.labels);
+        // Under the full map the bar collapses and the gunner's box moves down; the loader's strip
+        // is not there.
+        let label = if full_map {
+            mtc_vision::loading::read_weapon_box_among(view, (origin.0, origin.1 + mtc_vision::loading::FULL_MAP_WEAPON_SHIFT), &self.reader, &self.labels)
+        } else {
+            read_weapon_label_among(view, origin, &self.reader, &self.labels)
+        };
         self.count(1, c);
-        let (Some(_), Some(label)) = (&self.ammo, label) else { return };
+        let (Some(ammo), Some(label)) = (&self.ammo, label) else { return };
+        crate::diag::note(crate::diag::Event::Health(crate::diag::Health::WeaponLabel(ammo.weapon_for_label(&label).is_some())));
         // The label cut off (as while the 2S33 loads) is the same weapon, not a switch.
         if self.vehicle_label.as_deref().is_some_and(|current| mtc_ammo::cut_off_label(&label, current)) {
             return;
@@ -1519,6 +1829,9 @@ impl LoadingPipeline {
         self.fired = false;
         self.fired_reads = 0;
         self.open_bar = None;
+        self.count = None;
+        self.count_new = None;
+        self.rounds.clear();
         self.lit_since_shot = false;
         self.last_lit_ms = None;
         self.awaiting_load = false;
@@ -1625,6 +1938,8 @@ impl LoadingPipeline {
                 self.last_selected.clear();
             }
             self.weapon = Some(weapon.to_owned());
+            self.count = None;
+            self.count_new = None;
         }
         // The decided weapon, not the label as read (a misread label decides nothing).
         let artillery = mtc_ammo::is_artillery_weapon(weapon);
@@ -1634,6 +1949,34 @@ impl LoadingPipeline {
             }
             self.artillery = artillery;
         }
+        self.pick_only_shell();
+    }
+
+    /// A weapon with one shell and no charges in the data: that shell is the one fired, known as
+    /// soon as the weapon is, without waiting for its card or the ammo bar (a rocket pod sat in
+    /// already loaded shows neither). Several shells that fly alike still wait for the bar's icon,
+    /// which tells their names apart.
+    fn pick_only_shell(&mut self) {
+        if self.current.is_some() || !self.artillery {
+            return;
+        }
+        let (Some(ammo), Some(weapon)) = (&self.ammo, &self.weapon) else { return };
+        let [shell] = ammo.shells(weapon) else { return };
+        if shell.charge().is_some() {
+            return;
+        }
+        log::info!("Shell from the data: {weapon} has one shell, {}", shell.name);
+        self.current = Some(ShellPick {
+            weapon: weapon.clone(),
+            slot: 0,
+            shell: shell.clone(),
+            family: vec![shell.clone()],
+            by_hand: false,
+            charge_known: true,
+            charge_by_hand: false,
+            source: Some("data"),
+        });
+        self.shell_source = Some("data");
     }
 
     /// Card text when the cards first show or a card's charge changed since it was read.
@@ -1767,11 +2110,12 @@ impl LoadingPipeline {
             by_hand: false,
             charge_known: charge_known || shell.charge().is_none(),
             charge_by_hand: false,
+            source: Some(if self.cards.get(loaded.slot).is_some_and(Option::is_some) { "card" } else { "data" }),
         };
+        self.shell_source = pick.source;
         if self.current.as_ref() != Some(&pick) {
             self.current = Some(pick);
         }
-        self.shell_source = Some(if self.cards.get(loaded.slot).is_some_and(Option::is_some) { "card" } else { "data" });
         true
     }
 
@@ -1850,6 +2194,7 @@ impl LoadingPipeline {
             by_hand: picked.is_some(),
             charge_known: !charged || shell.charge().is_some() && shell.charge() == want,
             charge_by_hand: charge.is_some(),
+            source: if picked.is_some() { Some("hand") } else { self.shell_source },
         });
     }
 
@@ -1923,6 +2268,7 @@ impl LoadingPipeline {
         self.weapon = Some(weapon.to_owned());
         self.weapon_by_hand = true;
         self.artillery = mtc_ammo::is_artillery_weapon(weapon);
+        self.pick_only_shell();
     }
 
     /// The page the shell list opens on: the shells, or the guns while no gun is known.
@@ -2045,8 +2391,49 @@ mod tests {
         Loaded { slot, charge: SlotCharge::Selected(Charge::Low) }
     }
 
+    /// A weapon with one shell and no charges has it as soon as the weapon is known; one with
+    /// several shells waits for what is read.
+    #[test]
+    fn a_weapon_with_one_shell_has_it_at_once() {
+        let mut p = LoadingPipeline::new();
+        if p.ammo.is_none() {
+            eprintln!("skipped: no ammunition data on this machine");
+            return;
+        }
+        p.weapon = Some("L9A1 165mm".into());
+        p.artillery = true;
+        p.pick_only_shell();
+        let shell = p.shell().expect("the only shell");
+        assert_eq!((shell.shell.name.as_str(), shell.charge_known, shell.source), ("L33A1", true, Some("data")));
+        for weapon in ["155mm M284", "220mm TOS-1A", "227mm M269"] {
+            let mut p = LoadingPipeline::new();
+            p.weapon = Some(weapon.into());
+            p.artillery = true;
+            p.pick_only_shell();
+            assert!(p.shell().is_none(), "{weapon}");
+        }
+    }
+
     /// A shell picked by hand holds for its slot, at the charge read, until Auto; another slot is
     /// read as before; a pick before any loading goes to the next slot loaded.
+    #[test]
+    fn a_pods_count_drop_is_rounds_timed_by_key_reads_or_window() {
+        let mut p = LoadingPipeline::new();
+        p.keys_live();
+        // Two rounds between reads 200 ms apart, one at its F, one held: timed between the reads.
+        p.fire_key(10_000);
+        p.count_drop(0, 12, 10, 9_950, 10_150);
+        assert_eq!(p.rounds.drain(..).collect::<Vec<_>>(), vec![(9_950, 10_150), (10_000, 10_000)]);
+        // F pressed on the full map and held: three rounds counted when it closed 9 s later, the
+        // first at the press, the others known only from it to the read that showed them.
+        p.fire_key(20_000);
+        p.count_drop(0, 10, 7, 19_500, 28_500);
+        assert_eq!(p.rounds.drain(..).collect::<Vec<_>>(), vec![(20_000, 28_500), (20_000, 28_500), (20_000, 20_000)]);
+        // A drop after a long spell with no F in a long while is no rounds.
+        p.count_drop(0, 7, 5, 100_000, 110_000);
+        assert!(p.rounds.is_empty());
+    }
+
     #[test]
     fn a_shell_picked_by_hand_stays_with_its_slot() {
         let mut p = LoadingPipeline::new();

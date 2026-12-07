@@ -79,11 +79,12 @@ fn main() {
         height_m: 6.2,
         azimuth: 131.08,
         precision: Some((1.2, false)),
-        blast_m: Some((49.7, 20.7)),
+        blast_m: Some((49.7, 20.7)), width_m: None,
         low: Some(PlanArc { elevation: 11.62, time_s: 13.9, beyond_reach: false, blocked_m: None, hint_m: None }),
         high: Some(PlanArc { elevation: 71.40, time_s: 41.2, beyond_reach: false, blocked_m: None, hint_m: None }),
         high_chosen: false,
         auto: true,
+        arc_switch: false,
         charges: vec![
             PlanChargeBox { name: "Low".into(), index: 0, band_km: Some((0.3, 2.4)), time_s: None, loaded: true, planned: false },
             PlanChargeBox { name: "Medium".into(), index: 1, band_km: Some((0.9, 3.6)), time_s: Some(13.9), loaded: false, planned: true },

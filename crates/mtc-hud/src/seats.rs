@@ -48,6 +48,17 @@ impl SeatWatch {
         self.menu.as_ref().is_some_and(|m| m.own_known && m.mine() == Some(SeatKind::Gunner))
     }
 
+    /// The menu was read within `within_ms` and does not put the player anywhere but the gunner
+    /// seat (the gunner's, or the player's own row not known yet).
+    pub fn may_be_gunner(&self, now_ms: u64, within_ms: u64) -> bool {
+        self.last_read.is_some_and(|t| now_ms.saturating_sub(t) <= within_ms) && self.menu.as_ref().is_some_and(|m| !m.own_known || m.mine() == Some(SeatKind::Gunner))
+    }
+
+    /// The player's own seat as last read, when the menu knows it.
+    pub fn own_seat(&self) -> Option<SeatKind> {
+        self.own
+    }
+
     /// How many times the player's own seat changed, and became the driver's, so far.
     pub fn seat_changes(&self) -> (u32, u32) {
         (self.changes, self.driver_entries)

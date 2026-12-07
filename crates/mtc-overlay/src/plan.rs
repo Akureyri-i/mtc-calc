@@ -48,6 +48,7 @@ const ROW_H: f32 = 38.0;
 /// Rows shrink to this when many targets would push the card past `MAX_HEIGHT`.
 const ROW_MIN: f32 = 30.0;
 const DETAIL_H: f32 = 58.0;
+const SWITCH_H: f32 = 30.0;
 const ARC_H: f32 = 108.0;
 const CHARGE_H: f32 = 150.0;
 /// The terrain line, and the profile under it when open.
@@ -66,6 +67,26 @@ const PROFILE_GROUND_SHARE: f32 = 0.4;
 /// whole profile (`HeightScale`), with this share of their height as headroom above.
 const PROFILE_FLAT_RELIEFS: f32 = 2.0;
 const PROFILE_HEADROOM: f32 = 0.12;
+/// The profile's icons for what stands on the ground: least heights (px) of a tree, a house and
+/// another object, a house's least width, and their colour (opaque, so a stand's crowns overlap
+/// as one shape).
+const TREE_H: f32 = 10.0;
+const HOUSE_H: f32 = 9.0;
+const HOUSE_W: f32 = 8.0;
+const OTHER_H: f32 = 6.0;
+/// Lower than this (m), something on the ground shows only where an arc may hit it.
+const OBSTACLE_SHOWN_M: f32 = 2.0;
+const OBSTACLE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.56, g: 0.58, b: 0.56, a: 1.0 };
+/// Water on the profile (`draw_water`): the hollow's fill and the surface's line; the drawn depth,
+/// a share of the stretch's width within these px.
+const WATER_FILL: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.25, g: 0.52, b: 0.82, a: 0.62 };
+const WATER_LINE: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.55, g: 0.78, b: 0.98, a: 1.0 };
+const WATER_DEPTH_SHARE: f32 = 0.3;
+const WATER_DEPTH_PX: (f32, f32) = (3.0, 9.0);
+/// The flight cards' small tree icons: crown radius and height (px). Trees a muted green.
+const COMPACT_CROWN: f32 = 3.2;
+const COMPACT_TREE_H: f32 = 9.5;
+const TREE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.52, g: 0.60, b: 0.49, a: 1.0 };
 /// The shell row alone (no target selected).
 const SHELL_H: f32 = 42.0;
 /// A row of the shell list, opened under the SHELL row; the list's top margin.
@@ -144,6 +165,30 @@ pub struct ProfileArc {
     pub used: bool,
     /// Where the ground stops it, short of the target.
     pub stopped: Option<(f32, f32)>,
+    /// `stopped` is where something standing on the ground may stop it (a hint), drawn as that
+    /// thing in amber; else it surely stops there, drawn as a cross.
+    pub hint: bool,
+}
+
+/// What stands on the ground along the profile, by what it looks like; or water over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObstacleKind {
+    Tree,
+    House,
+    Other,
+    /// A stretch of water, `top_m` its surface (the heightmap's ground there being its bed).
+    Water,
+}
+
+/// Something standing on the ground under the line: a stand of trees, a house, another object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileObstacle {
+    pub kind: ObstacleKind,
+    /// Where it starts and ends, m from the gun.
+    pub from_m: f32,
+    pub to_m: f32,
+    /// Its top, m above the gun's ground.
+    pub top_m: f32,
 }
 
 /// What the terrain line says about the selected target's arcs.
@@ -174,6 +219,8 @@ pub struct PlanTerrain {
     pub target_m: f32,
     /// (m from the gun, m above the gun's ground), a little past the target.
     pub ground: Vec<(f32, f32)>,
+    /// What stands on that ground.
+    pub obstacles: Vec<ProfileObstacle>,
     pub arcs: Vec<ProfileArc>,
     /// Where the arc to fire with skims the ground (`TerrainNote::Skims`).
     pub skims: Option<(f32, f32)>,
@@ -188,11 +235,16 @@ pub struct PlanDetail {
     pub precision: Option<(f32, bool)>,
     /// Damage reach and kill radius (m) of the current shell.
     pub blast_m: Option<(f32, f32)>,
+    /// A cluster shell's: the width its bomblets cover across the line of fire (m), shown instead
+    /// of one bomblet's blast.
+    pub width_m: Option<f32>,
     pub low: Option<PlanArc>,
     pub high: Option<PlanArc>,
     pub high_chosen: bool,
     /// The arc was chosen automatically.
     pub auto: bool,
+    /// A switch over the arcs between the automatic arc and the one the player clicked.
+    pub arc_switch: bool,
     pub charges: Vec<PlanChargeBox>,
     pub terrain: Option<PlanTerrain>,
 }
@@ -481,7 +533,7 @@ impl PlanWindow {
             h += NOTICE_H;
         }
         if let Some(d) = &state.detail {
-            h += DETAIL_H + ARC_H + CHARGE_H;
+            h += DETAIL_H + ARC_H + CHARGE_H + if d.arc_switch { SWITCH_H } else { 0.0 };
             if d.terrain.is_some() {
                 h += TERRAIN_H;
             }
@@ -522,42 +574,36 @@ impl PlanWindow {
 
     /// The game's bag capsule: three pills, `bags` filled.
     fn pills(&self, x: f32, cy: f32, bags: u8, color: D2D1_COLOR_F) {
-        let s = &self.surface;
-        for i in 0..3u8 {
-            let bx = x + f32::from(i) * 8.0;
-            if i < bags {
-                s.rounded(rect(bx, cy - 6.0, bx + 6.0, cy + 6.0), 2.0, Some(color), None);
-            } else {
-                s.rounded(rect(bx + 0.5, cy - 5.5, bx + 5.5, cy + 5.5), 2.0, None, Some((D2D1_COLOR_F { a: color.a * 0.6, ..color }, 1.0)));
-            }
-        }
+        self.surface.charge_bags(x, cy, bags, color);
     }
 
     /// A small arc icon: a parabola from the gun to the target, flat or lobbed.
     fn arc_icon(&self, x: f32, y: f32, w: f32, h: f32, high: bool, color: D2D1_COLOR_F) -> windows::core::Result<()> {
-        let lift = if high { 1.0 } else { 0.35 };
-        let points: Vec<(f32, f32)> = (0..=16)
-            .map(|i| {
-                let u = i as f32 / 16.0;
-                (x + w * u, y - h * lift * 4.0 * u * (1.0 - u))
-            })
-            .collect();
-        self.surface.polyline(&points, color, 2.0)?;
-        self.surface.circle(x + w, y, 2.5, color);
-        Ok(())
+        self.surface.arc_glyph(x, y, w, h, high, color, 2.0)
     }
 
     /// The terrain line's words: amber when the ground stops an arc the plan would otherwise fire.
     fn terrain_note(&self, note: &TerrainNote, x: f32, right: f32, cy: f32) -> windows::core::Result<()> {
         let p = palette();
         let f = &self.fonts;
-        let arc = |high: bool| if high { t("common.high") } else { t("common.low") };
+        // A line naming an arc: its icon right before the name, as the arc cards show it (a
+        // charge is named after its bags).
+        let arc_line = |template: &str, high: bool, at_m: f32| -> windows::core::Result<()> {
+            let name = if high { t("common.high") } else { t("common.low") };
+            let line = template.replace("{0}", name).replace("{1}", &thousands(f64::from(at_m)));
+            let (before, after) = line.split_at(line.find(name).unwrap_or(0));
+            let mut x = x;
+            if !before.is_empty() {
+                self.txt(before, &f.value16, x, right, cy, p.amber);
+                x += self.width(before, &f.value16)? + 5.0;
+            }
+            self.arc_icon(x, cy + 5.0, 22.0, 11.0, high, p.amber)?;
+            self.txt(after, &f.value16, x + 30.0, right, cy, p.amber);
+            Ok(())
+        };
         match note {
             TerrainNote::Clear => self.txt(t("terrain.clear"), &f.value16, x, right, cy, p.grey),
-            TerrainNote::OtherArc { high, at_m, hard, .. } => {
-                let key = if *hard { "terrain.hits_at" } else { "terrain.may_block_at" };
-                self.txt(&tf(key, &[&arc(*high), &thousands(f64::from(*at_m))]), &f.value16, x, right, cy, p.amber)
-            }
+            TerrainNote::OtherArc { high, at_m, hard, .. } => arc_line(if *hard { t("terrain.hits_at") } else { t("terrain.may_block_at") }, *high, *at_m)?,
             TerrainNote::LoadedCharge { name, index, at_m } => {
                 let color = charge_color(*index);
                 self.pills(x, cy, index + 1, color);
@@ -565,14 +611,14 @@ impl PlanWindow {
                 let nx = x + 30.0 + self.width(name, &f.value16)? + 6.0;
                 self.txt(&tf("terrain.loaded_hits_at", &[&thousands(f64::from(*at_m))]), &f.value16, nx, right, cy, p.amber);
             }
-            TerrainNote::Skims { high, at_m } => self.txt(&tf("terrain.skims_at", &[&arc(*high), &thousands(f64::from(*at_m))]), &f.value16, x, right, cy, p.amber),
+            TerrainNote::Skims { high, at_m } => arc_line(t("terrain.skims_at"), *high, *at_m)?,
             TerrainNote::Used { high, at_m, auto, hard } => {
-                let text = match (hard, auto) {
-                    (true, true) => tf("terrain.none_clears", &[&arc(*high), &thousands(f64::from(*at_m))]),
-                    (true, false) => tf("terrain.hits_at", &[&arc(*high), &thousands(f64::from(*at_m))]),
-                    (false, _) => tf("terrain.may_block_at", &[&arc(*high), &thousands(f64::from(*at_m))]),
+                let template = match (hard, auto) {
+                    (true, true) => t("terrain.none_clears"),
+                    (true, false) => t("terrain.hits_at"),
+                    (false, _) => t("terrain.may_block_at"),
                 };
-                self.txt(&text, &f.value16, x, right, cy, p.amber);
+                arc_line(template, *high, *at_m)?;
             }
         }
         Ok(())
@@ -593,7 +639,11 @@ impl PlanWindow {
         let heights = t.ground.iter().map(|g| g.1).chain([0.0, t.target_m]);
         let (gmin, gmax) = heights.fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)));
         let apex = t.arcs.iter().flat_map(|a| a.points.iter().map(|q| q.1)).fold(f32::MIN, f32::max);
-        let scale = HeightScale::new(gmin, gmax, apex, t.distance_m, pbottom - ptop);
+        // What stands on the ground up to the target counts like an arc's top: under a low arc a
+        // tall building fits in the frame instead of standing many times its share above it.
+        // What starts past the target blocks nothing and may stand above the frame.
+        let tallest = t.obstacles.iter().filter(|o| o.from_m < t.distance_m).map(|o| o.top_m).fold(f32::MIN, f32::max);
+        let scale = HeightScale::new(gmin, gmax, apex.max(tallest), t.distance_m, pbottom - ptop);
         let sy = |h: f32| pbottom - scale.px(h);
         s.push_clip(rect(left - 6.0, ptop - 6.0, right + 6.0, pbottom));
         // The ground, filled down to the frame.
@@ -605,6 +655,9 @@ impl PlanWindow {
         if ridge.len() >= 2 {
             s.polyline(&ridge, rgba(235, 238, 228, 0.62), 1.5)?;
         }
+        draw_water(s, &t.ground, &t.obstacles, &sx, &sy, pbottom)?;
+        let hit = self.obstacle_hits(t, (left, right, end));
+        self.obstacles(t, (left, right, end, ptop - 4.0), &sy, &hit, false)?;
         // Stopped arcs under the one to fire with. Lines by charge, as the map's range rings (the
         // two must not use solid and dashed the other way round): the loaded
         // charge solid and the charge the plan fires with long dashes, both thick; others thin short
@@ -628,6 +681,7 @@ impl PlanWindow {
                 s.dashed_polyline(&points, color, 1.5, (5.0, 5.0))?;
             }
         }
+        self.obstacles(t, (left, right, end, ptop - 4.0), &sy, &hit, true)?;
         s.pop_clip();
         // The gun and the target.
         s.circle(sx(0.0), sy(0.0), 3.5, p.white);
@@ -640,7 +694,7 @@ impl PlanWindow {
         }
         // Where the ground stops an arc: a cross.
         for a in &t.arcs {
-            if let Some((x, h)) = a.stopped {
+            if let Some((x, h)) = a.stopped.filter(|&(x, _)| !hit.iter().any(|&(_, m)| m == x)) {
                 let (cx, cy) = (sx(x), sy(h));
                 let arm = 5.0;
                 for (dx, dy) in [(1.0, 1.0), (1.0, -1.0)] {
@@ -670,6 +724,26 @@ impl PlanWindow {
             self.txt(&text, &f.caption, tl, tl + tw + 2.0, pbottom + 14.0, p.grey);
         }
         Ok(())
+    }
+
+    /// The obstacles an arc may hit: (index in `t.obstacles`, the arc's mark in m) for each mark
+    /// above the ground within an obstacle's span (a few px either side).
+    fn obstacle_hits(&self, t: &PlanTerrain, (left, right, end): (f32, f32, f32)) -> Vec<(usize, f32)> {
+        let slack = 3.0 * end / (right - left);
+        t.arcs
+            .iter()
+            .filter(|a| a.hint)
+            .filter_map(|a| a.stopped)
+            .filter(|&(x, h)| h > ground_at(&t.ground, x) + 1.0)
+            .filter_map(|(x, _)| t.obstacles.iter().position(|o| o.kind != ObstacleKind::Water && x >= o.from_m - slack && x <= o.to_m + slack).map(|i| (i, x)))
+            .collect()
+    }
+
+    /// What stands on the ground (`draw_obstacles`); `hits` (`obstacle_hits`) amber over the arcs.
+    fn obstacles(&self, t: &PlanTerrain, (left, right, end, ceiling): (f32, f32, f32, f32), sy: &dyn Fn(f32) -> f32, hits: &[(usize, f32)], amber: bool) -> windows::core::Result<()> {
+        let sx = |x: f32| left + (right - left) * x / end;
+        let hit: Vec<usize> = hits.iter().map(|&(k, _)| k).collect();
+        draw_obstacles(&self.surface, &t.ground, &t.obstacles, &sx, sy, ceiling, &hit, amber, 1.0)
     }
 
     /// Draws the card from the top down and returns its height.
@@ -819,12 +893,52 @@ impl PlanWindow {
                 self.txt(t("plan.precision"), &f.caption, columns[2], w, cy - 9.0, p.grey);
                 self.txt(&format!("±{m:.1} m"), &f.value16, columns[2], w, cy + 10.0, if coarse { p.amber } else { p.white });
             }
-            if let Some((reach, kill)) = d.blast_m {
+            if let Some(width) = d.width_m {
+                self.txt(t("plan.width"), &f.caption_right, 0.0, w - PAD, cy - 9.0, p.grey);
+                self.txt(&format!("{width:.0} m"), &f.value16_right, 0.0, w - PAD, cy + 10.0, p.white);
+            } else if let Some((reach, kill)) = d.blast_m {
+                // Kill radius, then reach: named as the flight card's view from above names them.
                 self.txt(t("plan.blast"), &f.caption_right, 0.0, w - PAD, cy - 9.0, p.grey);
-                self.txt(&format!("{reach:.1} / {kill:.1} m"), &f.value16_right, 0.0, w - PAD, cy + 10.0, p.white);
+                self.txt(&format!("{kill:.1} / {reach:.1} m"), &f.value16_right, 0.0, w - PAD, cy + 10.0, p.white);
             }
             y += DETAIL_H;
             sep(y);
+
+            // Automatic or the player's arc: a caption and two segments at the right, the one in
+            // force framed amber. Only AUTO is clicked (to go back); choosing the other arc makes
+            // it MANUAL.
+            if d.arc_switch {
+                let cy = y + 12.0 + (SWITCH_H - 12.0) / 2.0;
+                self.txt(t("panel.arc"), &f.caption, PAD, w, cy, p.grey);
+                let segments = [(t("plan.auto"), true), (t("common.manual"), false)];
+                let mut widths = [0.0f32; 2];
+                for (i, (name, _)) in segments.iter().enumerate() {
+                    widths[i] = self.width(name, &f.caption)? + 26.0;
+                }
+                let (top, bottom) = (cy - 11.0, cy + 11.0);
+                let mut x = w - 14.0 - widths.iter().sum::<f32>();
+                for ((name, value), width) in segments.iter().zip(widths) {
+                    let r = rect(x, top, x + width, bottom);
+                    let on = *value == d.auto;
+                    let clickable = !on && *value;
+                    if on {
+                        s.stroke_rect(rect(r.left + 0.75, r.top + 0.75, r.right - 0.75, r.bottom - 0.75), p.amber, 1.5);
+                    } else {
+                        if clickable && self.hovered(&r) {
+                            s.fill_rect(r, p.hover);
+                        }
+                        s.stroke_rect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), edge, 1.0);
+                    }
+                    if clickable {
+                        hits.push((r, PanelAction::ArcAuto));
+                    }
+                    let tw = self.width(name, &f.caption)?;
+                    let color = if on { p.amber } else if clickable { p.grey } else { p.dim };
+                    self.txt(name, &f.caption, r.left + (width - tw) / 2.0, r.right, cy, color);
+                    x += width;
+                }
+                y += SWITCH_H;
+            }
 
             // The arcs: a two-way switch with a visible edge.
             let (bx0, bx1, by0, by1) = (14.0, w - 14.0, y + 12.0, y + ARC_H - 12.0);
@@ -855,8 +969,8 @@ impl PlanWindow {
                 let tag = match (arc.and_then(|a| a.blocked_m), arc.and_then(|a| a.hint_m), chosen && d.auto) {
                     (Some(_), _, _) => Some((t("plan.blocked"), if chosen { p.ink_alert } else { p.amber })),
                     (None, Some(_), _) => Some((t("plan.may_hit"), if chosen { p.ink } else { p.amber })),
-                    (None, None, true) => Some((t("plan.auto"), sc)),
-                    (None, None, false) => None,
+                    (None, None, true) if !d.arc_switch => Some((t("plan.auto"), sc)),
+                    (None, None, _) => None,
                 };
                 if let Some((tag, color)) = tag {
                     let nw = self.width(name, &f.arc)?;
@@ -1084,6 +1198,173 @@ impl PlanWindow {
     }
 }
 
+/// What stands on the ground, as icons on the ground line: trees as round crowns on trunks,
+/// houses with gabled roofs, other objects as blocks. A schematic: each is at least an icon's
+/// size (taller when the heightmap has it taller), a stand of trees gets a crown every few px
+/// and a row of houses a roof every few. `hits` (`obstacle_hits`) draw amber with a dark rim,
+/// over the arcs, in place of a cross; `amber` picks those, else the rest.
+pub(crate) fn draw_obstacles(s: &Surface, ground: &[(f32, f32)], obstacles: &[ProfileObstacle], sx: &dyn Fn(f32) -> f32, sy: &dyn Fn(f32) -> f32, ceiling: f32, hits: &[usize], amber: bool, size: f32) -> windows::core::Result<()> {
+    let p = palette();
+    let rim = rgba(14, 17, 19, 0.9);
+    let (tree_h, house_h, house_w, other_h) = (TREE_H * size, HOUSE_H * size, HOUSE_W * size, OTHER_H * size);
+    for (i, o) in obstacles.iter().enumerate() {
+        if o.kind == ObstacleKind::Water || hits.contains(&i) != amber {
+            continue;
+        }
+        // Low things (grass, bushes, the heightmap's own unevenness) only where an arc may
+        // hit them.
+        if !amber && o.top_m - ground_at(ground, (o.from_m + o.to_m) / 2.0) < OBSTACLE_SHOWN_M {
+            continue;
+        }
+        let color = if amber { p.amber } else if o.kind == ObstacleKind::Tree { TREE_COLOR } else { OBSTACLE_COLOR };
+        let (x0, x1) = (sx(o.from_m), sx(o.to_m));
+        let c = (x0 + x1) / 2.0;
+        let base = sy(ground_at(ground, (o.from_m + o.to_m) / 2.0)) + 1.0;
+        let tall = base - sy(o.top_m);
+        // Taller than the frame: the icon ends just under its top, so the crown or roof that
+        // tells what it is stays in view.
+        let fit = |min: f32| tall.max(min).min((base - ceiling).max(min));
+        match o.kind {
+            ObstacleKind::Tree => {
+                let h = fit(tree_h);
+                // The crown grows with the tree, so a tall one does not read as a pole.
+                let r = (0.3 * h).clamp(3.5 * size, 6.0 * size);
+                let w = (x1 - x0).max(2.0 * r);
+                let n = ((w - 2.0 * r) / (1.4 * r)).floor().max(0.0) + 1.0;
+                let step = if n > 1.0 { (w - 2.0 * r) / (n - 1.0) } else { 0.0 };
+                let crowns: Vec<f32> = (0..n as usize).map(|i| c - (w - 2.0 * r) / 2.0 + step * i as f32).collect();
+                let cy = base - h + r;
+                if amber {
+                    for &cx in &crowns {
+                        s.fill_rect(rect(cx - 1.75, cy, cx + 1.75, base + 1.0), rim);
+                        s.circle(cx, cy, r + 1.25, rim);
+                    }
+                }
+                for &cx in &crowns {
+                    s.fill_rect(rect(cx - 0.75, cy, cx + 0.75, base), color);
+                    s.circle(cx, cy, r, color);
+                }
+            }
+            ObstacleKind::House => {
+                // Never narrower than a house of its height: a tall block keeps a house's
+                // shape, widened about its middle, and a row is split only into houses that
+                // are each that wide.
+                let h = fit(house_h);
+                let w = (x1 - x0).max(house_w).max(0.7 * h);
+                let n = (w / (house_w + 2.0).max(0.7 * h)).floor().max(1.0);
+                let hw = w / n;
+                let roof = (hw * 0.45).min(h * 0.45).max(3.0);
+                for i in 0..n as usize {
+                    let hl = c - w / 2.0 + hw * i as f32;
+                    let hr = hl + hw - if n > 1.0 { 1.0 } else { 0.0 };
+                    let hc = (hl + hr) / 2.0;
+                    let shape = [(hl, base), (hl, base - h + roof), (hc, base - h), (hr, base - h + roof), (hr, base)];
+                    s.polygon(&shape, Some(color), amber.then_some((rim, 2.0)))?;
+                }
+            }
+            ObstacleKind::Water => {}
+            ObstacleKind::Other => {
+                let (h, w) = (fit(other_h), (x1 - x0).max(3.0));
+                let r = rect(c - w / 2.0, base - h, c + w / 2.0, base);
+                if amber {
+                    s.fill_rect(rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom), rim);
+                }
+                s.fill_rect(r, color);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The water along the profile. The heightmap under water is its surface, level with the banks
+/// (its depth is not in it), so a depth is drawn for it: under the ground line over the stretch,
+/// which is the surface, the bed dips smoothly from bank to bank (`WATER_DEPTH_SHARE` of the
+/// stretch's width deep, within `WATER_DEPTH_PX`) and the hollow is filled; the surface is that
+/// part of the ground line drawn in the water's colour, so both ends are on the ground line. For
+/// the display only: the solutions keep the heightmap's ground.
+pub(crate) fn draw_water(s: &Surface, ground: &[(f32, f32)], obstacles: &[ProfileObstacle], sx: &dyn Fn(f32) -> f32, sy: &dyn Fn(f32) -> f32, floor: f32) -> windows::core::Result<()> {
+    let to_m = |px: f32| (px - sx(0.0)) / (sx(1.0) - sx(0.0));
+    let g = |px: f32| sy(ground_at(ground, to_m(px)));
+    for o in obstacles.iter().filter(|o| o.kind == ObstacleKind::Water) {
+        let (xl, xr) = (sx(o.from_m), sx(o.to_m));
+        let w = xr - xl;
+        if w < 1.0 {
+            continue;
+        }
+        let depth = (WATER_DEPTH_SHARE * w).clamp(WATER_DEPTH_PX.0, WATER_DEPTH_PX.1);
+        let n = (w / 1.5).ceil().max(6.0) as usize;
+        let xs: Vec<f32> = (0..=n).map(|k| xl + w * k as f32 / n as f32).collect();
+        let surface: Vec<(f32, f32)> = xs.iter().map(|&px| (px, g(px))).collect();
+        let bed: Vec<(f32, f32)> = xs.iter().enumerate().map(|(k, &px)| (px, (g(px) + depth * (std::f32::consts::PI * k as f32 / n as f32).sin()).min(floor))).collect();
+        let mut hollow = surface.clone();
+        hollow.extend(bed.iter().rev().copied());
+        s.polygon(&hollow, Some(WATER_FILL), None)?;
+        s.polyline(&bed, rgba(235, 238, 228, 0.62), 1.5)?;
+        s.polyline(&surface, WATER_LINE, 1.5)?;
+    }
+    Ok(())
+}
+
+/// Trees as small icons of one size, for a low profile (the flight cards): trees close together as
+/// one stand of crowns on short trunks. Heights are not to scale: on a low profile a tree to scale
+/// is a pin. `pick` chooses which (by index); `amber` draws them amber with a dark rim (the stand
+/// an arc may meet).
+pub(crate) fn draw_trees_compact(s: &Surface, ground: &[(f32, f32)], obstacles: &[ProfileObstacle], sx: &dyn Fn(f32) -> f32, sy: &dyn Fn(f32) -> f32, pick: &dyn Fn(usize) -> bool, amber: bool) -> windows::core::Result<()> {
+    let colour = if amber { palette().amber } else { TREE_COLOR };
+    let rim = rgba(14, 17, 19, 0.9);
+    let r = COMPACT_CROWN;
+    // Stands: trees within a crown's width of each other drawn as one (px).
+    let mut stands: Vec<(f32, f32)> = Vec::new();
+    for (_, o) in obstacles.iter().enumerate().filter(|&(i, o)| {
+        pick(i) && o.kind == ObstacleKind::Tree && (amber || o.top_m - ground_at(ground, (o.from_m + o.to_m) / 2.0) >= OBSTACLE_SHOWN_M)
+    }) {
+        let (x0, x1) = (sx(o.from_m), sx(o.to_m));
+        match stands.last_mut() {
+            Some(last) if x0 - last.1 <= 2.0 * r => last.1 = last.1.max(x1),
+            _ => stands.push((x0, x1)),
+        }
+    }
+    let to_m = |px: f32| (px - sx(0.0)) / (sx(1.0) - sx(0.0));
+    let base_at = |px: f32| sy(ground_at(ground, to_m(px))) + 0.5;
+    for &(x0, x1) in &stands {
+        let c = (x0 + x1) / 2.0;
+        let w = (x1 - x0).max(2.0 * r);
+        let n = ((w - 2.0 * r) / (1.5 * r)).round().max(0.0) as usize + 1;
+        let step = if n > 1 { (w - 2.0 * r) / (n - 1) as f32 } else { 0.0 };
+        // Every other crown smaller and a pixel lower: a stand's top is not a ruler's edge.
+        let crowns: Vec<(f32, f32, f32)> = (0..n)
+            .map(|k| {
+                let cx = c - (w - 2.0 * r) / 2.0 + step * k as f32;
+                let (rk, dy) = if k % 2 == 1 { (0.85 * r, 1.5) } else { (r, 0.0) };
+                (cx, base_at(cx) - COMPACT_TREE_H + r + dy, rk)
+            })
+            .collect();
+        if amber {
+            for &(cx, cy, rk) in &crowns {
+                s.fill_rect(rect(cx - 1.7, cy, cx + 1.7, base_at(cx) + 1.0), rim);
+                s.circle(cx, cy, rk + 1.25, rim);
+            }
+        }
+        for &(cx, cy, _) in crowns.iter().step_by(2) {
+            s.fill_rect(rect(cx - 0.7, cy, cx + 0.7, base_at(cx)), colour);
+        }
+        for &(cx, cy, rk) in &crowns {
+            s.circle(cx, cy, rk, colour);
+        }
+    }
+    Ok(())
+}
+
+/// The ground's height (m above the gun's ground) `x` m from the gun, between the profile's samples.
+pub(crate) fn ground_at(ground: &[(f32, f32)], x: f32) -> f32 {
+    let i = ground.partition_point(|q| q.0 < x);
+    match (ground.get(i.wrapping_sub(1)), ground.get(i)) {
+        (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0).max(1e-3),
+        (Some(a), None) | (None, Some(a)) => a.1,
+        (None, None) => 0.0,
+    }
+}
+
 /// The terrain profile's heights (m above the gun's ground) to px above the frame's bottom.
 ///
 /// Flat arcs that stay near the ground (their top within two reliefs over the `knee`, a little
@@ -1138,7 +1419,8 @@ impl HeightScale {
     }
 
     pub(crate) fn px(&self, h: f32) -> f32 {
-        if h <= self.knee {
+        // A flat frame is linear all the way, also above its top (a tall building under a low arc).
+        if h <= self.knee || self.span <= self.linear {
             self.linear * (h - self.floor) / (self.knee - self.floor)
         } else {
             self.linear + (self.span - self.linear) * (1.0 + (h - self.knee) / self.soft).ln() / (1.0 + (self.top - self.knee) / self.soft).ln()

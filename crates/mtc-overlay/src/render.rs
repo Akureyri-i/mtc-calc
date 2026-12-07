@@ -660,6 +660,14 @@ impl Surface {
         self.flat_text(s, format, D2D_RECT_F { left, top, right, bottom: top + h }, color);
     }
 
+    /// `text_on_caps` with a dark outline (`outlined_text`): text that reads over a picture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outlined_on_caps(&self, s: &str, format: &IDWriteTextFormat, m: &CapMetrics, left: f32, right: f32, cy: f32, color: D2D1_COLOR_F, outline: D2D1_COLOR_F) {
+        let h = m.height + 8.0;
+        let top = cy - 0.5 + m.cap / 2.0 - m.baseline - (h - m.height) / 2.0;
+        self.outlined_text(s, format, D2D_RECT_F { left, top, right, bottom: top + h }, color, outline);
+    }
+
     /// Rounded rectangle (the game's buttons and key hints), filled or outlined.
     pub fn rounded(&self, rect: D2D_RECT_F, radius: f32, fill: Option<D2D1_COLOR_F>, stroke: Option<(D2D1_COLOR_F, f32)>) {
         use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
@@ -786,22 +794,6 @@ impl Surface {
         unsafe { self.context.PopAxisAlignedClip() }
     }
 
-    /// Dashed circle: `dashes` arcs (as short chords) with gaps of the same length.
-    pub fn dashed_ring(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F, width: f32, dashes: u32) {
-        let step = std::f32::consts::TAU / (2 * dashes) as f32;
-        let segments = 3;
-        unsafe {
-            self.brush.SetColor(&color);
-            for k in 0..dashes {
-                let start = 2.0 * k as f32 * step;
-                for j in 0..segments {
-                    let (a, b) = (start + step * j as f32 / segments as f32, start + step * (j + 1) as f32 / segments as f32);
-                    self.context.DrawLine(Vector2 { X: cx + r * a.cos(), Y: cy + r * a.sin() }, Vector2 { X: cx + r * b.cos(), Y: cy + r * b.sin() }, &self.brush, width, None);
-                }
-            }
-        }
-    }
-
     /// Circle outline of stroke `width`, centred on the radius.
     pub fn ring(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F, width: f32) {
         unsafe {
@@ -830,6 +822,102 @@ impl Surface {
             let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: side, height: side };
             let bitmap = self.context.CreateBitmap(size, Some(bgra.as_ptr().cast()), side * 4, &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE))?;
             self.context.DrawBitmap(&bitmap, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        }
+        Ok(())
+    }
+
+    /// A charge as the game shows it: a capsule of three bags from `x`, centred on `cy`, the first
+    /// `bags` filled in `color` and the rest outlined; 22 px wide.
+    pub fn charge_bags(&self, x: f32, cy: f32, bags: u8, color: D2D1_COLOR_F) {
+        for i in 0..3u8 {
+            let bx = x + f32::from(i) * 8.0;
+            if i < bags {
+                self.rounded(D2D_RECT_F { left: bx, top: cy - 6.0, right: bx + 6.0, bottom: cy + 6.0 }, 2.0, Some(color), None);
+            } else {
+                self.rounded(D2D_RECT_F { left: bx + 0.5, top: cy - 5.5, right: bx + 5.5, bottom: cy + 5.5 }, 2.0, None, Some((D2D1_COLOR_F { a: color.a * 0.6, ..color }, 1.0)));
+            }
+        }
+    }
+
+    /// An arc as a small icon: a parabola from (`x`, `y`) to (`x + w`, `y`), flat (a third of `h`
+    /// high) or lobbed (`h`), a dot at the target's end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc_glyph(&self, x: f32, y: f32, w: f32, h: f32, high: bool, color: D2D1_COLOR_F, width: f32) -> windows::core::Result<()> {
+        let lift = if high { 1.0 } else { 0.35 };
+        let points: Vec<(f32, f32)> = (0..=16)
+            .map(|i| {
+                let u = i as f32 / 16.0;
+                (x + w * u, y - h * lift * 4.0 * u * (1.0 - u))
+            })
+            .collect();
+        self.polyline(&points, color, width)?;
+        self.circle(x + w, y, width * 1.25, color);
+        Ok(())
+    }
+
+    /// A `side` × `side` premultiplied BGRA image drawn into `rect`, its corners rounded `radius`.
+    pub fn rounded_image(&self, bgra: &[u8], side: u32, rect: D2D_RECT_F, radius: f32) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT};
+        unsafe {
+            let bitmap = self.context.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(bgra.as_ptr().cast()), side * 4, &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE))?;
+            let k = (rect.right - rect.left) / side as f32;
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            let placed = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: rect.left, M32: rect.top } };
+            let brush = self.context.CreateBitmapBrush(&bitmap, Some(&props), Some(&placed))?;
+            self.context.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &brush);
+        }
+        Ok(())
+    }
+
+    /// `rect` (corners rounded `radius`) darkened towards its edges: clear out to `from` of `reach`
+    /// px from its middle, `color` at `reach` and beyond.
+    pub fn vignette(&self, rect: D2D_RECT_F, radius: f32, reach: f32, from: f32, color: D2D1_COLOR_F) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+        use windows::Win32::Graphics::Direct2D::{D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1RenderTarget};
+        let stops = [D2D1_GRADIENT_STOP { position: from, color: D2D1_COLOR_F { a: 0.0, ..color } }, D2D1_GRADIENT_STOP { position: 1.0, color }];
+        unsafe {
+            let collection = ID2D1RenderTarget::CreateGradientStopCollection(&self.context, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let centre = Vector2 { X: (rect.left + rect.right) / 2.0, Y: (rect.top + rect.bottom) / 2.0 };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: centre, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: reach, radiusY: reach };
+            let brush = self.context.CreateRadialGradientBrush(&props, None, &collection)?;
+            self.context.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &brush);
+        }
+        Ok(())
+    }
+
+    /// A line from `a` to `b` fading in: clear at `a`, `color` from `full` of the way on; round
+    /// ends.
+    pub fn faded_line(&self, a: (f32, f32), b: (f32, f32), color: D2D1_COLOR_F, width: f32, full: f32) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+        use windows::Win32::Graphics::Direct2D::{ID2D1RenderTarget, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL};
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { a: 0.0, ..color } }, D2D1_GRADIENT_STOP { position: full, color }];
+        unsafe {
+            let collection = ID2D1RenderTarget::CreateGradientStopCollection(&self.context, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: a.0, Y: a.1 }, endPoint: Vector2 { X: b.0, Y: b.1 } };
+            let brush = self.context.CreateLinearGradientBrush(&props, None, &collection)?;
+            let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+                transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+            };
+            let style = self.graphics.factory.CreateStrokeStyle(&round, None)?;
+            self.context.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, &brush, width, &style);
+        }
+        Ok(())
+    }
+
+    /// A line from `a` to `b` fading out at both ends (full along its middle half), over a dark
+    /// halo `width` + 2 wide.
+    pub fn rail(&self, a: (f32, f32), b: (f32, f32), color: D2D1_COLOR_F, width: f32, halo: D2D1_COLOR_F) -> windows::core::Result<()> {
+        let m = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        for (c, w) in [(halo, width + 2.0), (color, width)] {
+            self.faded_line(a, m, c, w, 0.5)?;
+            self.faded_line(b, m, c, w, 0.5)?;
         }
         Ok(())
     }

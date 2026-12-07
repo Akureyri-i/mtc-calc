@@ -27,6 +27,9 @@ const INK_PRESENT: f32 = 40.0;
 /// A label is used when every glyph correlates at least this well with its class.
 const MIN_GLYPH_SCORE: f32 = 0.55;
 const MAX_GLYPH_WIDTH: usize = 12;
+/// A marker label's run wider than `MAX_GLYPH_WIDTH` (touching glyphs) is split no nearer than
+/// this to its ends.
+const MIN_SPLIT_WIDTH: usize = 4;
 /// A glyph has ink in at least this many rows (cap height 11).
 const MIN_GLYPH_ROWS: usize = 6;
 const SHIFT: i32 = 1;
@@ -264,8 +267,9 @@ impl LabelReader {
     /// Reads a marker label ("A7", "B12", "A104"): one letter, then 1–3 digits, no space. Returns
     /// the letter (`None` when the first glyph is not one, or not a squad letter: cut by an icon or
     /// missing) and the number.
-    pub(crate) fn read_marker_text(&self, ink: &[f32], w: usize, h: usize) -> Option<(Option<char>, u32)> {
-        let glyphs = self.marker_glyphs(ink, w, h)?;
+    /// `split`: the label was drawn smaller than the reference and scaled up (`marker_glyphs`).
+    pub(crate) fn read_marker_text(&self, ink: &[f32], w: usize, h: usize, split: bool) -> Option<(Option<char>, u32)> {
+        let glyphs = self.marker_glyphs(ink, w, h, split)?;
         // The first glyph is the letter when it reads as one at least as well as as a digit, or when
         // it reads best as 0: a marker number never starts with 0. D is the letter most like a digit
         // (its grid template correlates 0.80 with the 0, more than the B with the 8, 0.77, which was
@@ -303,7 +307,7 @@ impl LabelReader {
 
     /// The glyphs of a marker label's ink box, left to right: width and ink, `height` rows from
     /// the label's top. `None` unless there are 1–4.
-    pub(crate) fn marker_glyphs(&self, ink: &[f32], w: usize, h: usize) -> Option<Vec<(usize, Vec<f32>)>> {
+    pub(crate) fn marker_glyphs(&self, ink: &[f32], w: usize, h: usize, split: bool) -> Option<Vec<(usize, Vec<f32>)>> {
         let col_has = |x: usize| (0..h).any(|y| ink[y * w + x] > INK_PRESENT);
         let mut runs = Vec::new();
         let mut start = None;
@@ -318,6 +322,22 @@ impl LabelReader {
                 _ => {}
             }
         }
+        // With `split`, glyphs that touch (a label drawn smaller and scaled up to the reference box
+        // loses the one-column gap between the letter and a digit) are split at the column with
+        // the least ink, at least `MIN_SPLIT_WIDTH` from either end; that column goes to neither.
+        let col_rows = |x: usize| (0..h).filter(|&y| ink[y * w + x] > INK_PRESENT).count();
+        let mut pieces = Vec::new();
+        let mut todo: Vec<(usize, usize)> = runs.into_iter().rev().collect();
+        while let Some((a, b)) = todo.pop() {
+            if !split || b - a <= MAX_GLYPH_WIDTH || a + MIN_SPLIT_WIDTH >= b - MIN_SPLIT_WIDTH {
+                pieces.push((a, b));
+                continue;
+            }
+            let x = (a + MIN_SPLIT_WIDTH..b - MIN_SPLIT_WIDTH).min_by_key(|&x| (col_rows(x), x.abs_diff((a + b) / 2))).expect("a column between");
+            todo.push((x + 1, b));
+            todo.push((a, x));
+        }
+        let mut runs = pieces;
         let inked_rows = |&(a, b): &(usize, usize)| (0..h).filter(|&y| (a..b).any(|x| ink[y * w + x] > INK_PRESENT)).count();
         runs.retain(|r| inked_rows(r) >= MIN_GLYPH_ROWS);
         if !(1..=4).contains(&runs.len()) || runs.iter().any(|&(a, b)| b - a > MAX_GLYPH_WIDTH) {
@@ -406,12 +426,12 @@ mod tests {
         let reader = LabelReader::new();
         for (text, letter, number) in [("D3", 'D', 3), ("D10", 'D', 10), ("E7", 'E', 7), ("F12", 'F', 12), ("A4", 'A', 4)] {
             let (ink, w, h) = label_ink(&reader, text);
-            assert_eq!(reader.read_marker_text(&ink, w, h), Some((Some(letter), number)), "{text}");
+            assert_eq!(reader.read_marker_text(&ink, w, h, false), Some((Some(letter), number)), "{text}");
         }
         // A D drawn so like a 0 that the 0 template wins (the worst case: the 0 itself): still the
         // letter D, not the number 12 with no letter.
         let (ink, w, h) = label_ink(&reader, "012");
-        assert_eq!(reader.read_marker_text(&ink, w, h), Some((Some('D'), 12)));
+        assert_eq!(reader.read_marker_text(&ink, w, h, false), Some((Some('D'), 12)));
     }
 
     #[test]

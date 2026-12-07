@@ -59,16 +59,29 @@ developers have not tested.
     shot; since the previous shot, how many times you changed seat or sat in the driver's seat,
     how many times you pressed UPDATE GUN and how far the gun moved; how far the gun position the
     firing solution used was from where the gun was, and how many shots ago it was set; the
-    selected target's position and the angles the solution gave for it. With rocket launchers,
+    selected target's position and the angles the solution gave for it; where the shell was
+    recognised from (the loading card, the ammo bar's icon, the data, or your pick) and whether you
+    picked the charge; whether the shot flew the low or the high arc, and whether and how far out
+    the heightmap's trees and houses stood in its path; for cluster shells, where on the map their
+    bomblets' landing marks showed around the predicted landing, as distances along and across the
+    line of fire (their centre and spread to 0.1 m, and how much showed in each square of 20 m or
+    more) and when each part first showed, and which map views the calculator read them on. With rocket launchers,
     automatic grenade launchers and other weapons that fire several rounds per loading, a press of
     the fire key that no landing was seen for is recorded too (the same, with no landing);
   - one record per run: the calculator's version and build, the Windows version, the graphics card's maker and whether it
-    is dedicated or integrated, the number of CPU threads, the window size and display scaling, how well it found things on screen (how far from where expected, how often something was not found for a while), the text sizes it settled on for the angle readout and the ammo cards, its CPU
-    and memory use, how often it could read the angles, the weapons and maps it recognised, weapon
+    is dedicated or integrated, the number of CPU threads, the window size and display scaling, how well it found things on screen (how far from where expected, how often each part (the angles, the weapon name, the ammo cards, the count under the ammo slots, the map's objective letters and markers, your arrow) was found and read and how the map was recognised, how often something was not found for a while, how often each problem the calculator tells you about (the game's text not English, the angles not found at the gunner seat, the map data failing to download, the map not recognised, Roblox running as administrator) came up and went away), the text sizes it settled on for the angle readout and the ammo cards, its CPU
+    and memory use (and, at its peak, how much was its own, the graphics driver's, the heightmaps'
+    and video memory), how often it could read the angles (in all and on each map) and how often a read was saved because they had not changed, the weapons and maps it recognised, weapon
     names it could not match (the game's text), the shells, charges and guns you picked by hand,
     what it had read for them, your seat then and what its reading was based on, counts of loads, shots and seat menu reads, how the map data downloads
-    went (how many files were missing, arrived or failed, how fast, how often a connection stalled,
-    whether a proxy was used), your settings, and how many times it crashed.
+    went (how many files were missing, arrived or failed, how fast, how often and how long a connection stalled,
+    how much of a file failing part way was lost, whether a proxy was used), how it captures the Roblox window (directly, or
+    picked in Windows' capture picker, with the error code when capturing it directly failed), your settings, and how many times it crashed.
+- **When the Roblox window cannot be captured at all**, the message saying so asks whether to send this to the developers
+  (when statistics are already shared it is sent without asking). Only if you choose to send it, one record goes: besides
+  the calculator's version, the day and a random id, it holds only the Windows version, the graphics card's maker and
+  kind, and the errors (Windows' error code and message, or a fixed phrase such as "closed without a pick"). It does not
+  turn statistics sharing on.
 - **What is never sent:** screenshots, any player's name, chat, key presses, file paths, your
   computer's or your account's name, or the time of day.
 - **Records cannot be traced to you.** Each kind of record carries its own random number made at
@@ -91,17 +104,24 @@ notification area icon, when the panel doesn't show) makes a folder on your PC, 
 as one zip beside it, with:
 
 - `report.txt`: the calculator's version, the window size and scaling, the weapon, your settings,
-  and room for you to describe the problem;
+  the problems the calculator detected, and room for you to describe the problem;
 - `records.jsonl`: this run's statistics records, whether or not sharing is on (left out when no
   game window was being read);
 - `log.txt`: the last 10 minutes of the log, with folder paths replaced by placeholders;
+- `places.json` (when the game window is being read): where in the captured picture each of the
+  screenshots below was taken, the picture's size, the window's client area in it and the display
+  scaling, and where the calculator had found the angle readout, the loading area and the hint row
+  on screen and at what text size, and which map view showed; no picture content;
 - only if *Screenshots* is ticked, or the report is made with *Create problem report with
   screenshots* from the notification area icon, and the game window is being read: pictures of the
   parts of the screen the calculator reads (the angle readout, the loading area, the map view it
-  recognised, the hint row under the full map, the minimap's M key, the seat menu), with the names
+  recognised, the hint row under the full map, the minimap's M key, the two one-pixel lines that tell
+  the sight view, the seat menu), with the names
   in the seat menu blacked out, and the pictures it
   kept of recent moments it failed to read the angle readout, the map view or a loading (only those
-  parts: the angle readout, the hint row under the map and the minimap's M key, the loading area).
+  parts: the angle readout, the hint row under the map and the minimap's M key, the loading area),
+  and of recent shots whose landing was not found or was far from the prediction (the angle readout
+  as the shot was fired, the map view as it was due to land).
   Each is named with the second of the log it was taken at.
 
 Nothing is sent. You decide whether and where to share the zip or the folder, for example in a
