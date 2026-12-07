@@ -1660,7 +1660,7 @@ fn download_summary_line(s: &mtc_maps::DownloadSummary) -> Option<String> {
     }
     let speed = if s.seconds > 0.0 { format!(" ({:.0} KB/s)", s.bytes as f64 / 1024.0 / s.seconds) } else { String::new() };
     Some(format!(
-        "Map data downloads (pictures/heightmaps/terrain layers): missing {:?}, arrived {:?}, failed {:?}; connections not made {}, stalled {}, other failures {}; {} stalls of 5 s or more; {:.1} MB whole in {:.0} s{speed}; {} through the Windows proxy, {} direct after it failed",
+        "Map data downloads (pictures/heightmaps/terrain layers/profile layers): missing {:?}, arrived {:?}, failed {:?}; connections not made {}, stalled {}, other failures {}; {} stalls of 5 s or more; {:.1} MB whole in {:.0} s{speed}; {} through the Windows proxy, {} direct after it failed",
         s.missing,
         s.arrived,
         s.failed,

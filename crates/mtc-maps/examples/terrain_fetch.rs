@@ -29,4 +29,5 @@ fn main() {
         };
         println!("{}: heightmap {heightmap_ms:.0} ms, terrain {status:?} in {fetch_ms:.0} ms, {loaded}", map.id);
     }
+    println!("{:?}", mtc_maps::download_summary());
 }

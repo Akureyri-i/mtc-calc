@@ -447,7 +447,12 @@ fn fetch_profile_layers(folder: &Path, service: &str, slug: &str, entry: &Terrai
             continue;
         }
         let fetched = match sha {
-            Some(sha) if !offline => download_terrain(&format!("{service}/{slug}.{suffix}.png"), sha, &png).is_ok(),
+            Some(sha) if !offline => {
+                note_missing(Kind::Profile, 1);
+                let ok = download_terrain(&format!("{service}/{slug}.{suffix}.png"), sha, &png).is_ok();
+                net::note_file(Kind::Profile, ok);
+                ok
+            }
             _ => false,
         };
         if !fetched {

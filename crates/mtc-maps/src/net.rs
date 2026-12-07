@@ -24,18 +24,20 @@ pub enum Kind {
     Picture,
     Heightmap,
     Terrain,
+    /// The profile panel's layers beside the terrain layer: bare ground, kinds, water.
+    Profile,
 }
 
 /// What the map data downloads did this run. Counts by kind are in `Kind` order (picture,
-/// heightmap, terrain layer).
+/// heightmap, terrain layer, profile layers).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct DownloadSummary {
     /// Files the cache lacked when they were needed: the pictures at start, the heightmap and
     /// terrain layer of each map played.
-    pub missing: [u32; 3],
+    pub missing: [u32; 4],
     /// Files that arrived, and downloads of a file that failed.
-    pub arrived: [u32; 3],
-    pub failed: [u32; 3],
+    pub arrived: [u32; 4],
+    pub failed: [u32; 4],
     /// Failed connections: not connected (no TCP or TLS connection), stalled past the read
     /// timeout, anything else (cut short, an HTTP error, not a PNG).
     pub not_connected: u32,
@@ -57,9 +59,9 @@ pub struct DownloadSummary {
 }
 
 static SUMMARY: Mutex<DownloadSummary> = Mutex::new(DownloadSummary {
-    missing: [0; 3],
-    arrived: [0; 3],
-    failed: [0; 3],
+    missing: [0; 4],
+    arrived: [0; 4],
+    failed: [0; 4],
     not_connected: 0,
     stalled: 0,
     other: 0,
