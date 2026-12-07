@@ -210,7 +210,7 @@ gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 
 The output names the commit and the workflow the file was built from. The SHA-256 of the ammunition data the program carries is in the summary of that workflow run.
 
-To check that the file was built from this source alone, build the tagged commit yourself with `python -I tools/build/package.py`. With Rust 1.99.1 and the C++ toolset the release is linked with, MSVC 14.44.35207 (Visual Studio 2022 17.14), the result is byte for byte the released file, as long as the wiki's ammunition data has not changed since: compare the SHA-256 of the data it carries with the one in the workflow summary. Another C++ toolset builds a program that works the same, with a different checksum.
+To check that the file was built from this source alone, build the tagged commit yourself with `python -I tools/build/package.py`. The script downloads the Windows SDK libraries the release is linked with (Microsoft's NuGet package, version and checksum fixed in the script). With Rust 1.99.1 and the C++ toolset the release is linked with, MSVC 14.44.35207 (Visual Studio 2022 17.14), the result is byte for byte the released file, as long as the wiki's ammunition data has not changed since: compare the SHA-256 of the data it carries with the one in the workflow summary. Another C++ toolset builds a program that works the same, with a different checksum.
 
 ## Credits
 

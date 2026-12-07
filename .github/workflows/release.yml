@@ -33,22 +33,8 @@ jobs:
           rustup toolchain install $toolchain --profile minimal
           "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # The release is linked with the MSVC toolset named in package.py, not the image's newest:
-      # the same commit then builds the same bytes here and on any machine with that toolset.
-      - name: Use the C++ toolset the program is linked with
-        shell: pwsh
-        run: |
-          $msvc = (Select-String -Path tools/build/package.py -Pattern '^MSVC = "(.+)"').Matches[0].Groups[1].Value
-          $short = ($msvc.Split('.')[0..1]) -join '.'
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 -vcvars_ver=$short >nul && set"
-          $keep = 'Path', 'INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'VCToolsInstallDir', 'VCToolsVersion', 'VCToolsRedistDir', 'VSINSTALLDIR', 'VisualStudioVersion', 'VSCMD_ARG_TGT_ARCH', 'VSCMD_ARG_HOST_ARCH', 'VSCMD_VER', 'WindowsSdkDir', 'WindowsSdkBinPath', 'WindowsSdkVerBinPath', 'WindowsSDKLibVersion', 'WindowsSDKVersion', 'UCRTVersion', 'UniversalCRTSdkDir', 'Platform', 'DevEnvDir'
-          foreach ($line in $vars) {
-            if ($line -match '^([^=]+)=(.*)$' -and $keep -contains $Matches[1]) {
-              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            }
-          }
-
+      # package.py links with the MSVC toolset and the Windows SDK libraries it names (not the
+      # image's newest), so the same commit builds the same bytes here and on any machine with them.
       - name: Build and check
         shell: pwsh
         run: python -I tools/build/package.py
