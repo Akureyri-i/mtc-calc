@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: QQ 反馈群 578437313
+    url: https://github.com/Akureyri-i/mtc-calc/blob/main/README.zh-CN.md
+    about: 中文玩家可在 QQ 反馈群提问和反馈问题，群文件里也可以下载计算器。
+  - name: FAQ
+    url: https://github.com/Akureyri-i/mtc-calc#faq
+    about: Game settings the calculator needs, accuracy, display sizes and other common questions.
+  - name: Security problem / 安全问题
+    url: https://github.com/Akureyri-i/mtc-calc/security/advisories/new
+    about: Report a security problem privately, not in a public issue. / 请私下报告，不要发在公开的 issue 里。

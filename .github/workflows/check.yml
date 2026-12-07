@@ -1,0 +1,38 @@
+# Builds and tests a pull request on GitHub's machines, and checks the interface language files.
+# A first-time contributor's run waits for a maintainer's approval (repository setting).
+name: Check
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'Akureyri-i/mtc-calc'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust release the program is built with
+        shell: pwsh
+        run: |
+          $toolchain = (Select-String -Path tools/build/package.py -Pattern '^TOOLCHAIN = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $toolchain --profile minimal
+          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Language files
+        shell: pwsh
+        run: python -I tools/build/check_lang.py
+
+      - name: Build
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --release --locked

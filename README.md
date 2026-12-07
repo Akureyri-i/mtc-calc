@@ -166,7 +166,7 @@ Windows shows this for programs that are not signed with a paid certificate, and
 <details>
 <summary><b>How do I report a problem?</b></summary>
 <br>
-Open the settings (the gear on the panel), click <i>Create report</i> in the Problem report row, and attach the selected zip file to a GitHub issue. If the panel does not appear, right-click the calculator's icon in the notification area and choose <i>Create problem report</i>, or <i>Create problem report with screenshots</i> if the problem is something you can see. From the settings, tick <i>Screenshots</i> for the same. With screenshots the report includes the parts of the screen the calculator reads and pictures from recent moments it failed to recognise something; player names in the seat menu are blacked out.
+Open the settings (the gear on the panel), click <i>Create report</i> in the Problem report row, and attach the selected zip file to an issue opened with the [problem report form](https://github.com/Akureyri-i/mtc-calc/issues/new?template=bug_report.yml). If the panel does not appear, right-click the calculator's icon in the notification area and choose <i>Create problem report</i>, or <i>Create problem report with screenshots</i> if the problem is something you can see. From the settings, tick <i>Screenshots</i> for the same. With screenshots the report includes the parts of the screen the calculator reads and pictures from recent moments it failed to recognise something; player names in the seat menu are blacked out.
 </details>
 
 ## Known issues
@@ -220,4 +220,4 @@ To check that the file was built from this source alone, build the tagged commit
 
 Multicrew Tank Combat and Roblox belong to their respective owners. This is a fan-made tool and is not affiliated with Roblox Corporation or the game's developers.
 
-Released under the [MIT license](LICENSE).
+Released under the [MIT license](LICENSE). Parts are derived from other projects under their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

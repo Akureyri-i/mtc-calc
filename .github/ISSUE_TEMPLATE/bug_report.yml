@@ -1,0 +1,40 @@
+name: Problem report / 问题报告
+description: Something the calculator does wrong or does not recognise / 计算器出错或识别不出
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please create a problem report first: open the settings (the gear on the panel) and click **Create report** in the Problem report row, or right-click the calculator's icon in the notification area and choose **Create problem report**. Tick **Screenshots** when the problem is something you can see. Attach the zip file below.
+
+        请先生成问题报告：单击面板上的齿轮图标打开设置，在“问题报告”一行单击“生成报告”，或右键通知区域中的计算器图标，选择“生成问题报告”。问题与画面显示有关时勾选“附截图”。把生成的 zip 文件附在下面。中文玩家也可以在 QQ 反馈群 578437313 反馈。
+  - type: input
+    id: version
+    attributes:
+      label: Calculator version / 计算器版本
+      description: The first lines of report.txt in the problem report name it. / 问题报告中 report.txt 的开头写有版本号。
+      placeholder: "0.1.8"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version / Windows 版本
+      placeholder: "Windows 11 24H2"
+  - type: input
+    id: display
+    attributes:
+      label: Window size and display scaling / 窗口大小和显示缩放
+      placeholder: "2560×1440, 150%"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / 发生了什么
+      description: What you did, what the calculator showed, and what you expected. / 当时的操作、计算器显示了什么、本应显示什么。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report and screenshots / 问题报告和截图
+      description: Drag the problem report zip and any screenshots or recordings here. / 将问题报告 zip、截图或录屏拖到这里。

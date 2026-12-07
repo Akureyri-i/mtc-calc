@@ -175,7 +175,7 @@ GitHub 在中国大陆访问可能较慢或不稳定，可以加入 QQ 反馈群
 <details>
 <summary><b>遇到问题如何反馈？</b></summary>
 <br>
-单击面板上的齿轮图标打开设置，在“问题报告”一行单击“生成报告”，然后将选中的 zip 文件附到 GitHub Issue 中，或直接发到 QQ 群。面板没有出现时，可右键通知区域中的计算器图标，选择“生成问题报告”；问题与画面显示有关时选择“生成问题报告（附截图）”。在设置里生成时，问题与画面显示有关请勾选“附截图”。附截图时，报告会附上计算器读取的几处画面，以及最近几次识别失败时的画面，座位菜单中的玩家名会被涂黑。
+单击面板上的齿轮图标打开设置，在“问题报告”一行单击“生成报告”，然后用[问题报告表单](https://github.com/Akureyri-i/mtc-calc/issues/new?template=bug_report.yml)新建 Issue 并附上选中的 zip 文件，或直接发到 QQ 群。面板没有出现时，可右键通知区域中的计算器图标，选择“生成问题报告”；问题与画面显示有关时选择“生成问题报告（附截图）”。在设置里生成时，问题与画面显示有关请勾选“附截图”。附截图时，报告会附上计算器读取的几处画面，以及最近几次识别失败时的画面，座位菜单中的玩家名会被涂黑。
 </details>
 
 ## 已知问题
@@ -229,4 +229,4 @@ gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 
 Multicrew Tank Combat 和 Roblox 归各自的所有者所有。本项目为玩家自制工具，与 Roblox 公司及游戏开发方无关。
 
-本项目以 [MIT 许可证](LICENSE) 发布。
+本项目以 [MIT 许可证](LICENSE) 发布。部分代码来自其他项目，按各自的许可证使用，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -1,0 +1,24 @@
+name: Translation / 界面翻译
+description: A new interface language, or a correction to a translation / 新的界面语言，或修改现有翻译
+labels: [translation]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The interface text is in `crates/mtc-overlay/lang/` (`en.json`, `zh-CN.json`). A pull request with the language file is the quickest way; see [CONTRIBUTING.md](https://github.com/Akureyri-i/mtc-calc/blob/main/CONTRIBUTING.md#translations). The game's own words (charges, shell and gun names, key letters) stay in English.
+
+        界面文字在 `crates/mtc-overlay/lang/` 下（`en.json`、`zh-CN.json`）。直接提交语言文件的 Pull Request 最快，见 [CONTRIBUTING.md](https://github.com/Akureyri-i/mtc-calc/blob/main/CONTRIBUTING.md#translations)。游戏自身的词语（装药、弹种和炮名、按键字母）保持英文。
+  - type: input
+    id: language
+    attributes:
+      label: Language / 语言
+      placeholder: "日本語"
+    validations:
+      required: true
+  - type: textarea
+    id: text
+    attributes:
+      label: Texts / 文字
+      description: Which texts, and how they should read. / 哪些文字，应该怎样写。
+    validations:
+      required: true

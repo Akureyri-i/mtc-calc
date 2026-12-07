@@ -1,0 +1,15 @@
+name: Suggestion / 功能建议
+description: Something the calculator could do / 希望计算器增加或改进的功能
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like the calculator to do? / 希望计算器做什么？
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: When would it help? / 在什么情况下有用？
+      description: The situation in the game where you miss it. / 在游戏中的哪种情况下需要它。
