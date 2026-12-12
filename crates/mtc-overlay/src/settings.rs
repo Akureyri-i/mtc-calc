@@ -37,7 +37,7 @@ use crate::window;
 /// Window size at 150 % display scaling (physical pixels; `SettingsState::scale` times this on
 /// screen).
 pub const WIDTH: i32 = 880;
-const HEIGHT: i32 = 1156;
+const HEIGHT: i32 = 1212;
 const PAD: f32 = 32.0;
 const HEADER_H: f32 = 64.0;
 /// A section's caption, with the space above it.
@@ -161,6 +161,8 @@ pub enum Setting {
     FlightFold(bool),
     /// What the flight cards show beside the profile.
     FlightView(FlightView),
+    /// What the line of fire passes by, on the profiles.
+    Scenery(bool),
     Mode(ToleranceMode),
     /// One step down (−1) or up (+1).
     Step(Stepper, i32),
@@ -184,6 +186,8 @@ pub struct SettingsState {
     /// The flight panel under the minimap is shown.
     pub flight: bool,
     pub flight_view: FlightView,
+    /// The profiles draw what the line of fire passes by.
+    pub scenery: bool,
     pub mode: ToleranceMode,
     /// Elevation and azimuth tolerance by angle (°).
     pub angle: (f64, f64),
@@ -325,7 +329,7 @@ pub struct SettingsWindow {
     shown: Option<SettingsState>,
     /// The language it was drawn in (a change redraws it).
     drawn_in: crate::lang::Language,
-    placed: Option<(i32, i32)>,
+    placed: Option<(i32, i32, i32, i32)>,
     hover: Option<(i32, i32)>,
     hits: Vec<(D2D_RECT_F, PanelAction)>,
     pressed: Option<(i32, i32)>,
@@ -439,20 +443,22 @@ impl SettingsWindow {
                 window::hide(self.hwnd);
                 self.placed = None;
                 self.hover = None;
+                self.pressed = None;
             }
             return Ok(());
         };
-        if self.consent.as_ref() == Some(state) {
+        if self.consent.as_ref() == Some(state) && self.drawn_in == crate::lang::language() {
             return Ok(());
         }
         self.scale = state.scale;
         self.draw_consent(state)?;
-        let (x, y, w, h) = Self::consent_rect(state);
-        if self.placed != Some((x, y)) {
-            window::place_sized(self.hwnd, x, y, w, h);
-            self.placed = Some((x, y));
+        let at = Self::consent_rect(state);
+        if self.placed != Some(at) {
+            window::place_sized(self.hwnd, at.0, at.1, at.2, at.3);
+            self.placed = Some(at);
         }
         self.consent = Some(state.clone());
+        self.drawn_in = crate::lang::language();
         Ok(())
     }
 
@@ -515,6 +521,7 @@ impl SettingsWindow {
                 window::hide(self.hwnd);
                 self.placed = None;
                 self.hover = None;
+                self.pressed = None;
             }
             return Ok(());
         };
@@ -523,10 +530,10 @@ impl SettingsWindow {
         }
         self.scale = state.scale;
         self.draw_checklist(state)?;
-        let (x, y, w, h) = Self::checklist_rect(state);
-        if self.placed != Some((x, y)) {
-            window::place_sized(self.hwnd, x, y, w, h);
-            self.placed = Some((x, y));
+        let at = Self::checklist_rect(state);
+        if self.placed != Some(at) {
+            window::place_sized(self.hwnd, at.0, at.1, at.2, at.3);
+            self.placed = Some(at);
         }
         self.checklist = Some(state.clone());
         self.drawn_in = crate::lang::language();
@@ -597,6 +604,7 @@ impl SettingsWindow {
                 window::hide(self.hwnd);
                 self.placed = None;
                 self.hover = None;
+                self.pressed = None;
             }
             return Ok(());
         };
@@ -605,10 +613,11 @@ impl SettingsWindow {
         }
         self.scale = state.scale;
         self.draw(state)?;
-        let at = Self::at(state);
+        let (x, y) = Self::at(state);
+        let (w, h) = Self::size(state);
+        let at = (x, y, w, h);
         if self.placed != Some(at) {
-            let (w, h) = Self::size(state);
-            window::place_sized(self.hwnd, at.0, at.1, w, h);
+            window::place_sized(self.hwnd, at.0, at.1, at.2, at.3);
             self.placed = Some(at);
         }
         self.shown = Some(state.clone());
@@ -618,6 +627,11 @@ impl SettingsWindow {
 
     pub fn press(&mut self, at: (i32, i32)) {
         self.pressed = Some(self.unscaled(at));
+    }
+
+    /// Capture was lost or cancelled: drop any pending click.
+    pub fn cancel(&mut self) {
+        self.pressed = None;
     }
 
     /// The button came up: the click where it went down.
@@ -826,6 +840,10 @@ impl SettingsWindow {
         let view = |v: FlightView| (state.flight_view == v, PanelAction::Set(Setting::FlightView(v)));
         let ((terrain, a), (map, b), (off, c)) = (view(FlightView::Terrain), view(FlightView::Map), view(FlightView::Off));
         self.cells(right - 300.0, y + SHORT_ROW_H / 2.0, 100.0, &[(t("settings.view_terrain"), terrain, a), (t("settings.view_map"), map, b), (t("settings.off"), off, c)], false)?;
+        y += SHORT_ROW_H;
+        rule(&self.surface, y);
+        self.named(y, SHORT_ROW_H, t("settings.scenery"), None, right - 240.0);
+        self.cells(right - 240.0, y + SHORT_ROW_H / 2.0, 120.0, &[(t("settings.show"), state.scenery, PanelAction::Set(Setting::Scenery(true))), (t("settings.hide"), !state.scenery, PanelAction::Set(Setting::Scenery(false)))], false)?;
         y += SHORT_ROW_H;
         rule(&self.surface, y);
         self.named(y, SHORT_ROW_H, t("settings.labels"), None, right);

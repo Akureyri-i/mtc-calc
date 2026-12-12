@@ -5,13 +5,13 @@
 //!   cargo run --release -p mtc-vision --example aim_scale_fit -- <session> label <label_x>
 //!   cargo run --release -p mtc-vision --example aim_scale_fit -- <session> digits <label_x> <label_y> <lx> <ly>
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, TextScale};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let session = Session::open(datasets_dir().join("raw").join(&a[0])).expect("session");
+    let session = Session::open(raw_dir().join(&a[0])).expect("session");
     let frames: Vec<(RgbImage, (i32, i32))> = session
         .frames
         .iter()
@@ -27,7 +27,7 @@ fn main() {
             println!("sx,sy,mean_score,at_place,mean_az,mean_y");
             for sy in steps(0.90, 1.24, 0.02) {
                 for sx in steps(0.90, 1.16, 0.02) {
-                    let reader = AimReader::with_scale(TextScale { label: (sx, sy), digits: (1.0, 1.0) });
+                    let reader = AimReader::with_scale(TextScale { label: (sx, sy), digits: (1.0, 1.0), ..TextScale::REFERENCE });
                     let (mut sum, mut at, mut az, mut n, mut ys) = (0.0f32, 0, 0.0f32, 0, 0i64);
                     for (img, o) in &frames {
                         let view = FrameView::rgb(&img.data, img.width, img.height);
@@ -51,7 +51,7 @@ fn main() {
             println!("dx,dy,read,mean_cost");
             for dy in steps(0.84, 1.16, 0.01) {
                 for dx in steps(0.90, 1.12, 0.01) {
-                    let reader = AimReader::with_scale(TextScale { label, digits: (dx, dy) });
+                    let reader = AimReader::with_scale(TextScale { label, digits: (dx, dy), ..TextScale::REFERENCE });
                     let (mut read, mut cost, mut n) = (0, 0u32, 0);
                     for (img, o) in &frames {
                         let view = FrameView::rgb(&img.data, img.width, img.height);

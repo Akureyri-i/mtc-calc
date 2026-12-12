@@ -27,18 +27,26 @@
 //! Distance and height follow the upstream calculator: horizontal distance on the reference
 //! canvas (normalised distance × map size), height difference = ground at the target − ground at
 //! the gun, both sampled from the heightmap.
+//!
+//! On a map whose ground and obstacles we have (`world`), those decide instead of the heightmap and
+//! the layers made from it: `route.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc as Shared, Mutex};
 
-use mtc_ammo::{ChargeLevel, Shell};
+use mtc_ammo::{ChargeLevel, CrewSeat, Shell};
 use mtc_ballistics::{Arc, Ballistics, LaunchPoint, ReachTable};
-use mtc_maps::{Heightmap, MapInfo};
-use mtc_overlay::ChargeRule;
+use mtc_maps::{Heightmap, MapInfo, World};
+use mtc_overlay::{ChargeRule, PathMeets, Scenery};
+use mtc_vision::seats::SeatKind;
 
 use crate::loading::ShellPick;
 use crate::maps::{GunSighting, MapPipeline};
+use crate::route::{self, Stop, What};
+
+mod cluster;
+pub use cluster::zone;
 
 /// A finer sighting of the arrow this close to the gun position (m) refines it: the V3 minimap
 /// puts the arrow ~6–11 m off the V1 position in the recordings.
@@ -78,6 +86,15 @@ fn occlusion_margin(distance_m: f64) -> f64 {
 /// below the target.
 const TARGET_STRUCTURE_M: f64 = 40.0;
 const STRUCTURE_DIP_M: f64 = 2.0;
+/// Maximum path length (m) a time-fuze shell can fly before airbursting (8 000 studs).
+pub const TIME_FUZE_MAX_PATH_M: f64 = 2880.0;
+
+/// Whether a trajectory at `elevation` to horizontal launch distance `d` exceeds the time-fuze
+/// airburst travel limit for `shell` (data-driven on the shell's decided type, never shell names).
+pub fn time_fuze_airburst_short(shell: Option<&ShellPick>, p: &mtc_ballistics::Projectile, arc: Option<Arc>, d: f64) -> bool {
+    shell.is_some_and(|s| s.known_kind() == Some("TIME FUZE"))
+        && arc.is_some_and(|a| mtc_ballistics::path_length_m(p, a.elevation, d) > TIME_FUZE_MAX_PATH_M)
+}
 
 /// A target on the list: a marker or an objective.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +115,9 @@ pub struct Solution {
     pub azimuth: f64,
     pub low: Option<Arc>,
     pub high: Option<Arc>,
+    /// Time-fuze airburst short of the target on each arc (path length > `TIME_FUZE_MAX_PATH_M`).
+    pub low_airburst: bool,
+    pub high_airburst: bool,
     /// The charge to fire it with and that charge's arc; `None` when no charge of the current
     /// shell reaches it, or no shell is known.
     pub plan: Option<PlanCharge>,
@@ -132,6 +152,27 @@ pub struct PlanCharge {
     /// The arc fired comes down on the target's own building short of the target, which counts
     /// as reaching it.
     pub on_building: bool,
+    /// Time-fuze airburst short of the target on each planned arc.
+    pub low_airburst: bool,
+    pub high_airburst: bool,
+    /// On a map of ours, what stops each arc and what may (`None`: not told apart).
+    pub low_on: (Option<What>, Option<What>),
+    pub high_on: (Option<What>, Option<What>),
+    /// A cluster shell on each arc hits before it can disperse (or exceeds its lifetime first).
+    pub low_no_disperse: bool,
+    pub high_no_disperse: bool,
+}
+
+impl PlanCharge {
+    /// Where the terrain between stops the chosen arc short of the target, if at all.
+    pub fn blocked(&self) -> Option<f64> {
+        if self.high_chosen { self.high_blocked } else { self.low_blocked }
+    }
+
+    /// Whether the chosen arc is a cluster shell that fails to disperse before impact.
+    pub fn no_disperse(&self) -> bool {
+        if self.high_chosen { self.high_no_disperse } else { self.low_no_disperse }
+    }
 }
 
 /// One charge of the current shell for the selected target (the plan panel's charge boxes).
@@ -161,8 +202,11 @@ pub struct Prediction {
     pub map: (f64, f64),
     pub distance_m: f64,
     pub time_s: f64,
-    /// A cluster shell's: how far its bomblets come down to either side of the line of fire (m).
+    /// A cluster shell's, worked out for a shot fired (`FireControl::footprint`): how far the data
+    /// puts its bomblets to either side of the line of fire (m).
     pub half_width_m: Option<f64>,
+    /// On a map of ours, what it comes down on.
+    pub stop: Option<Stop>,
 }
 
 /// How a shot's flight to its predicted landing went (`FireControl::shot_path`).
@@ -175,6 +219,15 @@ pub struct ShotPath {
     /// the landing (m from the gun): `Some(None)` when they do not, `None` on a map without a
     /// terrain layer (the landing already counts them) or when it cannot be told.
     pub objects: Option<Option<f64>>,
+    /// On a map of ours, the first destructible thing in its way (`objects` is where).
+    pub may: Option<route::May>,
+    /// Trajectory arc length (m) from the muzzle to the predicted landing.
+    pub path_m: Option<f64>,
+    /// On a map with published terrain and obstacle data, its data version.
+    pub world_version: Option<u32>,
+    /// On a map of ours, what the predicted landing comes down on ("ground", "water" or an
+    /// obstacle kind).
+    pub lands_on: Option<&'static str>,
 }
 
 /// One shot's flight for the flight panel: the ground along its line of fire a little past where
@@ -195,9 +248,15 @@ pub struct FlightPath {
     pub kind: String,
     /// Fired from a pod or belt loaded at once (`Shell::salvo`).
     pub salvo: bool,
-    /// Its kill radius and blast reach (m); a cluster shell's reach is where its submunitions
-    /// come down on this arc, without a kill radius.
+    /// Its kill radius and blast reach (m); none for a cluster shell whose bomblets spread.
     pub blast: Option<(f64, f64)>,
+    /// A cluster shell's bomblets, in metres from the gun along the line of fire and to its right.
+    pub footprint: Option<Shared<mtc_ballistics::Footprint>>,
+    /// A cluster shell that hits before it can disperse (no footprint is drawn).
+    pub no_disperse: bool,
+    /// On a map of ours, what stands on the line (`ground`, `obstacles` and `water` are empty then)
+    /// and what the path meets.
+    pub scene: Option<(Shared<Scenery>, PathMeets)>,
 }
 
 /// The selected target's terrain profile: the ground along the line from the gun and the
@@ -220,6 +279,10 @@ pub struct TerrainProfile {
     pub obstacles: Vec<ProfileThing>,
     /// The water along the line (`water_along`; none without a water layer).
     pub water: Vec<WaterRun>,
+    /// On a map of ours, what stands on the line (`ground`, `obstacles` and `water` are empty then).
+    pub scenery: Option<Shared<Scenery>>,
+    /// `stopped_map` is where something may stop it, not where it surely stops.
+    pub stopped_maybe: bool,
 }
 
 /// Something standing on the ground along the profile: where (m from the gun), how high its top
@@ -240,22 +303,41 @@ pub enum Kind {
 }
 
 /// Lower than this above the bare ground (m) is the ground's own unevenness, not something on it.
-const THING_MIN_M: f64 = 1.0;
+pub(crate) const THING_MIN_M: f64 = 1.0;
+/// A path on a map of ours is followed down to this far under the gun's floor (m): deeper than any
+/// map's ground lies under another place of it.
+const WORLD_DEEPEST_M: f64 = 1000.0;
+/// What the flight panel's line shows past a landing at least (m).
+const STRUCK_ROOM_M: f64 = 40.0;
+
+/// A shell's kill radius and blast reach (m); none for a cluster shell whose bomblets spread:
+/// its footprint shows where they come down.
+fn blast(shell: &Shell, footprint: &Option<Shared<mtc_ballistics::Footprint>>) -> Option<(f64, f64)> {
+    shell.explosive.as_ref().filter(|_| footprint.is_none()).map(|e| (e.kill_radius, e.radius))
+}
+
+/// Where the line a shell flies along starts: the gun's position moved to the right of `azimuth` by
+/// the launch point's side offset (normalised map coordinates; `size_m` the map's side).
+fn beside(gun: (f64, f64), azimuth: f64, right_m: f64, size_m: f64) -> (f64, f64) {
+    let (sin, cos) = azimuth.to_radians().sin_cos();
+    (gun.0 + cos * right_m / size_m, gun.1 + sin * right_m / size_m)
+}
+
 /// How strongly a slope shades the view from above (per unit of rise over run), and its colours:
 /// olive ground in the game map's tones, dark green trees that keep some of the relief's light,
 /// pale houses with a darker edge and a shadow to the south-east, grey other things, blue water
 /// with a lighter shore.
-const TOP_RELIEF: f32 = 1.6;
-const TOP_GROUND: [f32; 3] = [106.0, 113.0, 90.0];
-const TOP_SHADE: f32 = 56.0;
+pub(crate) const TOP_RELIEF: f32 = 1.6;
+pub(crate) const TOP_GROUND: [f32; 3] = [106.0, 113.0, 90.0];
+pub(crate) const TOP_SHADE: f32 = 56.0;
 const TOP_TREE: [f32; 3] = [50.0, 80.0, 50.0];
 const TOP_TREE_SHADE: f32 = 34.0;
 const TOP_HOUSE: [f32; 3] = [200.0, 197.0, 186.0];
 const TOP_HOUSE_EDGE: [f32; 3] = [120.0, 118.0, 110.0];
-const TOP_HOUSE_SHADOW: f32 = 0.62;
-const TOP_OTHER: [f32; 3] = [146.0, 142.0, 132.0];
-const TOP_WATER: [f32; 3] = [60.0, 108.0, 156.0];
-const TOP_SHORE: [f32; 3] = [104.0, 150.0, 192.0];
+pub(crate) const TOP_HOUSE_SHADOW: f32 = 0.62;
+pub(crate) const TOP_OTHER: [f32; 3] = [146.0, 142.0, 132.0];
+pub(crate) const TOP_WATER: [f32; 3] = [60.0, 108.0, 156.0];
+pub(crate) const TOP_SHORE: [f32; 3] = [104.0, 150.0, 192.0];
 /// Both views from above (drawn and the game's picture) a little less saturated and darker, so
 /// the rings and marks over them stand out.
 const TOP_SATURATION: f32 = 0.85;
@@ -269,7 +351,7 @@ pub fn top_tone(rgb: [f32; 3]) -> [u8; 4] {
 }
 
 /// `values` (`n` × `n`, row by row) averaged over a square `radius` each way, clipped at the edges.
-fn box_blur(values: &[f32], n: usize, radius: usize) -> Vec<f32> {
+pub(crate) fn box_blur(values: &[f32], n: usize, radius: usize) -> Vec<f32> {
     let pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
         let mut out = vec![0.0; n * n];
         for a in 0..n {
@@ -297,10 +379,23 @@ pub struct ProfileArc {
     pub stopped: Option<(f64, f64)>,
     /// `stopped` is where something narrower may stop it (a hint), not where it surely does.
     pub hint: bool,
+    /// On a map of ours, what it meets.
+    pub meets: PathMeets,
 }
 
-/// What a prediction was made from: map, gun, shell, heights' state and the readout.
-type PredictionKey = (String, (f64, f64), String, u8, (f64, f64));
+/// What a prediction was made from: map, gun, mount/seat, weapon/shell, charge certainty, data state, and readout.
+#[derive(Clone, Debug, PartialEq)]
+struct PredictionKey {
+    map: String,
+    gun: (f64, f64),
+    mounted: bool,
+    seat: Option<CrewSeat>,
+    weapon: String,
+    shell: String,
+    charge_known: bool,
+    data: u8,
+    reading: (f64, f64),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recommendation {
@@ -329,24 +424,47 @@ impl Heights {
     }
 }
 
+/// Slack for the readout's rounding at the ends of a gun's elevation range (degrees).
+const RANGE_SLACK_DEG: f64 = 0.05;
+
+/// Whether the gun cannot be laid to `elevation`; never when its range is not known.
+pub fn outside(range: Option<(f64, f64)>, elevation: f64) -> bool {
+    range.is_some_and(|(lo, hi)| elevation < lo - RANGE_SLACK_DEG || elevation > hi + RANGE_SLACK_DEG)
+}
+
+/// How much speaks against an arc, the less the better: 0 clear and dispersing, 1 clear but does
+/// not disperse, 2 and 3 the ground stops it, 4 to 7 the same where the gun cannot be laid to it,
+/// 8 no arc.
+fn drawback(range: Option<(f64, f64)>, arc: Option<Arc>, stopped: bool, no_disperse: bool) -> u8 {
+    arc.map_or(8, |a| 4 * u8::from(outside(range, a.elevation)) + 2 * u8::from(stopped) + u8::from(no_disperse))
+}
+
+/// Whether the arc taken without the player's choice is the high one: only when less speaks against
+/// it than against the low one.
+fn auto_takes_high(range: Option<(f64, f64)>, low: Option<Arc>, high: Option<Arc>, low_stopped: bool, high_stopped: bool, low_no_disperse: bool, high_no_disperse: bool) -> bool {
+    drawback(range, high, high_stopped, high_no_disperse) < drawback(range, low, low_stopped, low_no_disperse)
+}
+
 /// What the last computation was made from.
 #[derive(Clone, Debug, PartialEq)]
 struct Inputs {
     map: String,
     gun: (f64, f64),
     aimpoints: Vec<Aimpoint>,
+    elevation_range: Option<(f64, f64)>,
     selected: Option<String>,
     shell: Option<ShellPick>,
     heights: u8,
     arcs_chosen: Vec<(String, bool)>,
     rule: ChargeRule,
     gun_elevation: Option<f64>,
+    launch: LaunchPoint,
 }
 
 pub struct FireControl {
     background: bool,
     /// The arc the player chose per target (`true`: high); a target not in it gets the
-    /// low arc when that reaches.
+    /// automatic one (`auto_takes_high`).
     arcs_chosen: HashMap<String, bool>,
     /// Reach tables of the loading menu's other shells (keyed "weapon/shell"), those being made on
     /// a thread, and where they arrive: whether a shell reaches needs no full trajectories.
@@ -356,12 +474,16 @@ pub struct FireControl {
     map: Option<&'static MapInfo>,
     /// Map id and its heights.
     heights: Shared<Mutex<(String, Heights)>>,
+    /// Map id and its ground, water and obstacles, where we publish them.
+    world: Shared<Mutex<(String, Option<Shared<World>>)>>,
     /// The map's bare terrain and kinds layers for drawing the profile, when published.
     profile_layers: Shared<Mutex<(String, Option<ProfileLayers>)>>,
     /// Map id and where its picture lies on the reference canvas (u0, v0, u1, v1): portrait and
     /// landscape maps leave transparent margins the range rings stay out of.
     picture: Shared<Mutex<(String, Option<[f64; 4]>)>>,
     gun: Option<GunSighting>,
+    /// The player's seat when the gun position was taken, other than the gunner's.
+    gun_seat: Option<CrewSeat>,
     /// How many times the gun position was taken or replaced (for the shot records: shots fired
     /// since it last changed).
     gun_changes: u32,
@@ -392,11 +514,29 @@ pub struct FireControl {
     rule: ChargeRule,
     /// The readout's elevation rounded to `MOVE_STEP_DEG`, while the rule goes by it.
     gun_elevation: Option<f64>,
+    /// The elevations the gun can be laid to (`plan::gun_range`), when known: the automatic choice
+    /// of arc and charge keeps to them.
+    elevation_range: Option<(f64, f64)>,
     /// The selected target's range change per degree of elevation (m/°) on the loaded shell's low
     /// and high arcs, for the aim tolerance by impact.
     slopes: (Option<f64>, Option<f64>),
-    /// The weapon whose launch point was last printed.
-    launch_printed: Option<String>,
+    /// The weapon, launch point and seat last printed.
+    launch_printed: Option<(String, LaunchPoint, Option<CrewSeat>)>,
+    /// The latest cluster shells' footprints (`cluster`).
+    footprints: Mutex<cluster::Cache>,
+}
+
+/// What an arc meets on the way to a target (m from the gun): where it surely stops, where something
+/// may stop it before that, whether it comes down on the target's own building; and on a map of ours
+/// what the two are.
+struct Way {
+    stop: Option<f64>,
+    /// Time of flight (s) to an early stop on an obstacle or the target's own building; `None`
+    /// when the arc reaches the target unobstructed.
+    stop_t: Option<f64>,
+    hint: Option<f64>,
+    building: bool,
+    on: (Option<What>, Option<What>),
 }
 
 /// The layers the terrain profiles are drawn from, as published for the map: the bare ground and
@@ -491,9 +631,11 @@ impl FireControl {
             traced: mpsc::channel(),
             map: None,
             heights: Shared::new(Mutex::new((String::new(), Heights::Loading))),
+            world: Shared::new(Mutex::new((String::new(), None))),
             profile_layers: Shared::new(Mutex::new((String::new(), None))),
             picture: Shared::new(Mutex::new((String::new(), None))),
             gun: None,
+            gun_seat: None,
             gun_changes: 0,
             aimpoints: Vec::new(),
             selected: None,
@@ -509,9 +651,11 @@ impl FireControl {
             prediction: None,
             predicted_for: None,
             launch_printed: None,
+            footprints: Mutex::default(),
             terrain: None,
             rule: ChargeRule::NearestCharge,
             gun_elevation: None,
+            elevation_range: None,
             slopes: (None, None),
         }
     }
@@ -526,31 +670,52 @@ impl FireControl {
         };
     }
 
+    /// The elevations the current gun can be laid to, `None` when not known.
+    pub fn set_elevation_range(&mut self, range: Option<(f64, f64)>) {
+        self.elevation_range = range;
+    }
+
     /// How far the landing moves per degree of elevation (m/°, positive) on the arc the aim strip
     /// guides to (`aim`), for the aim tolerance by impact.
     pub fn aim_slope(&self) -> Option<f64> {
         let (a, s) = self.selected()?;
         let high = match s.plan.filter(|p| p.loaded) {
             Some(plan) => plan.high_chosen,
-            None if self.arcs_chosen.get(&a.label).copied().unwrap_or(false) => s.high.is_some(),
+            None if self.guides_high(&a.label, s) => s.high.is_some(),
             None => s.low.is_none(),
         };
         if high { self.slopes.1 } else { self.slopes.0 }
     }
 
-    /// `f` of each mapped height layer of the current map (heightmap, terrain layer), for the
-    /// memory report.
+    /// The current map's ground, water and obstacles, once they are in.
+    pub fn world(&self) -> Option<Shared<World>> {
+        let guard = self.world.lock().expect("world lock");
+        guard.1.clone().filter(|_| self.map.is_some_and(|m| m.id == guard.0))
+    }
+
+    /// `f` of each mapped height layer of the current map (heightmap, terrain layer, ground), for
+    /// the memory report.
     pub fn height_layers<R>(&self, f: impl Fn(&[u8]) -> R) -> Vec<R> {
-        match &self.heights.lock().expect("heights lock").1 {
+        let mut layers: Vec<R> = match &self.heights.lock().expect("heights lock").1 {
             Heights::Ready(h, t) => h.iter().chain(t).map(|l| f(l.mapped())).collect(),
             _ => Vec::new(),
-        }
+        };
+        layers.extend(self.world().map(|w| f(w.mapped())));
+        layers
+    }
+
+    /// How far the map's data is: the heightmap's state (`Heights::status`), 4 with our own.
+    fn data_status(&self) -> u8 {
+        if self.world().is_some() { 4 } else { self.heights.lock().expect("heights lock").1.status() }
     }
 
     /// Takes the height layers' pages read so far out of the working set (`Heightmap::release_pages`).
     pub fn release_height_pages(&self) {
         if let Heights::Ready(h, t) = &self.heights.lock().expect("heights lock").1 {
             h.iter().chain(t).for_each(Heightmap::release_pages);
+        }
+        if let Some(world) = self.world() {
+            world.release_pages();
         }
     }
 
@@ -560,10 +725,20 @@ impl FireControl {
     }
 
     /// Works out where the loaded shell lands fired at `reading` (elevation, azimuth: the readout;
-    /// `None` when there is none), when that or the gun, shell or heights changed.
+    /// `None` when there is none), when that or the gun, shell, seat, charge or heights changed.
     pub fn predict(&mut self, reading: Option<(f64, f64)>) {
         let key = match (reading, self.map, self.gun.as_ref(), self.shell.as_ref()) {
-            (Some(r), Some(map), Some(gun), Some(pick)) => (map.id.clone(), gun.map, pick.shell.name.clone(), self.heights.lock().expect("heights lock").1.status(), r),
+            (Some(reading), Some(map), Some(gun), Some(pick)) => PredictionKey {
+                map: map.id.clone(),
+                gun: gun.map,
+                mounted: gun.mounted,
+                seat: self.gun_seat,
+                weapon: pick.weapon.clone(),
+                shell: pick.shell.name.clone(),
+                charge_known: pick.charge_known,
+                data: self.data_status(),
+                reading,
+            },
             _ => {
                 (self.prediction, self.predicted_for) = (None, None);
                 return;
@@ -572,18 +747,28 @@ impl FireControl {
         if self.predicted_for.as_ref() == Some(&key) {
             return;
         }
-        let Some(gun) = self.gun.map(|g| g.map) else { return };
-        self.prediction = self.landing_from(gun, key.4).filter(|p| p.distance_m >= PRED_MIN_M);
+        self.prediction = self.landing_from(key.gun, key.reading, key.seat, Some(key.mounted)).filter(|p| p.distance_m >= PRED_MIN_M);
         self.predicted_for = Some(key);
     }
 
     /// Where the loaded shell lands fired from `gun` (normalised map coordinates) at `reading`
-    /// (elevation, azimuth), over the heightmap (flat where the map has none); `None` without a
-    /// map or a shell, while the heights load, or off the map. The landing prediction fires from
-    /// the solution's gun; the shot log from the arrow at the moment of the shot.
-    pub fn landing_from(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64)) -> Option<Prediction> {
+    /// (elevation, azimuth), over the map's own ground and obstacles where we have them, else the
+    /// heightmap (flat where the map has none); `None` without a map or a shell, while the heights
+    /// load, or off the map. The landing prediction fires from
+    /// the solution's gun; the shot log from the arrow at the moment of the shot. `seat`: where the
+    /// player sat when `gun` was read; `mounted`: whether that arrow was in a vehicle.
+    pub fn landing_from(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), seat: Option<CrewSeat>, mounted: Option<bool>) -> Option<Prediction> {
+        let launch = self.shell.as_ref().map_or_else(LaunchPoint::default, |p| self.launch_seated(&p.weapon, seat, mounted));
         // Not with the charge unknown: which charge flies is not known.
         let (map, pick) = (self.map?, self.shell.as_ref().filter(|p| p.charge_known)?);
+        if let Some(world) = self.world() {
+            let line = route::line(&world, map, beside(gun, azimuth, launch.right_m, map.size_m()), azimuth);
+            let projectile = pick.shell.projectile();
+            // No further than the map's edge: a landing off the map is none.
+            let path = launch.trajectory(&projectile, elevation, line.leaves_m() + 1.0, WORLD_DEEPEST_M);
+            let stop = route::stop(&line, &path, false)?;
+            return Some(Prediction { map: line.at(stop.x_m), distance_m: stop.x_m, time_s: stop.time_s, half_width_m: None, stop: Some(stop) }).filter(|p| (0.0..=1.0).contains(&p.map.0) && (0.0..=1.0).contains(&p.map.1));
+        }
         let guard = self.heights.lock().expect("heights lock");
         let heights = match &guard.1 {
             Heights::Loading => return None,
@@ -596,31 +781,59 @@ impl FireControl {
             Heights::Ready(Some(h), terrain) => terrain.as_ref().unwrap_or(h).height_m(p.0, p.1),
             _ => 0.0,
         };
-        // Azimuth 0° is up the map (−v), 90° to the right (+u).
+        // Azimuth 0° is up the map (−v), 90° to the right (+u); the shell flies beside the arrow's
+        // line by the launch point's side offset.
         let (du, dv) = (azimuth.to_radians().sin(), -azimuth.to_radians().cos());
         let size = map.size_m();
-        let at = |x: f64| (gun.0 + du * x / size, gun.1 + dv * x / size);
+        let at = |x: f64| (gun.0 + (du * x - dv * launch.right_m) / size, gun.1 + (dv * x + du * launch.right_m) / size);
         let base = ground(gun);
         // Not the ground right in front of the gun, as the terrain check (`OCCLUSION_NEAR_M`): the
         // gun's own ground height is off by its position's precision there.
         let along = |x: f64| if x < OCCLUSION_NEAR_M { f64::NEG_INFINITY } else { ground(at(x)) - base };
-        let (launch, projectile) = (self.launch(), pick.shell.projectile());
+        let projectile = pick.shell.projectile();
         launch
             .impact(&projectile, elevation, along)
-            .map(|(x, time_s)| {
-                let half_width_m = pick.shell.cluster.as_ref().and_then(|_| {
-                    let diameter = mtc_ballistics::submunition_blast_diameter(&projectile, elevation, ground(at(x)) - base - launch.height_m);
-                    diameter.is_finite().then(|| mtc_ballistics::studs_to_meters(diameter) / 2.0)
-                });
-                Prediction { map: at(x), distance_m: x, time_s, half_width_m }
-            })
+            .map(|(x, time_s)| Prediction { map: at(x), distance_m: x, time_s, half_width_m: None, stop: None })
             .filter(|p| (0.0..=1.0).contains(&p.map.0) && (0.0..=1.0).contains(&p.map.1))
     }
 
     /// The flight of the loaded shell fired from `gun` at `reading` that comes down at `landing`
-    /// (`landing_from` with the same gun and reading), over the ground the landing was found on.
-    pub fn flight_path(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), landing: &Prediction) -> Option<FlightPath> {
+    /// (`landing_from` with the same gun, reading, seat and mount state), over the ground the
+    /// landing was found on.
+    pub fn flight_path(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), landing: &Prediction, seat: Option<CrewSeat>, mounted: Option<bool>) -> Option<FlightPath> {
         let (map, pick) = (self.map?, self.shell.as_ref().filter(|p| p.charge_known)?);
+        let launch = self.launch_seated(&pick.weapon, seat, mounted);
+        // Before the heights are locked below: the footprint locks them itself.
+        let footprint = self.footprint_seated(&pick.weapon, &pick.shell, gun, (elevation, azimuth), seat, mounted);
+        let no_disperse = pick.shell.projectile().split().is_some() && footprint.is_none();
+        if let Some((world, stop)) = self.world().zip(landing.stop) {
+            let projectile = pick.shell.projectile();
+            let line = route::line(&world, map, beside(gun, azimuth, launch.right_m, map.size_m()), azimuth);
+            let mut path = launch.trajectory(&projectile, elevation, stop.x_m, WORLD_DEEPEST_M);
+            path.truncate(stop.time_s.mul_add(60.0, 1.0) as usize);
+            path.push((stop.x_m, stop.y_m));
+            // Past the landing far enough for a struck building's whole section; its drawing is
+            // wider than the building is deep, so the ground goes on as far as the card may.
+            let end = (stop.x_m * 1.06).max(stop.x_m + STRUCK_ROOM_M);
+            let ground_end = end.max(stop.x_m * f64::from(mtc_overlay::FLIGHT_SCENE_ROOM));
+            let scenery = route::scenery(&line, end, ground_end, None);
+            let meets = route::path_meets(&scenery, &path, Some(&stop), stop.x_m - 1.0);
+            return Some(FlightPath {
+                distance_m: stop.x_m,
+                landing_m: stop.y_m,
+                ground: Vec::new(),
+                path,
+                charge: pick.loaded_charge(),
+                obstacles: Vec::new(),
+                water: Vec::new(),
+                kind: pick.known_kind().unwrap_or("").to_owned(),
+                salvo: pick.shell.salvo(),
+                blast: blast(&pick.shell, &footprint),
+                footprint,
+                no_disperse,
+                scene: Some((scenery, meets)),
+            });
+        }
         let guard = self.heights.lock().expect("heights lock");
         let heights = match &guard.1 {
             Heights::Loading => return None,
@@ -636,7 +849,8 @@ impl FireControl {
         };
         let (du, dv) = (azimuth.to_radians().sin(), -azimuth.to_radians().cos());
         let size = map.size_m();
-        let at = |x: f64| ((gun.0 + du * x / size).clamp(0.0, 1.0), (gun.1 + dv * x / size).clamp(0.0, 1.0));
+        let right = launch.right_m;
+        let at = |x: f64| ((gun.0 + (du * x - dv * right) / size).clamp(0.0, 1.0), (gun.1 + (dv * x + du * right) / size).clamp(0.0, 1.0));
         let base = ground(gun);
         let end = landing.distance_m * 1.06;
         // With the profile layers, as the plan panel's profile: the bare ground and what stands on it.
@@ -647,18 +861,11 @@ impl FireControl {
         let obstacles = things.map_or_else(Vec::new, |(bare, kinds)| things_along(&full, bare, kinds, &at, end, base, size));
         let water = layers.and_then(|l| l.water.as_ref()).map_or_else(Vec::new, |w| water_along(w, &at, end, base, size));
         let landing_m = ground(landing.map) - base;
-        let launch = self.launch();
         let projectile = pick.shell.projectile();
         let mut path = launch.trajectory(&projectile, elevation, landing.distance_m, 500.0);
         path.push((landing.distance_m, landing_m));
-        let blast = pick.shell.explosive.as_ref().map(|e| match pick.shell.cluster {
-            Some(_) => {
-                let diameter = mtc_ballistics::submunition_blast_diameter(&projectile, elevation, landing_m - launch.height_m);
-                (0.0, if diameter.is_finite() { mtc_ballistics::studs_to_meters(diameter) / 2.0 } else { e.radius })
-            }
-            None => (e.kill_radius, e.radius),
-        });
-        Some(FlightPath { distance_m: landing.distance_m, landing_m, ground: line, path, charge: pick.loaded_charge(), obstacles, water, kind: pick.shell.kind.clone(), salvo: pick.shell.salvo(), blast })
+        let blast = blast(&pick.shell, &footprint);
+        Some(FlightPath { distance_m: landing.distance_m, landing_m, ground: line, path, charge: pick.loaded_charge(), obstacles, water, kind: pick.known_kind().unwrap_or("").to_owned(), salvo: pick.shell.salvo(), blast, footprint, no_disperse, scene: None })
     }
 
     /// The ground around `centre` (normalised map coordinates) from above, `view_m` m each way,
@@ -667,6 +874,9 @@ impl FireControl {
     /// water. `None` before the map's heights are in or on a map without a heightmap.
     pub fn top_view(&self, centre: (f64, f64), view_m: f64, side: usize) -> Option<Vec<u8>> {
         let map = self.map?;
+        if let Some(world) = self.world() {
+            return Some(crate::top_view::render(&world, map.size_m(), centre, view_m, side));
+        }
         let guard = self.heights.lock().expect("heights lock");
         let Heights::Ready(Some(full), terrain) = &guard.1 else { return None };
         let layers = self.profile_layers.lock().expect("profile layers lock");
@@ -755,8 +965,35 @@ impl FireControl {
     /// at `landing` (`landing_from` with the same gun and reading). Trees and houses are checked as
     /// the plan's hint checks them: the full heightmap one step lower, from `OCCLUSION_NEAR_M` out,
     /// met more than `occlusion_margin` short of the landing.
-    pub fn shot_path(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), landing: &Prediction) -> ShotPath {
+    pub fn shot_path(&self, gun: (f64, f64), (elevation, azimuth): (f64, f64), landing: &Prediction, seat: Option<CrewSeat>, mounted: Option<bool>) -> ShotPath {
         let (Some(map), Some(pick)) = (self.map, self.shell.as_ref().filter(|p| p.charge_known)) else { return ShotPath::default() };
+        let launch = self.launch_seated(&pick.weapon, seat, mounted);
+        let projectile = pick.shell.projectile();
+        let path_len = |dist_m: f64| {
+            let d = (dist_m - launch.muzzle(elevation).0).max(0.0);
+            let l = mtc_ballistics::path_length_m(&projectile, elevation, d);
+            l.is_finite().then_some(l)
+        };
+        if let Some((world, stop)) = self.world().zip(landing.stop) {
+            let line = route::line(&world, map, beside(gun, azimuth, launch.right_m, map.size_m()), azimuth);
+            let range = |e: f64| launch.landing_range(&projectile, e, stop.y_m);
+            let (below, above) = (range(elevation - 0.25), range(elevation + 0.25));
+            let path = launch.trajectory(&projectile, elevation, stop.x_m, WORLD_DEEPEST_M);
+            let may = route::may(&line, &path, stop.x_m - occlusion_margin(stop.x_m), None);
+            let lands_on = if stop.what == What::Ground && world.water_m(landing.map.0, landing.map.1).is_some() {
+                "water"
+            } else {
+                stop.what.name()
+            };
+            return ShotPath {
+                high: (below.is_finite() && above.is_finite()).then_some(above < below),
+                objects: Some(may.map(|m| m.x_m)),
+                may,
+                path_m: path_len(stop.x_m),
+                world_version: Some(world.place_version),
+                lands_on: Some(lands_on),
+            };
+        }
         let guard = self.heights.lock().expect("heights lock");
         let (full, terrain) = match &guard.1 {
             Heights::Ready(full, terrain) => (full.as_ref(), terrain.as_ref()),
@@ -766,10 +1003,9 @@ impl FireControl {
         let ground = |p: (f64, f64)| terrain.or(full).map_or(0.0, |h| h.height_m(p.0, p.1));
         let (du, dv) = (azimuth.to_radians().sin(), -azimuth.to_radians().cos());
         let size = map.size_m();
-        let at = |x: f64| (gun.0 + du * x / size, gun.1 + dv * x / size);
+        let right = launch.right_m;
+        let at = |x: f64| (gun.0 + (du * x - dv * right) / size, gun.1 + (dv * x + du * right) / size);
         let base = ground(gun);
-        let projectile = pick.shell.projectile();
-        let launch = self.launch();
         // Past the elevation of greatest range, range falls as the elevation rises.
         let h = ground(landing.map) - base;
         let (below, above) = (launch.landing_range(&projectile, elevation - 0.25, h), launch.landing_range(&projectile, elevation + 0.25, h));
@@ -788,7 +1024,7 @@ impl FireControl {
             }
             _ => None,
         };
-        ShotPath { high, objects }
+        ShotPath { high, objects, may: None, path_m: path_len(landing.distance_m), world_version: None, lands_on: None }
     }
 
     /// Where the loaded shell lands fired now, as last worked out.
@@ -798,20 +1034,33 @@ impl FireControl {
 
     /// Takes the newest map, gun, targets and shell from the map and loading pipelines; solves
     /// and prints again when they changed. Returns the time solving took, when it did.
-    pub fn update(&mut self, maps: &MapPipeline, shell: Option<&ShellPick>) -> Option<std::time::Duration> {
+    pub fn update(&mut self, maps: &MapPipeline, shell: Option<&ShellPick>, seat: Option<SeatKind>) -> Option<std::time::Duration> {
         let map = maps.map();
         if map.map(|m| &m.id) != self.map.map(|m| &m.id) {
             self.map = map;
             self.gun = None;
+            self.gun_seat = None;
             self.selected = None;
+            self.none_chosen = false;
             self.aimpoints.clear();
             self.rows.clear();
             self.recommendation = None;
             self.charge_options.clear();
+            self.bands.clear();
+            self.slopes = (None, None);
+            self.terrain = None;
+            self.prediction = None;
+            self.predicted_for = None;
             self.arcs_chosen.clear();
             self.computed = None;
-            if let Some(map) = map {
-                self.load_heights(map);
+            match map {
+                Some(map) => self.load_heights(map),
+                None => {
+                    *self.heights.lock().expect("heights lock") = (String::new(), Heights::Loading);
+                    *self.world.lock().expect("world lock") = (String::new(), None);
+                    *self.picture.lock().expect("picture lock") = (String::new(), None);
+                    *self.profile_layers.lock().expect("profile layers lock") = (String::new(), None);
+                }
             }
         }
         let map = self.map?;
@@ -822,27 +1071,29 @@ impl FireControl {
             };
             if self.gun.as_ref().is_none_or(refines) {
                 self.gun = Some(arrow);
+                self.gun_seat = crew_seat(seat);
                 self.gun_changes += 1;
+                self.predicted_for = None;
             }
         }
         self.set_aimpoints(maps, map);
         self.shell = shell.cloned();
-        if let Some(p) = &self.shell
-            && self.launch_printed.as_deref() != Some(p.weapon.as_str())
-        {
-            let (point, from) = mtc_ammo::launch_point(&p.weapon);
-            let source = from.map_or("measured".to_owned(), |f| format!("not measured, borrowed from {f}"));
-            log::info!("Launch point ({}): {:.2} m above ground, {:.1} m ahead of the arrow ({source})", p.weapon, point.height_m, point.ahead_m);
-            self.launch_printed = Some(p.weapon.clone());
+        if let Some(p) = &self.shell {
+            let (launch, seat) = (self.launch_of(&p.weapon), self.gun_seat);
+            if !self.launch_printed.as_ref().is_some_and(|(w, l, s)| *w == p.weapon && *l == launch && *s == seat) {
+                log::info!("{}", self.launch_line(&p.weapon));
+                self.launch_printed = Some((p.weapon.clone(), launch, seat));
+            }
         }
         let gun = self.gun.map(|g| g.map)?;
         let inputs = Inputs {
             map: map.id.clone(),
             gun,
             aimpoints: self.aimpoints.clone(),
+            elevation_range: self.elevation_range,
             selected: self.selected.clone(),
             shell: self.shell.clone(),
-            heights: self.heights.lock().expect("heights lock").1.status(),
+            heights: self.data_status(),
             arcs_chosen: {
                 let mut v: Vec<(String, bool)> = self.arcs_chosen.iter().map(|(k, v)| (k.clone(), *v)).collect();
                 v.sort();
@@ -850,6 +1101,7 @@ impl FireControl {
             },
             rule: self.rule,
             gun_elevation: self.gun_elevation,
+            launch: self.launch(),
         };
         if self.computed.as_ref() == Some(&inputs) || inputs.heights == 0 {
             return None;
@@ -862,11 +1114,13 @@ impl FireControl {
         Some(took)
     }
 
-    /// Takes the player's arrow as the gun position.
-    pub fn update_gun(&mut self, maps: &MapPipeline) {
+    /// Takes the player's arrow as the gun position, read from their own `seat`.
+    pub fn update_gun(&mut self, maps: &MapPipeline, seat: Option<SeatKind>) {
         if let Some(arrow) = maps.arrow() {
             self.gun = Some(arrow);
+            self.gun_seat = crew_seat(seat);
             self.gun_changes += 1;
+            self.predicted_for = None;
         }
     }
 
@@ -913,12 +1167,12 @@ impl FireControl {
 
     /// The current map's heightmap could not be downloaded (tried again in the background).
     pub fn heights_failed(&self) -> bool {
-        matches!(self.heights.lock().expect("heights lock").1, Heights::Failed(_))
+        self.world().is_none() && matches!(self.heights.lock().expect("heights lock").1, Heights::Failed(_))
     }
 
     /// Heights are loaded (or known to be unavailable).
     pub fn heights_settled(&self) -> bool {
-        self.heights.lock().expect("heights lock").1.status() != 0
+        self.data_status() != 0
     }
 
     pub fn aimpoints(&self) -> &[Aimpoint] {
@@ -947,11 +1201,42 @@ impl FireControl {
         if let Some(plan) = s.plan.filter(|p| p.loaded) {
             return Some((plan.arc.elevation, s.azimuth));
         }
-        // The plan is another charge (the loaded one does not reach, or the ground stops it): the
-        // loaded charge's arcs still guide the strip, the player's choice first.
-        let high = self.arcs_chosen.get(&a.label).copied().unwrap_or(false);
+        // The plan is another charge (the loaded one does not reach, the ground stops it or the gun
+        // cannot be laid to it): the loaded charge's arcs still guide the strip, the player's choice
+        // first.
+        let high = self.guides_high(&a.label, s);
         let (chosen, other) = if high { (s.high, s.low) } else { (s.low, s.high) };
         Some((chosen.or(other)?.elevation, s.azimuth))
+    }
+
+    /// Whether the loaded shell on the arc the aim strip guides to (`aim`) is a cluster shell that
+    /// fails to disperse before impact.
+    pub fn aim_no_disperse(&self) -> bool {
+        let Some((a, s)) = self.selected() else { return false };
+        if let Some(plan) = s.plan.filter(|p| p.loaded) {
+            return plan.no_disperse();
+        }
+        let Some(pick) = self.shell.as_ref() else { return false };
+        if !pick.charge_known {
+            return s.plan.is_some_and(|p| p.no_disperse());
+        }
+        if let Some(st) = s.stopped {
+            return st.no_disperse();
+        }
+        let high = self.guides_high(&a.label, s);
+        let (chosen, other) = if high { (s.high, s.low) } else { (s.low, s.high) };
+        chosen.or(other).is_some_and(|arc| pick.shell.projectile().disperses(arc.elevation, arc.time_of_flight) == Some(false))
+    }
+
+    /// Whether the loaded shell fails to disperse on `arc` (ignoring intermediate obstacles).
+    fn loaded_no_disperse(&self, arc: Option<Arc>) -> bool {
+        arc.zip(self.shell.as_ref()).is_some_and(|(a, pick)| pick.shell.projectile().disperses(a.elevation, a.time_of_flight) == Some(false))
+    }
+
+    /// Of the loaded charge's two arcs to a target, whether the strip guides to the high one: the
+    /// player's choice, else as the automatic choice would take them.
+    fn guides_high(&self, label: &str, s: &Solution) -> bool {
+        self.arcs_chosen.get(label).copied().unwrap_or_else(|| auto_takes_high(self.elevation_range, s.low, s.high, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)))
     }
 
     /// The player picks the low or the high arc for the selected target (a click on a panel): the
@@ -965,13 +1250,12 @@ impl FireControl {
         }
     }
 
-    /// Whether the automatic choice takes the selected target's high arc: the low one unless it
-    /// does not reach, or the ground stops it and not the high one.
+    /// Whether the automatic choice takes the selected target's high arc (`auto_takes_high`).
     fn auto_high(&self) -> Option<bool> {
         let (_, s) = self.selected()?;
         Some(match s.plan {
-            Some(p) => p.high.is_some() && (p.low.is_none() || (p.low_blocked.is_some() && p.high_blocked.is_none())),
-            None => s.low.is_none() && s.high.is_some(),
+            Some(p) => auto_takes_high(self.elevation_range, p.low, p.high, p.low_blocked.is_some(), p.high_blocked.is_some(), p.low_no_disperse, p.high_no_disperse),
+            None => auto_takes_high(self.elevation_range, s.low, s.high, false, false, self.loaded_no_disperse(s.low), self.loaded_no_disperse(s.high)),
         })
     }
 
@@ -1011,7 +1295,7 @@ impl FireControl {
             self.tracing.remove(&key);
             self.reach_tables.insert(key, table);
         }
-        let launch = mtc_ammo::launch_point(weapon).0;
+        let launch = self.launch_of(weapon);
         let target = self.selected().map(|(_, s)| launch.target(s.distance_m, s.height_m));
         family
             .iter()
@@ -1072,7 +1356,65 @@ impl FireControl {
         self.aimpoints = list;
     }
 
+    /// The map's ground, water and obstacles, where we publish them: live the published file,
+    /// downloaded when the cache has none or another (tried again while the map stays); replays and
+    /// tests read the cache as it is, offline. Says over the channel what the first try came to:
+    /// whether they are in.
+    fn load_world(&mut self, map: &'static MapInfo) -> Receiver<bool> {
+        let (tell, told) = mpsc::channel();
+        *self.world.lock().expect("world lock") = (map.id.clone(), None);
+        let slot = self.world.clone();
+        let put = move || match mtc_maps::load_world(map) {
+            Ok(Some(world)) => {
+                log::info!("Ground and obstacles {}: data version {}, {} parts", map.id, world.place_version, world.obstacles.parts.len());
+                let mut guard = slot.lock().expect("world lock");
+                if guard.0 == map.id {
+                    guard.1 = Some(Shared::new(world));
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                log::warn!("Ground and obstacles {}: unreadable ({e})", map.id);
+                false
+            }
+        };
+        if !self.background {
+            let _ = tell.send(put());
+            return told;
+        }
+        let slot = self.world.clone();
+        let fetch = move || {
+            for attempt in 0.. {
+                let published = mtc_maps::fetch_world(map);
+                if attempt == 0 && !matches!(published, mtc_maps::Published::Ready { new: false } | mtc_maps::Published::Not) {
+                    mtc_maps::note_missing(mtc_maps::Kind::World, 1);
+                }
+                match published {
+                    mtc_maps::Published::Ready { .. } => {
+                        let _ = tell.send(put());
+                        return;
+                    }
+                    mtc_maps::Published::Not => {
+                        log::info!("Ground and obstacles {}: none published", map.id);
+                        let _ = tell.send(false);
+                        return;
+                    }
+                    mtc_maps::Published::Failed(e) => log::warn!("Ground and obstacles {}: not downloaded ({e})", map.id),
+                }
+                let _ = tell.send(false);
+                std::thread::sleep(crate::retry::delay(attempt));
+                if slot.lock().expect("world lock").0 != map.id {
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new().name("map-world".into()).spawn(fetch).expect("map world thread");
+        told
+    }
+
     fn load_heights(&mut self, map: &'static MapInfo) {
+        let ours = self.load_world(map);
         *self.heights.lock().expect("heights lock") = (map.id.clone(), Heights::Loading);
         *self.picture.lock().expect("picture lock") = (map.id.clone(), None);
         *self.profile_layers.lock().expect("profile layers lock") = (map.id.clone(), None);
@@ -1087,6 +1429,12 @@ impl FireControl {
                 if guard.0 == map.id {
                     guard.1 = Some(bounds);
                 }
+            }
+            // With our own ground and obstacles the heightmap and its layers are not needed. Those in
+            // the cache stand in while ours download; none is downloaded unless ours cannot be had.
+            let cached = background && mtc_maps::heightmap_path(map).is_file();
+            if if cached { ours.try_recv().unwrap_or(false) } else { ours.recv().unwrap_or(false) } {
+                return;
             }
             let attempt_load = || {
                 if map.heightmap.is_none() {
@@ -1130,6 +1478,9 @@ impl FireControl {
             // the heightmap meanwhile, obstructions only warned about, and are computed again once
             // it is in. One that could not be downloaded is tried again the same way.
             let Some(heightmap) = heightmap else { return };
+            if cached && ours.recv().unwrap_or(false) {
+                return;
+            }
             for attempt in 0.. {
                 if attempt > 0 {
                     std::thread::sleep(crate::retry::delay(attempt - 1));
@@ -1173,6 +1524,17 @@ impl FireControl {
 
 }
 
+/// The seat as the launch table knows it; the gunner's (or none known) needs no correction.
+pub(crate) fn crew_seat(seat: Option<SeatKind>) -> Option<CrewSeat> {
+    match seat? {
+        SeatKind::Loader => Some(CrewSeat::Loader),
+        SeatKind::Commander => Some(CrewSeat::Commander),
+        SeatKind::Driver => Some(CrewSeat::Driver),
+        SeatKind::BowGunner => Some(CrewSeat::BowGunner),
+        SeatKind::Gunner | SeatKind::Passenger | SeatKind::AaGunner => None,
+    }
+}
+
 /// The map's terrain layer and whether it is worth trying again. Live, the cached layer is used
 /// only once checked against the published one for this heightmap (`mtc_maps::fetch_terrain`);
 /// replays and tests read the cache as it is, offline.
@@ -1195,9 +1557,44 @@ fn terrain_layer(map: &MapInfo, live: bool) -> (Option<Heightmap>, bool) {
 }
 
 impl FireControl {
-    /// The loaded weapon's launch point; at the arrow without a shell.
+    /// The loaded weapon's launch point (for the gunner's arrow, on a vehicle or on foot); at the
+    /// arrow without a shell.
     fn launch(&self) -> LaunchPoint {
-        self.shell.as_ref().map_or_else(LaunchPoint::default, |p| mtc_ammo::launch_point(&p.weapon).0)
+        self.shell.as_ref().map_or_else(LaunchPoint::default, |p| self.launch_of(&p.weapon))
+    }
+
+    /// `weapon`'s launch point for the arrow the gun position was read from.
+    pub(crate) fn launch_of(&self, weapon: &str) -> LaunchPoint {
+        self.launch_seated(weapon, self.gun_seat, self.gun.map(|g| g.mounted))
+    }
+
+    /// `weapon`'s launch point for an arrow read from the gunner's seat, or from `seat` when the
+    /// vehicle's seats are known and that seat's offset has been checked.
+    fn launch_seated(&self, weapon: &str, seat: Option<CrewSeat>, mounted: Option<bool>) -> LaunchPoint {
+        let mounted = mounted.or_else(|| self.gun.map(|g| g.mounted));
+        let point = mtc_ammo::launch_point_for(weapon, mounted).0;
+        match seat.filter(|s| s.offset_checked()).and_then(|seat| mtc_ammo::seat_offset(weapon, mounted, seat)) {
+            Some((forward, right)) => point.from_seat(forward, right),
+            None => point,
+        }
+    }
+
+    fn launch_line(&self, weapon: &str) -> String {
+        let mounted = self.gun.map(|g| g.mounted);
+        let (point, from) = mtc_ammo::launch_point_for(weapon, mounted);
+        let source = match from {
+            Some(f) => format!("none of its own, borrowed from {f}"),
+            None if point.arm_m > 0.0 => "barrel pivot geometry".to_owned(),
+            None => "measured".to_owned(),
+        };
+        let seat = self.gun_seat.map_or_else(String::new, |seat| match mtc_ammo::seat_offset(weapon, mounted, seat) {
+            Some((f, r)) if seat.offset_checked() => format!(", arrow read from the {seat:?} seat ({f:+.1} m ahead, {r:+.1} m right of the gunner's)"),
+            Some((f, r)) => format!(", arrow read from the {seat:?} seat ({f:+.1} m ahead, {r:+.1} m right of the gunner's, unverified and not applied)"),
+            None => format!(", arrow read from the {seat:?} seat (its place against the gun is not known)"),
+        });
+        let (ahead, up) = point.muzzle(0.0);
+        let swing = if point.arm_m > 0.0 { format!(", swinging {:.1} m about {:.1} m ahead, {:.2} m up", point.arm_m, point.ahead_m, point.height_m) } else { String::new() };
+        format!("Launch point ({weapon}): level at {up:.2} m above ground, {ahead:.1} m ahead of the gunner's arrow, {:+.1} m to the right{swing} ({source}){seat}", point.right_m)
     }
 
     fn trajectories(&mut self, weapon: &str, shell: &Shell) -> Shared<Ballistics> {
@@ -1218,6 +1615,7 @@ impl FireControl {
             self.ballistics.retain(|key, _| keep.contains(key));
             (own, family)
         });
+        let world = self.world();
         let guard = self.heights.lock().expect("heights lock");
         // The terrain layer is what surely stops a shell (hills, banks, big houses); the heightmap
         // also has trees and small houses, which may or may not, so only the terrain blocks and
@@ -1232,7 +1630,9 @@ impl FireControl {
         };
         let has_terrain = matches!(&guard.1, Heights::Ready(Some(_), Some(_)));
         let profile_layers = self.profile_layers.lock().expect("profile layers lock");
-        let gun_ground = ground(gun);
+        let gun_ground = world.as_ref().map_or_else(|| ground(gun), |w| w.floor_m(gun.0, gun.1).unwrap_or(0.0));
+        // A target stands on whatever is there: the ground, a road, a roof.
+        let target_ground = |p: (f64, f64)| world.as_ref().map_or_else(|| ground(p), |w| w.surface_m(p.0, p.1).unwrap_or(gun_ground));
         // The shell leaves from the gun's launch point; the terrain check lets an arc
         // pass ground within one step of the heightmap (its error).
         let launch = self.launch();
@@ -1251,11 +1651,12 @@ impl FireControl {
         // By the "least gun move" rule, the one with an arc closest to the readout's elevation.
         let (rule, gun_elevation) = (self.rule, self.gun_elevation);
         let closest = |family: &[(ChargeLevel, Shared<Ballistics>)], d: f64, h: f64| {
-            let reaching = family.iter().filter(|(_, b)| b.reaches(d, h));
+            let (reach_d, reach_h) = launch.target(d, h);
+            let reaching = family.iter().filter(|(_, b)| b.reaches(reach_d, reach_h));
             if let (ChargeRule::LeastMove, Some(el)) = (rule, gun_elevation) {
                 return reaching
                     .map(|(c, b)| {
-                        let (low, high) = b.arcs(d, h);
+                        let (low, high) = launch.arcs(b, d, h);
                         let off = [low, high].into_iter().flatten().map(|a| (a.elevation - el).abs()).fold(f64::INFINITY, f64::min);
                         (off, *c, b.clone(), low, high)
                     })
@@ -1263,19 +1664,19 @@ impl FireControl {
                     .map(|(_, c, b, low, high)| (c, b, low, high));
             }
             let (charge, b) = reaching.min_by_key(|(c, _)| (loaded.map_or(0, |l| (level(*c) - l).abs()), level(*c)))?;
-            let (low, high) = b.arcs(d, h);
+            let (low, high) = launch.arcs(b, d, h);
             Some((*charge, b.clone(), low, high))
         };
         // Where the ground between the gun and `to` (`d` m away) stops `arc` short of it:
         // the arc flown from the launch point over the heightmap along the line (`impact`), the
         // ground taken one heightmap step lower; ground met more than `occlusion_margin` short blocks.
         let size_m = map.size_m();
-        // The second value: it comes down on the target's own building instead, which reaches it.
-        let first_hit = |b: &Ballistics, arc: Option<Arc>, to: (f64, f64), d: f64, height: &dyn Fn((f64, f64)) -> f64| -> (Option<f64>, bool) {
-            let Some(arc) = arc else { return (None, false) };
+        // The third value: it comes down on the target's own building instead, which reaches it.
+        let first_hit = |b: &Ballistics, arc: Option<Arc>, to: (f64, f64), d: f64, height: &dyn Fn((f64, f64)) -> f64| -> (Option<f64>, Option<f64>, bool) {
+            let Some(arc) = arc else { return (None, None, false) };
             let span = (to.0 - gun.0).hypot(to.1 - gun.1);
             if span <= 0.0 {
-                return (None, false);
+                return (None, None, false);
             }
             let unit = ((to.0 - gun.0) / span, (to.1 - gun.1) / span);
             let along = |x: f64| {
@@ -1284,27 +1685,47 @@ impl FireControl {
                 }
                 height((gun.0 + unit.0 * x / size_m, gun.1 + unit.1 * x / size_m)) - gun_ground - clearance
             };
-            let Some((x, _)) = launch.impact(b.projectile(), arc.elevation, along) else { return (None, false) };
+            let Some((x, t)) = launch.impact(b.projectile(), arc.elevation, along) else { return (None, None, false) };
             if x >= d - occlusion_margin(d) {
-                return (None, false);
+                return (None, None, false);
             }
             let target_h = height(to) - gun_ground - clearance;
             let steps = (d - x).ceil().max(1.0) as usize;
             let on_target = d - x <= TARGET_STRUCTURE_M && (0..=steps).all(|i| along(x + (d - x) * i as f64 / steps as f64) >= target_h - STRUCTURE_DIP_M);
-            if on_target { (None, true) } else { (Some(x), false) }
+            if on_target { (None, Some(t.min(arc.time_of_flight)), true) } else { (Some(x), Some(t), false) }
         };
         // Stopped by the terrain layer: the arc is out.
-        let blocked = |b: &Ballistics, arc: Option<Arc>, to: (f64, f64), d: f64| if has_terrain { first_hit(b, arc, to, d, &ground) } else { (None, false) };
+        let blocked = |b: &Ballistics, arc: Option<Arc>, to: (f64, f64), d: f64| if has_terrain { first_hit(b, arc, to, d, &ground) } else { (None, None, false) };
         // Something narrower in the heightmap first: only a hint.
         let hinted = |b: &Ballistics, arc: Option<Arc>, to: (f64, f64), d: f64, stop: Option<f64>| {
             first_hit(b, arc, to, d, &full).0.filter(|&x| stop.is_none_or(|s| x < s - 1.0))
         };
-        // The arc to use of two: the target's chosen one; else the low one, unless the terrain
-        // stops it and the high one goes through; else whichever reaches. Narrower things only
-        // give a hint.
-        let pick = |label: &str, low: Option<Arc>, high: Option<Arc>, low_blocked: bool, high_blocked: bool| -> Option<(Arc, bool, bool)> {
+        // What an arc to a target `d` m out meets on the way.
+        let way = |b: &Ballistics, arc: Option<Arc>, to: (f64, f64), d: f64| -> Way {
+            let (Some(world), Some(a)) = (world.as_ref(), arc) else {
+                let (stop, stop_t, building) = blocked(b, arc, to, d);
+                return Way { stop, stop_t, hint: hinted(b, arc, to, d, stop), building, on: (None, None) };
+            };
+            let azimuth = launch.aim_azimuth(mtc_ballistics::azimuth(gun.0, gun.1, to.0, to.1), d);
+            let line = route::line(world, map, beside(gun, azimuth, launch.right_m, size_m), azimuth);
+            let path = launch.trajectory(b.projectile(), a.elevation, d * 1.06, WORLD_DEEPEST_M);
+            let short = d - occlusion_margin(d);
+            let stop = route::stop(&line, &path, true).filter(|s| s.x_m < short);
+            // On the target's own building short of it: that reaches it.
+            let building = stop.is_some_and(|s| s.object.is_some() && d - s.x_m <= TARGET_STRUCTURE_M && world.surface(to.0, to.1).is_some_and(|(_, o)| o == s.object));
+            let stop_t = stop.map(|s| if building { s.time_s.min(a.time_of_flight) } else { s.time_s });
+            let stop = stop.filter(|_| !building);
+            let may = route::may(&line, &path, stop.map_or(short, |s| s.x_m - 1.0), Some(d));
+            Way { stop: stop.map(|s| s.x_m), stop_t, hint: may.map(|m| m.x_m), building, on: (stop.map(|s| s.what), may.map(|m| What::Thing(m.kind))) }
+        };
+        // The arc to use of two: the target's chosen one; else the low one, unless the high one is
+        // better (the terrain stops the low one and not it, only it is within what the gun can be
+        // laid to, or a cluster shell disperses only on it); else whichever there is. Narrower
+        // things only give a hint.
+        let range = self.elevation_range;
+        let pick = |label: &str, low: Option<Arc>, high: Option<Arc>, low_blocked: bool, high_blocked: bool, low_no_disperse: bool, high_no_disperse: bool| -> Option<(Arc, bool, bool)> {
             let choice = choices.get(label).copied();
-            let high_first = choice == Some(true) || (choice.is_none() && low_blocked && high.is_some() && !high_blocked);
+            let high_first = choice.unwrap_or_else(|| auto_takes_high(range, low, high, low_blocked, high_blocked, low_no_disperse, high_no_disperse));
             let (first, second) = if high_first { ((high, true), (low, false)) } else { ((low, false), (high, true)) };
             first.0.map(|a| (a, first.1, choice.is_none())).or(second.0.map(|a| (a, second.1, choice.is_none())))
         };
@@ -1313,23 +1734,53 @@ impl FireControl {
             .iter()
             .map(|a| {
                 let distance_m = mtc_ballistics::studs_to_meters(mtc_ballistics::distance(gun.0, gun.1, a.map.0, a.map.1, 0.0, 0.0) * map.size_studs);
-                let height_m = ground(a.map) - gun_ground;
-                // The target as the launch point sees it, for the arcs and reach tests.
+                let height_m = target_ground(a.map) - gun_ground;
+                // The target as the launch point sees it, for the reach tests; the arcs follow the
+                // muzzle to each elevation themselves.
                 let (to_d, to_h) = launch.target(distance_m, height_m);
-                let (low, high) = current.as_ref().map_or((None, None), |(own, _)| own.arcs(to_d, to_h));
-                let azimuth = mtc_ballistics::azimuth(gun.0, gun.1, a.map.0, a.map.1);
+                let (low, high) = current.as_ref().map_or((None, None), |(own, _)| launch.arcs(own, distance_m, height_m));
+                let azimuth = launch.aim_azimuth(mtc_ballistics::azimuth(gun.0, gun.1, a.map.0, a.map.1), distance_m);
+                let shell_pick = self.shell.as_ref();
                 let plan_with = |b: &Ballistics, charge: Option<ChargeLevel>, low: Option<Arc>, high: Option<Arc>, loaded: bool| {
-                    let ((low_blocked, low_building), (high_blocked, high_building)) = (blocked(b, low, a.map, distance_m), blocked(b, high, a.map, distance_m));
-                    let (low_hint, high_hint) = (hinted(b, low, a.map, distance_m, low_blocked), hinted(b, high, a.map, distance_m, high_blocked));
-                    let (arc, high_chosen, auto) = pick(&a.label, low, high, low_blocked.is_some(), high_blocked.is_some())?;
-                    let on_building = if high_chosen { high_building } else { low_building };
-                    Some(PlanCharge { charge, arc, low, high, high_chosen, auto, loaded, low_blocked, high_blocked, low_hint, high_hint, on_building })
+                    let (by_low, by_high) = (way(b, low, a.map, distance_m), way(b, high, a.map, distance_m));
+                    let no_disperse = |arc: Option<Arc>, w: &Way| arc.is_some_and(|a| b.projectile().disperses(a.elevation, w.stop_t.unwrap_or(a.time_of_flight)) == Some(false));
+                    let (low_no_disperse, high_no_disperse) = (no_disperse(low, &by_low), no_disperse(high, &by_high));
+                    let (arc, high_chosen, auto) = pick(&a.label, low, high, by_low.stop.is_some(), by_high.stop.is_some(), low_no_disperse, high_no_disperse)?;
+                    let on_building = if high_chosen { by_high.building } else { by_low.building };
+                    let airburst = |arc: Option<Arc>| arc.is_some_and(|arc| time_fuze_airburst_short(shell_pick, b.projectile(), Some(arc), launch.seen(arc.elevation, distance_m, height_m).0));
+                    let low_airburst = airburst(low);
+                    let high_airburst = airburst(high);
+                    Some(PlanCharge {
+                        charge,
+                        arc,
+                        low,
+                        high,
+                        high_chosen,
+                        auto,
+                        loaded,
+                        low_blocked: by_low.stop,
+                        high_blocked: by_high.stop,
+                        low_hint: by_low.hint,
+                        high_hint: by_high.hint,
+                        on_building,
+                        low_airburst,
+                        high_airburst,
+                        low_on: by_low.on,
+                        high_on: by_high.on,
+                        low_no_disperse,
+                        high_no_disperse,
+                    })
                 };
-                // An arc the terrain stops counts as not reaching when the arc was chosen
-                // automatically (a flat full-charge shot is often stopped by the ground): the
-                // closest charge whose arc goes through, else the stopped one shown so. Narrower
-                // things never count.
-                let clear = |p: &PlanCharge| !p.auto || (if p.high_chosen { p.high_blocked } else { p.low_blocked }).is_none();
+                // An arc the terrain stops, one the gun cannot be laid to, or a cluster shell that
+                // does not disperse loses to another charge whose arc is in range, clear and
+                // dispersing when chosen automatically; failing that, a clear non-dispersing arc
+                // still beats a stopped one, and a stopped arc within range beats one outside it.
+                // Narrower things never count.
+                let terrain_stops = |p: &PlanCharge| p.blocked().is_some();
+                let score = |p: &PlanCharge| drawback(range, Some(p.arc), terrain_stops(p), p.no_disperse());
+                let clear = |p: &PlanCharge| !p.auto || score(p) == 0;
+                let clear_any = |p: &PlanCharge| !p.auto || score(p) <= 1;
+                let laid = |p: &PlanCharge| !p.auto || !outside(range, p.arc.elevation);
                 let (plan, stopped_plan) = match &current {
                     Some((own, family)) => {
                         let loaded_plan = if charge_known && (low.is_some() || high.is_some()) { plan_with(own, loaded_charge, low, high, true) } else { None };
@@ -1340,24 +1791,43 @@ impl FireControl {
                                     family.iter().filter(|(c, b)| Some(*c) != loaded_charge && b.reaches(to_d, to_h)).collect();
                                 others.sort_by_key(|(c, _)| (loaded.map_or(0, |l| (level(*c) - l).abs()), level(*c)));
                                 let plan_of = |(c, b): &&(ChargeLevel, Shared<Ballistics>)| {
-                                    let (low, high) = b.arcs(to_d, to_h);
-                                    plan_with(b, Some(*c), low, high, false).filter(clear)
+                                    let (low, high) = launch.arcs(b, distance_m, height_m);
+                                    plan_with(b, Some(*c), low, high, false)
                                 };
-                                let through = match (rule, gun_elevation) {
-                                    (ChargeRule::LeastMove, Some(el)) => others.iter().filter_map(plan_of).min_by(|x, y| (x.arc.elevation - el).abs().total_cmp(&(y.arc.elevation - el).abs())),
-                                    _ => others.iter().find_map(plan_of),
+                                // Another charge whose plan passes: the nearest one, or by that rule
+                                // the one the gun moves least for.
+                                let another = |passes: &dyn Fn(&PlanCharge) -> bool| {
+                                    let mut found = others.iter().filter_map(&plan_of).filter(|p| passes(p));
+                                    match (rule, gun_elevation) {
+                                        (ChargeRule::LeastMove, Some(el)) => found.min_by(|x, y| (x.arc.elevation - el).abs().total_cmp(&(y.arc.elevation - el).abs())),
+                                        _ => found.next(),
+                                    }
                                 };
-                                match through {
-                                    Some(p) => (Some(p), stopped),
-                                    None => (stopped.or_else(|| closest(family, to_d, to_h).and_then(|(c, b, low, high)| plan_with(&b, Some(c), low, high, false))), None),
+                                match another(&clear) {
+                                    Some(p) => (Some(p), stopped.filter(terrain_stops)),
+                                    None => {
+                                        let fallback = stopped.or_else(|| closest(family, distance_m, height_m).and_then(|(c, b, low, high)| plan_with(&b, Some(c), low, high, false)));
+                                        match fallback.filter(&clear_any).or_else(|| another(&clear_any)).or_else(|| fallback.filter(&laid)).or_else(|| another(&laid)) {
+                                            Some(p) => (Some(p), stopped.filter(|s| terrain_stops(s) && s.charge != p.charge)),
+                                            None => (fallback, None),
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     None => (None, None),
                 };
-                let (low, high) = if charge_known { (low, high) } else { plan.as_ref().map_or((None, None), |p| (p.low, p.high)) };
-                (a.clone(), Solution { distance_m, height_m, azimuth, low, high, plan, stopped: stopped_plan })
+                let (low, high, low_airburst, high_airburst) = if charge_known {
+                    let (la, ha) = current.as_ref().map_or((false, false), |(own, _)| {
+                        let ab = |arc: Option<Arc>| arc.is_some_and(|arc| time_fuze_airburst_short(shell_pick, own.projectile(), Some(arc), launch.seen(arc.elevation, distance_m, height_m).0));
+                        (ab(low), ab(high))
+                    });
+                    (low, high, la, ha)
+                } else {
+                    plan.as_ref().map_or((None, None, false, false), |p| (p.low, p.high, p.low_airburst, p.high_airburst))
+                };
+                (a.clone(), Solution { distance_m, height_m, azimuth, low, high, low_airburst, high_airburst, plan, stopped: stopped_plan })
             })
             .collect();
         // The selected target's terrain profile: the ground along the line from the gun,
@@ -1372,6 +1842,57 @@ impl FireControl {
             let unit = ((a.map.0 - gun.0) / span, (a.map.1 - gun.1) / span);
             let at = |x: f64| (gun.0 + unit.0 * x / size_m, gun.1 + unit.1 * x / size_m);
             let end = s.distance_m * 1.06;
+            let shell_of = |p: &PlanCharge| -> Option<mtc_ballistics::Projectile> {
+                let (own, family) = current.as_ref()?;
+                if p.loaded {
+                    return Some(own.projectile().clone());
+                }
+                family.iter().find(|(c, _)| Some(*c) == p.charge).map(|(_, b)| b.projectile().clone())
+            };
+            if let Some(world) = &world {
+                let line = route::line(world, map, beside(gun, s.azimuth, launch.right_m, size_m), s.azimuth);
+                let drawn_to = end.max(s.distance_m + STRUCK_ROOM_M);
+                let scenery = route::scenery(&line, drawn_to, drawn_to, Some(s.distance_m));
+                let arc_of = |p: &PlanCharge, high: bool, used: bool| -> Option<ProfileArc> {
+                    let arc = if high { p.high } else { p.low }?;
+                    let mut points = launch.trajectory(&shell_of(p)?, arc.elevation, s.distance_m, WORLD_DEEPEST_M);
+                    let stopped = if high { p.high_blocked } else { p.low_blocked };
+                    let stop = route::stop(&line, &points, true).filter(|_| stopped.is_some());
+                    if let Some(stop) = &stop {
+                        points.truncate(stop.time_s.mul_add(60.0, 1.0) as usize);
+                        points.push((stop.x_m, stop.y_m));
+                    }
+                    let hint = if high { p.high_hint } else { p.low_hint };
+                    let until = stop.map_or(s.distance_m - occlusion_margin(s.distance_m), |s| s.x_m - 1.0);
+                    let meets = route::path_meets(&scenery, &points, stop.as_ref(), until);
+                    let first = meets.may.first().map(|&i| f64::from(scenery.things[i].along_m)).and_then(|x| Some((x, route::height_at(&points, x)?)));
+                    Some(ProfileArc { high, charge: p.charge, used, stopped: stop.map(|s| (s.x_m, s.y_m)).or(first), hint: stop.is_none() && hint.is_some(), meets, points })
+                };
+                // The arc to fire with first, as below.
+                let mut arcs = vec![arc_of(&plan, plan.high_chosen, true)?];
+                if let Some(st) = s.stopped {
+                    arcs.extend(arc_of(&st, st.high_chosen, false));
+                }
+                if (if plan.high_chosen { plan.low_blocked.or(plan.low_hint) } else { plan.high_blocked.or(plan.high_hint) }).is_some() {
+                    arcs.extend(arc_of(&plan, !plan.high_chosen, false));
+                }
+                // On the map where the first that stops or may does.
+                let marked = arcs.iter().find(|a| a.stopped.is_some());
+                let (stopped_map, stopped_maybe) = (marked.and_then(|a| a.stopped).map(|(x, _)| line.at(x)), marked.is_some_and(|a| a.hint));
+                return Some(TerrainProfile {
+                    label: a.label.clone(),
+                    distance_m: s.distance_m,
+                    target_m: s.height_m,
+                    ground: Vec::new(),
+                    arcs,
+                    stopped_map,
+                    skims: None,
+                    obstacles: Vec::new(),
+                    water: Vec::new(),
+                    scenery: Some(scenery),
+                    stopped_maybe,
+                });
+            }
             // With the profile layers: the bare ground, and what stands on it found where the
             // heightmap rises off it, pixel by pixel along the line. Without: the heightmap as it is
             // (its trees show where a hint comes from).
@@ -1382,13 +1903,7 @@ impl FireControl {
                 .collect();
             let obstacles = layers.and_then(|l| l.things.as_ref()).map_or_else(Vec::new, |(bare, kinds)| things_along(&full, bare, kinds, &at, end, gun_ground, size_m));
             let water = layers.and_then(|l| l.water.as_ref()).map_or_else(Vec::new, |w| water_along(w, &at, end, gun_ground, size_m));
-            let projectile = |p: &PlanCharge| -> Option<mtc_ballistics::Projectile> {
-                let (own, family) = current.as_ref()?;
-                if p.loaded {
-                    return Some(own.projectile().clone());
-                }
-                family.iter().find(|(c, _)| Some(*c) == p.charge).map(|(_, b)| b.projectile().clone())
-            };
+            let projectile = shell_of;
             let arc_of = |p: &PlanCharge, high: bool, used: bool| -> Option<ProfileArc> {
                 let arc = if high { p.high } else { p.low }?;
                 let stop = if high { p.high_blocked } else { p.low_blocked };
@@ -1402,7 +1917,7 @@ impl FireControl {
                     Some(x) => Some((x, points.last().map_or_else(|| ground(at(x)) - gun_ground, |q| q.1))),
                     None => hint.map(|x| (x, full(at(x)) - gun_ground)),
                 };
-                Some(ProfileArc { points, high, charge: p.charge, used, stopped, hint: stop.is_none() && hint.is_some() })
+                Some(ProfileArc { points, high, charge: p.charge, used, stopped, hint: stop.is_none() && hint.is_some(), meets: PathMeets::default() })
             };
             // In the plan panel's order of what it says: the arc to fire with, the loaded charge's,
             // the plan's other arc; the map marks the first that stops or may.
@@ -1423,12 +1938,12 @@ impl FireControl {
                 let (x, _) = launch.impact(&projectile(&plan)?, arc.elevation, along)?;
                 (x < s.distance_m - occlusion_margin(s.distance_m)).then(|| (x, ground(at(x)) - gun_ground))
             }).flatten();
-            Some(TerrainProfile { label: a.label.clone(), distance_m: s.distance_m, target_m: s.height_m, ground: ground_line, arcs, stopped_map, skims, obstacles, water })
+            Some(TerrainProfile { label: a.label.clone(), distance_m: s.distance_m, target_m: s.height_m, ground: ground_line, arcs, stopped_map, skims, obstacles, water, scenery: None, stopped_maybe: false })
         });
         drop(profile_layers);
         drop(guard);
         // The selected target's every charge, and the shell's range bands within the gun's limits.
-        let target = self.selected().map(|(_, s)| launch.target(s.distance_m, s.height_m));
+        let target = self.selected().map(|(_, s)| (s.distance_m, s.height_m));
         let (limit_low, limit_high) = self.shell.as_ref().and_then(|p| mtc_ammo::elevation_limits(&p.weapon)).unwrap_or((-90.0, 90.0));
         (self.charge_options, self.bands) = match &current {
             Some((own, family)) => (
@@ -1436,7 +1951,8 @@ impl FireControl {
                     family
                         .iter()
                         .map(|(c, b)| {
-                            let (low, high) = if b.reaches(d, h) { b.arcs(d, h) } else { (None, None) };
+                            let (reach_d, reach_h) = launch.target(d, h);
+                            let (low, high) = if b.reaches(reach_d, reach_h) { launch.arcs(b, d, h) } else { (None, None) };
                             ChargeOption { charge: *c, low, high, loaded: Some(*c) == loaded_charge }
                         })
                         .collect()
@@ -1472,13 +1988,14 @@ impl FireControl {
     fn print(&mut self, map: &MapInfo, gun: (f64, f64), cost_ms: f64) {
         use std::fmt::Write;
         let heights = match &self.heights.lock().expect("heights lock").1 {
+            _ if self.world().is_some() => "our ground and obstacles".to_owned(),
             Heights::Ready(Some(_), Some(_)) => "heightmap".to_owned(),
             Heights::Ready(Some(_), None) => "heightmap, no terrain layer: obstructions only warned".to_owned(),
             Heights::Ready(None, _) => "no heightmap for this map: flat ground".to_owned(),
             Heights::Failed(e) => format!("heightmap unavailable ({e}): flat ground"),
             Heights::Loading => unreachable!("computed only once heights are settled"),
         };
-        let shell = self.shell.as_ref().map_or("no shell loaded".to_owned(), |p| p.shell.name.clone());
+        let shell = self.shell.as_ref().map_or("no shell loaded".to_owned(), ShellPick::log_name);
         let w = map.size_m();
         let mut out = format!("Firing solutions ({}, {shell}, {heights}; gun x {:.1} m  y {:.1} m):
 ", map.name, gun.0 * w, gun.1 * w);
@@ -1491,25 +2008,59 @@ impl FireControl {
             } else {
                 String::new()
             };
-            let terrain = s.plan.map(|p| {
+            let terrain = {
                 let mut notes = Vec::new();
-                if !p.loaded && (s.low.is_some() || s.high.is_some()) {
-                    notes.push(format!("the loaded charge's arc is blocked by terrain, using {}", p.charge.map_or("—".to_owned(), |c| c.word().to_owned())));
-                }
-                for (name, hard, hint) in [("low arc", p.low_blocked, p.low_hint), ("high arc", p.high_blocked, p.high_hint)] {
-                    if let Some(x) = hint {
-                        notes.push(format!("{name} may be blocked {x:.0} m out (trees)"));
+                if let Some(p) = s.plan {
+                    if !p.loaded && (s.low.is_some() || s.high.is_some()) {
+                        let why = if s.stopped.is_some() {
+                            "is blocked by terrain"
+                        } else if self.shell.as_ref().is_some_and(|shell| {
+                            shell.charge_known && {
+                                let high = self.guides_high(&a.label, s);
+                                let arc = if high { s.high.or(s.low) } else { s.low.or(s.high) };
+                                arc.is_some_and(|arc| outside(self.elevation_range, arc.elevation))
+                            }
+                        }) {
+                            "is outside the gun's elevation range"
+                        } else if self.shell.as_ref().is_some_and(|shell| shell.charge_known) {
+                            "does not disperse"
+                        } else {
+                            "is blocked by terrain"
+                        };
+                        notes.push(format!("the loaded charge's arc {why}, using {}", p.charge.map_or("—".to_owned(), |c| c.word().to_owned())));
                     }
-                    if let Some(x) = hard {
-                        notes.push(format!("{name} blocked {x:.0} m out (terrain or a building)"));
+                    let word = |what: Option<What>, untold: &str| match what {
+                        Some(What::Ground) => "ground".to_owned(),
+                        Some(What::Thing(kind)) => format!("{kind:?}").to_lowercase(),
+                        None => untold.to_owned(),
+                    };
+                    for (name, hard, hint, on) in [("low arc", p.low_blocked, p.low_hint, p.low_on), ("high arc", p.high_blocked, p.high_hint, p.high_on)] {
+                        if let Some(x) = hint {
+                            notes.push(format!("{name} may be blocked {x:.0} m out ({})", word(on.1, "trees")));
+                        }
+                        if let Some(x) = hard {
+                            notes.push(format!("{name} blocked {x:.0} m out ({})", word(on.0, "terrain or a building")));
+                        }
+                    }
+                    if p.no_disperse() {
+                        notes.push("does not disperse".to_owned());
+                    } else if p.high_chosen && p.auto && p.low_no_disperse {
+                        notes.push("low arc does not disperse".to_owned());
+                    }
+                    if p.on_building {
+                        notes.push("comes down on the target's building".to_owned());
                     }
                 }
-                if p.on_building {
-                    notes.push("comes down on the target's building".to_owned());
+                if s.low_airburst {
+                    notes.push("low arc airbursts short (> 2880 m path)".to_owned());
                 }
-                if notes.is_empty() { String::new() } else { format!("  ({}{})", notes.join(", "), if p.high_chosen && p.auto && p.low_blocked.is_some() { ", switched to the high arc" } else { "" }) }
-            });
-            let _ = writeln!(out, "  {mark} {name:<6} range {:7.1} m  height {:+6.1} m  azimuth {:6.2}°{arcs}{}", s.distance_m, s.height_m, s.azimuth, terrain.unwrap_or_default());
+                if s.high_airburst {
+                    notes.push("high arc airbursts short (> 2880 m path)".to_owned());
+                }
+                let switched = s.plan.is_some_and(|p| p.high_chosen && p.auto && (p.low_blocked.is_some() || p.low_no_disperse));
+                if notes.is_empty() { String::new() } else { format!("  ({}{})", notes.join(", "), if switched { ", switched to the high arc" } else { "" }) }
+            };
+            let _ = writeln!(out, "  {mark} {name:<6} range {:7.1} m  height {:+6.1} m  azimuth {:6.2}°{arcs}{terrain}", s.distance_m, s.height_m, s.azimuth);
         }
         if let Some(r) = &self.recommendation {
             let _ = writeln!(out, "  suggested charge {} ({:.2}°, {:.1} s)", r.charge.word(), r.arc.elevation, r.arc.time_of_flight);
@@ -1549,6 +2100,33 @@ fn picture_bounds(img: &mtc_maps::RgbaImage) -> [f64; 4] {
 mod tests {
     use super::*;
 
+    /// The live downloads as the HUD runs them, against a server of the published files (with
+    /// `tools/data-host/serve.py` running, `MTC_WORLD_SERVICE` set to it and `MTC_MAP_CACHE` to a
+    /// cache with every map's picture but Fulvia Gap's own).
+    #[test]
+    #[ignore = "needs a local data host"]
+    fn the_published_map_arrives_while_the_hud_runs() {
+        let map = mtc_maps::by_id("fulvia_gap").expect("map");
+        assert!(!mtc_maps::has_game_picture(map), "a fresh cache");
+        let _maps = MapPipeline::new(true);
+        let mut fire = FireControl::new(true);
+        fire.map = Some(map);
+        fire.load_world(map);
+        let started = std::time::Instant::now();
+        let mut shown = Vec::new();
+        while !(fire.world().is_some() && mtc_maps::has_game_picture(map)) {
+            assert!(started.elapsed().as_secs() < 120, "{:?}", mtc_maps::download_summary());
+            let now = mtc_maps::progress();
+            if now.is_some() && shown.last() != Some(&now) {
+                shown.push(now);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(shown.len() > 3, "the progress is there to show: {shown:?}");
+        eprintln!("{:.1} s, progress {shown:?}, {:?}", started.elapsed().as_secs_f64(), mtc_maps::download_summary());
+        assert!(fire.world().expect("world").ground_m(0.5, 0.5).is_some());
+    }
+
     /// A selected target whose plan fires the high arc automatically (its low arc is blocked).
     fn with_target() -> FireControl {
         let mut fire = FireControl::new(false);
@@ -1567,8 +2145,14 @@ mod tests {
             low_hint: None,
             high_hint: None,
             on_building: false,
+            low_airburst: false,
+            high_airburst: false,
+            low_on: (None, None),
+            high_on: (None, None),
+            low_no_disperse: false,
+            high_no_disperse: false,
         };
-        let solution = Solution { distance_m: 500.0, height_m: 0.0, azimuth: 90.0, low: Some(low), high: Some(high), plan: Some(plan), stopped: None };
+        let solution = Solution { distance_m: 500.0, height_m: 0.0, azimuth: 90.0, low: Some(low), high: Some(high), low_airburst: false, high_airburst: false, plan: Some(plan), stopped: None };
         fire.rows.push((Aimpoint { label: "A".into(), map: (0.5, 0.5), objective: true }, solution));
         fire.selected = Some("A".into());
         fire
@@ -1594,6 +2178,71 @@ mod tests {
         assert_eq!(fire.arc_is_auto(), Some(true));
     }
 
+    fn arc(elevation: f64) -> Option<Arc> {
+        Some(Arc { elevation, time_of_flight: 10.0 })
+    }
+
+    #[test]
+    fn the_automatic_arc_keeps_to_the_gun_range() {
+        let gun = Some((-3.0, 75.0));
+        // Both within range: the low one, the high one only past an obstacle.
+        assert!(!auto_takes_high(gun, arc(5.0), arc(60.0), false, false, false, false));
+        assert!(auto_takes_high(gun, arc(5.0), arc(60.0), true, false, false, false));
+        // A high arc the gun cannot be laid to is not taken, however the low one fares.
+        assert!(!auto_takes_high(gun, arc(5.0), arc(80.0), true, false, false, false));
+        assert!(auto_takes_high(None, arc(5.0), arc(80.0), true, false, false, false));
+        // A low arc below the range of a mortar gives way to the high one.
+        assert!(auto_takes_high(Some((40.0, 85.0)), arc(12.0), arc(78.0), false, false, false, false));
+        // The readout's rounding at the ends of the range still counts as within it.
+        assert!(!outside(gun, 75.04));
+        assert!(outside(gun, 75.2));
+        assert!(!outside(None, 89.0));
+    }
+
+    #[test]
+    fn a_stopped_arc_within_range_counts_for_more_than_a_clear_one_outside_it() {
+        let gun = Some((-3.0, 45.0));
+        assert!(drawback(gun, arc(20.0), true, false) < drawback(gun, arc(60.0), false, false));
+        assert!(drawback(gun, arc(60.0), true, false) < drawback(gun, None, false, false));
+    }
+
+    #[test]
+    fn a_dispersing_arc_beats_a_non_dispersing_one_which_still_beats_a_blocked_one() {
+        let gun = Some((0.0, 75.0));
+        // Clear dispersing < clear non-dispersing < blocked dispersing < blocked non-dispersing < out-of-range.
+        let d0 = drawback(gun, arc(10.0), false, false);
+        let d1 = drawback(gun, arc(1.5), false, true);
+        let d2 = drawback(gun, arc(10.0), true, false);
+        let d3 = drawback(gun, arc(1.5), true, true);
+        let d4 = drawback(gun, arc(82.0), false, false);
+        assert!(d0 < d1 && d1 < d2 && d2 < d3 && d3 < d4, "{d0} {d1} {d2} {d3} {d4}");
+        // In-range dispersing high arc replaces a non-dispersing low arc automatically.
+        assert!(auto_takes_high(gun, arc(1.5), arc(65.0), false, false, true, false));
+        // Out-of-range high arc does not replace a clear non-dispersing low arc.
+        assert!(!auto_takes_high(Some((0.0, 45.0)), arc(1.5), arc(82.0), false, false, true, false));
+        // Blocked dispersing high arc does not replace a clear non-dispersing low arc.
+        assert!(!auto_takes_high(gun, arc(1.5), arc(65.0), false, true, true, false));
+        // When both arcs are clear and non-dispersing, keep the low one.
+        assert!(!auto_takes_high(gun, arc(1.5), arc(65.0), false, false, true, true));
+    }
+
+    #[test]
+    fn the_guiding_arc_and_the_auto_button_follow_the_range() {
+        let mut fire = with_target();
+        assert_eq!(fire.auto_high(), Some(true));
+        fire.set_elevation_range(Some((-3.0, 75.0)));
+        assert_eq!(fire.auto_high(), Some(false));
+        // Another charge in the plan: the loaded one's arcs guide the strip.
+        let (_, s) = fire.rows.first_mut().expect("row");
+        s.plan.as_mut().expect("plan").loaded = false;
+        assert_eq!(fire.aim().map(|a| a.0), Some(5.0));
+        fire.set_elevation_range(Some((40.0, 85.0)));
+        assert_eq!(fire.aim().map(|a| a.0), Some(80.0));
+        // The player's own choice stays whatever the range says.
+        fire.choose_arc(false);
+        assert_eq!(fire.aim().map(|a| a.0), Some(5.0));
+    }
+
     #[test]
     fn each_target_keeps_its_own_choice() {
         let mut fire = with_target();
@@ -1604,5 +2253,149 @@ mod tests {
         assert_eq!(fire.arc_is_auto(), Some(false));
         fire.selected = None;
         assert_eq!(fire.arc_is_auto(), None);
+    }
+
+    #[test]
+    fn time_fuze_airburst_triggers_only_for_decided_time_fuze_over_limit() {
+        let make_pick = |name: &str, kind: &str, ambiguous_kind: bool| ShellPick {
+            weapon: "155mm M284".into(),
+            slot: 0,
+            shell: mtc_ammo::Shell {
+                name: name.into(),
+                kind: kind.into(),
+                velocity: 171.0,
+                ballistics: mtc_ammo::Ballistics { gravity: 9.81, lifetime: 45.0, drag: 7.5e-5 },
+                explosive: None,
+                cluster: None,
+                dispersion: None,
+            },
+            family: Vec::new(),
+            by_hand: false,
+            charge_known: true,
+            charge_by_hand: false,
+            ambiguous_kind,
+            candidates: Vec::new(),
+            source: Some("card"),
+        };
+        let vt = make_pick("M107 Low Charge VT", "TIME FUZE", false);
+        let vt_ambig = make_pick("M107 Low Charge VT", "TIME FUZE", true);
+        let pf = make_pick("M107 Low Charge PF", "PROXIMITY FUZE", false);
+        let he = make_pick("M107 Low Charge", "HE", false);
+        let proj = vt.shell.projectile();
+        let (low_2k, high_2k) = Ballistics::new(proj.clone()).arcs(2000.0, 0.0);
+        // Low arc (~2.2 km path) stays below 2 880 m; high arc (~3.2 km path) exceeds it.
+        assert!(!time_fuze_airburst_short(Some(&vt), &proj, low_2k, 2000.0));
+        assert!(time_fuze_airburst_short(Some(&vt), &proj, high_2k, 2000.0));
+        // Ambiguous fuze, PF, HE, and no shell never trigger the time-fuze warning.
+        assert!(!time_fuze_airburst_short(Some(&vt_ambig), &proj, high_2k, 2000.0));
+        assert!(!time_fuze_airburst_short(Some(&pf), &proj, high_2k, 2000.0));
+        assert!(!time_fuze_airburst_short(Some(&he), &proj, high_2k, 2000.0));
+        assert!(!time_fuze_airburst_short(None, &proj, high_2k, 2000.0));
+    }
+
+    fn cluster_shell(name: &str, velocity: f64, drag: f64, lifetime: f64, deploy: f64, dispersion: f64) -> Shell {
+        Shell {
+            name: name.into(),
+            velocity,
+            kind: "CLUSTER".into(),
+            ballistics: mtc_ammo::Ballistics { gravity: 9.81, lifetime, drag },
+            explosive: Some(mtc_ammo::Explosive { mass: 0.2, radius: 16.0, kill_radius: 1.2 }),
+            cluster: Some(mtc_ammo::Cluster { submunitions: 40.0, deploy_factor: deploy, dispersion }),
+            dispersion: None,
+        }
+    }
+
+    fn flat_fire(distance_m: f64, loaded_index: usize, family: Vec<Shell>, range: Option<(f64, f64)>) -> FireControl {
+        let map = mtc_maps::by_id("fulvia_gap").expect("map");
+        let gun = (0.2, 0.5);
+        let du = distance_m / map.size_m();
+        let mut fire = FireControl::new(false);
+        fire.map = Some(map);
+        *fire.heights.lock().expect("heights lock") = (map.id.clone(), Heights::Ready(None, None));
+        fire.gun = Some(GunSighting { map: gun, view: mtc_vision::map::MapView::Full, scale: 1000.0, clipped: false, mounted: false });
+        fire.aimpoints = vec![Aimpoint { label: "A".into(), map: (gun.0 + du, gun.1), objective: true }];
+        fire.selected = Some("A".into());
+        fire.elevation_range = range;
+        fire.shell = Some(ShellPick { weapon: "Test Gun".into(), slot: 0, shell: family[loaded_index].clone(), family, by_hand: false, charge_known: true, charge_by_hand: false, ambiguous_kind: false, candidates: Vec::new(), source: None });
+        fire.compute(map, gun);
+        fire
+    }
+
+    #[test]
+    fn cluster_auto_switches_charge_when_loaded_charge_does_not_disperse() {
+        let family = vec![
+            cluster_shell("Cluster Low Charge", 180.0, 2.43e-5, 60.0, 0.75, 32.5),
+            cluster_shell("Cluster Medium Charge", 300.0, 2.43e-5, 60.0, 0.80, 15.0),
+            cluster_shell("Cluster High Charge", 828.0, 0.002, 45.0, 0.80, 9.0),
+        ];
+        // At 1200 m on flat ground, High lands before its split delay due to drag while Medium
+        // splits well before landing. Auto must switch to Medium.
+        let mut fire = flat_fire(1200.0, 2, family, Some((0.0, 45.0)));
+        let plan = fire.selected().unwrap().1.plan.expect("plan");
+        assert!(!plan.loaded, "should switch away from non-dispersing High: {plan:?}");
+        assert_eq!(plan.charge, Some(ChargeLevel::Medium));
+        assert!(!plan.no_disperse());
+        assert_eq!(fire.recommendation.as_ref().map(|r| r.charge), Some(ChargeLevel::Medium));
+        // Loaded High is still what the aim strip guides to, so aim_no_disperse is true and no
+        // misleading footprint is drawn for it, while the planned Medium has a footprint.
+        assert!(fire.aim_no_disperse());
+        assert!(fire.aimed_footprint().is_none());
+        assert!(fire.planned_footprint().is_some());
+
+        // Choosing the high arc manually keeps the loaded charge even though it does not disperse.
+        fire.choose_arc(true);
+        let map = fire.map.unwrap();
+        let gun = fire.gun.unwrap().map;
+        fire.compute(map, gun);
+        let manual = fire.selected().unwrap().1.plan.expect("manual plan");
+        assert!(manual.loaded && !manual.auto && manual.high_chosen && manual.no_disperse(), "{manual:?}");
+        assert!(fire.planned_footprint().is_none());
+        assert!(fire.aimed_footprint().is_none());
+
+        // Returning to Auto switches back to dispersing Medium.
+        fire.arc_auto();
+        fire.compute(map, gun);
+        let back = fire.selected().unwrap().1.plan.expect("auto plan");
+        assert_eq!(back.charge, Some(ChargeLevel::Medium));
+        assert!(!back.no_disperse());
+    }
+
+    #[test]
+    fn cluster_falls_back_to_flat_arc_when_no_charge_disperses() {
+        let drag = 0.009072919583567323;
+        let family = vec![
+            cluster_shell("3VO28 Low Charge", 207.0, drag, 45.0, 0.80, 15.0),
+            cluster_shell("3VO28 Medium Charge", 414.0, drag, 45.0, 0.80, 11.0),
+            cluster_shell("3VO28 High Charge", 828.0, drag, 45.0, 0.80, 9.0),
+        ];
+        // At 350 m on flat ground, High reaches on both arcs and neither disperses (nor does any
+        // other charge); keep the loaded High on the flat arc and flag no_disperse.
+        let fire = flat_fire(350.0, 2, family, Some((-3.0, 75.0)));
+        let plan = fire.selected().unwrap().1.plan.expect("plan");
+        assert!(plan.loaded && plan.auto && plan.no_disperse(), "{plan:?}");
+        assert_eq!(plan.charge, Some(ChargeLevel::High));
+        assert!(fire.recommendation.is_none());
+        assert!(fire.aim_no_disperse());
+        assert!(fire.aimed_footprint().is_none());
+        assert!(fire.planned_footprint().is_none());
+    }
+
+    #[test]
+    fn predict_invalidates_when_charge_becomes_known_or_mount_changes() {
+        let family = vec![cluster_shell("155mm HE", 150.0, 0.0, 60.0, 0.8, 15.0)];
+        let mut fire = flat_fire(1200.0, 0, family, Some((0.0, 45.0)));
+        // Start with charge_known = false: prediction is None.
+        fire.shell.as_mut().unwrap().charge_known = false;
+        fire.predict(Some((15.0, 90.0)));
+        assert!(fire.prediction().is_none());
+        // Once charge_known flips true at the same reading, prediction must recompute instead of sticking at None.
+        fire.shell.as_mut().unwrap().charge_known = true;
+        fire.predict(Some((15.0, 90.0)));
+        let p_unmounted = fire.prediction().copied().expect("prediction once charge is known");
+        assert!(p_unmounted.distance_m > 100.0);
+        // Changing mounted state invalidates predicted_for as well.
+        fire.gun.as_mut().unwrap().mounted = true;
+        fire.predict(Some((15.0, 90.0)));
+        assert_eq!(fire.predicted_for.as_ref().map(|k| k.mounted), Some(true));
     }
 }

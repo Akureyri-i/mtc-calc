@@ -4,7 +4,7 @@
 //! previous frame, and the cue. With no session given, lists sessions and their frame spacing.
 //!   cargo run --release -p mtc-vision --example view_switch_timing [session ...]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir, sessions};
+use mtc_dataset::{Session, raw_dir, sessions};
 use mtc_vision::FrameView;
 use mtc_vision::map::{CueReader, MapView};
 
@@ -27,7 +27,7 @@ fn main() {
     let cues = CueReader::new();
     let c = MapView::Full.container();
     for id in wanted {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut rows: Vec<(u64, f64, bool)> = Vec::new();
         let mut previous: Option<Vec<u8>> = None;
         let mut frames: Vec<_> = session.frames.iter().collect();

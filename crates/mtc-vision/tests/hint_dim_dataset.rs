@@ -4,7 +4,7 @@
 //! opaque while they press on their own vehicle icon over a marker the game does not pick up.
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::UiLayout;
 use mtc_vision::map::CueReader;
@@ -24,7 +24,7 @@ const RECORDED: &[(&str, &[&str], bool)] = &[
 
 #[test]
 fn recorded_hint_reads_translucent_only_when_no_marker_can_be_added() {
-    let raw = datasets_dir().join("raw");
+    let raw = raw_dir();
     let (mut right, mut wrong, mut undecided) = (0, Vec::new(), Vec::new());
     for &(id, stems, translucent) in RECORDED {
         let Ok(session) = Session::open(&raw.join(id)) else {
@@ -50,7 +50,7 @@ fn recorded_hint_reads_translucent_only_when_no_marker_can_be_added() {
 
 #[test]
 fn a_press_the_game_did_not_take_reads_opaque() {
-    let dir = datasets_dir().join("raw").join("feedback-39-marker-under-icon");
+    let dir = raw_dir().join("feedback-39-marker-under-icon");
     if !dir.exists() {
         eprintln!("skipped: the player's frames are not on this machine");
         return;

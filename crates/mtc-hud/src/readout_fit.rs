@@ -50,10 +50,10 @@ const RETRY: Duration = Duration::from_secs(5);
 const RETRY_EMPTY: Duration = Duration::from_secs(30);
 const EMPTY_TRIES: u32 = 3;
 /// While the readout is absent, the label is first looked for at these multiples (the rule's, and
-/// one text size step up) on the newest copy; the try goes on only when one scores this (one step
-/// up, the rule's scale scored about 0.50 and 1.3 about 0.67). The rule's own is there for a game
-/// set back to the default text size after a fit.
-const LOOKS: [f32; 2] = [1.0, 1.3];
+/// one text size step up, covering both 1.25 and 1.35) on the newest copy; the try goes on only
+/// when one scores this. The rule's own is there for a game set back to the default text size
+/// after a fit.
+const LOOKS: [f32; 3] = [1.0, 1.25, 1.35];
 const LOOK_LABEL: f32 = 0.6;
 
 /// A fit this many times the rule's or more is Roblox's text size raised (one step up fits about

@@ -3,7 +3,7 @@
 //! Reference configuration only (2560x1334 at 150 %).
 //!   cargo run --release -p mtc-vision --example count_scan -- <session> [<session> ...]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::bar::BarReader;
@@ -14,7 +14,7 @@ fn main() {
     let bar = BarReader::new();
     let counts = CountReader::new();
     for id in std::env::args().skip(1) {
-        let Ok(session) = Session::open(datasets_dir().join("raw").join(&id)) else { continue };
+        let Ok(session) = Session::open(raw_dir().join(&id)) else { continue };
         let t0 = session.frames.first().map_or(0, |m| m.t_ms);
         let mut aim = AimReader::new();
         for meta in &session.frames {
@@ -28,8 +28,8 @@ fn main() {
             let origin = (c.x, c.y);
             let t = (meta.t_ms - t0) as f64 / 1000.0;
             let label_x = match aim.read(&view, origin) {
-                AimResult::Read(r) => r.label_x,
-                AimResult::Unreadable { label_x, .. } => label_x,
+                AimResult::Read(r) => r.anchor_x,
+                AimResult::Unreadable { anchor_x, .. } => anchor_x,
                 AimResult::Absent => continue,
             };
             let Some(layout) = bar.layout(&view, origin, label_x) else { continue };

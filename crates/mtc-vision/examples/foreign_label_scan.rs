@@ -7,7 +7,7 @@
 //! `MTC_PER_FRAME` prints every unread frame, `MTC_PASSED` the frames that pass the scores.
 //!   cargo run --release -p mtc-vision --example foreign_label_scan -- <score>,<azimuth> <session> [...]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::layout::{Placement, UiLayout, remap};
@@ -17,7 +17,7 @@ fn main() {
     let (min_score, min_az) = args[0].split_once(',').map(|(a, b)| (a.parse::<f32>().unwrap(), b.parse::<f32>().unwrap())).expect("score,azimuth");
     let per_frame = std::env::var_os("MTC_PER_FRAME").is_some();
     for id in &args[1..] {
-        let Ok(session) = Session::open(datasets_dir().join("raw").join(id)) else { continue };
+        let Ok(session) = Session::open(raw_dir().join(id)) else { continue };
         let (mut unread, mut passed, mut passed_scores, mut top) = (0u32, 0u32, 0u32, (-1.0f32, -1.0f32, String::new()));
         let mut reader: Option<((u32, u32, u32), AimReader)> = None;
         let mut spent = std::time::Duration::ZERO;

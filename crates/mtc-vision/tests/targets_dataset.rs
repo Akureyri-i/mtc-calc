@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use mtc_dataset::eval::Tally;
 use mtc_dataset::image::RgbImage;
 use mtc_dataset::labels::FrameLabel;
-use mtc_dataset::{Session, datasets_dir, labels};
+use mtc_dataset::{Session, raw_dir, labels};
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::{ArrowSighting, find_player_arrow};
 use mtc_vision::map::markers::{MarkerReader, MarkerSighting, minimap_spot_clear};
@@ -36,7 +36,7 @@ struct Step {
 /// Runs cues → transform → markers/arrow → target book over a session. The map of each frame
 /// is the latest map label (each map segment gets a fresh book).
 fn run(session_id: &str) -> (Vec<Step>, HashMap<String, FrameLabel>) {
-    let session = Session::open(datasets_dir().join("raw").join(session_id)).expect("session");
+    let session = Session::open(raw_dir().join(session_id)).expect("session");
     let labels: HashMap<String, FrameLabel> = labels(session_id).expect("labels").into_iter().map(|l| (l.file.clone(), l)).collect();
     let cues = CueReader::new();
     let reader = MarkerReader::new();
@@ -79,7 +79,8 @@ fn run(session_id: &str) -> (Vec<Step>, HashMap<String, FrameLabel>) {
             }
             v => MapTransform::fixed(v, origin),
         };
-        let markers = reader.read(&view, &transform);
+        let icons: Vec<(f64, f64)> = objectives_of(&map_id).iter().map(|o| transform.to_frame(o.0, o.1)).collect();
+        let markers = reader.read_among(&view, &transform, &icons);
         let arrow = find_player_arrow(&view, &transform);
         let spot = |m: (f64, f64)| minimap_spot_clear(&view, &transform, m);
         let events = book.observe(&MapFrame {
@@ -91,6 +92,8 @@ fn run(session_id: &str) -> (Vec<Step>, HashMap<String, FrameLabel>) {
             client_origin: origin,
             spot_clear: (transform.view == MapView::Mini).then_some(&spot as &dyn Fn((f64, f64)) -> bool),
             placed: None,
+            right_clicked: None,
+            left_clicked: None,
         });
         steps.push(Step {
             t_ms: meta.t_ms,
@@ -220,7 +223,7 @@ fn squad_markers_match_labels() {
         return;
     }
     let id = "20261120-000720";
-    let Ok(session) = Session::open(datasets_dir().join("raw").join(id)) else {
+    let Ok(session) = Session::open(raw_dir().join(id)) else {
         eprintln!("squad markers: recording {id} not here, skipped");
         return;
     };
@@ -258,7 +261,7 @@ fn squad_markers_match_labels() {
     assert_eq!(own.rate(), 1.0, "the player's own markers");
 }
 
-/// Measured on the labels: 11/21 frames.
+/// Measured on the labels: 12/21 frames.
 const SQUAD_ALL_MIN: f64 = 0.5;
 
 /// Following each member of a squad recording (Roinburg, 206–318 s: A11–A16, B21–B26 and the
@@ -274,7 +277,7 @@ fn each_squad_member_can_be_followed() {
         return;
     }
     let id = "20261120-000720";
-    let Ok(session) = Session::open(datasets_dir().join("raw").join(id)) else {
+    let Ok(session) = Session::open(raw_dir().join(id)) else {
         eprintln!("squad follow: recording {id} not here, skipped");
         return;
     };
@@ -305,8 +308,9 @@ fn each_squad_member_can_be_followed() {
         let o = meta.geometry.client_in_frame();
         let cursor = meta.cursor.map(|(x, y)| (f64::from(x) + 0.5, f64::from(y) + 0.5));
         let Some(r) = registrar.register(&view, (o.x, o.y), cursor) else { continue };
-        let markers = reader.read(&view, &r.transform);
-        book.observe(&MapFrame { t_ms: meta.t_ms, transform: r.transform, markers: &markers, remove_hint: false, dragging: false, right_click: None, cursor, client_origin: (o.x, o.y), spot_clear: None, placed: None });
+        let icons: Vec<(f64, f64)> = mtc_maps::objectives(&info.id).iter().map(|o| r.transform.to_frame(o.u, o.v)).collect();
+        let markers = reader.read_among(&view, &r.transform, &icons);
+        book.observe(&MapFrame { t_ms: meta.t_ms, transform: r.transform, markers: &markers, remove_hint: false, dragging: false, right_click: None, cursor, client_origin: (o.x, o.y), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
         if meta.t_ms == 293_854 {
             counted = Some(book.letters_seen());
         }

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::{Placement, UiLayout};
 use mtc_vision::map::{CueReader, MapIdentifier, MapReference, MapTransform, MapView, Objective};
@@ -32,7 +32,7 @@ fn main() {
         identifier.push(r, &table);
     }
     for id in &args[3..] {
-        let session = Session::open(datasets_dir().join("raw").join(id)).expect("session");
+        let session = Session::open(raw_dir().join(id)).expect("session");
         let mut best: BTreeMap<String, u32> = BTreeMap::new();
         let mut margins: Vec<(f32, String)> = Vec::new();
         let mut agrees: BTreeMap<String, u32> = BTreeMap::new();

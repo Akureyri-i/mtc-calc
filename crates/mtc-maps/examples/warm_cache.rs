@@ -1,5 +1,5 @@
-//! Development: opens every map's heightmap and terrain layers in the map cache once, so their raw
-//! copies (`*.r8`) are made before several replays read the cache at the same time.
+//! Development: opens every map's heightmap and terrain layers and its ground in the map cache once,
+//! so their raw copies (`*.r8`, `world.raw`) are made before several replays read the cache at the same time.
 //!   MTC_MAP_CACHE=<cache> cargo run --release -p mtc-maps --example warm_cache
 fn main() {
     let mut opened = 0;
@@ -21,6 +21,11 @@ fn main() {
                 Ok(None) => {}
                 Err(e) => panic!("{} {name}: {e}", map.slug),
             }
+        }
+        if let Some(world) = mtc_maps::load_world(map).unwrap_or_else(|e| panic!("{} world: {e}", map.slug)) {
+            names.push("ground and obstacles");
+            opened += 1;
+            drop(world);
         }
         if !names.is_empty() {
             println!("{}: {}", map.slug, names.join(", "));

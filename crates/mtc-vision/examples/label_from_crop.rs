@@ -2,9 +2,8 @@
 //! configuration, as the HUD does. The crop (a problem report's `loading.png`, or the same region
 //! cut from a player's screenshot) is put back where the report cut it in a client of that size,
 //! resampled into the reference geometry, then compared whole with the data's labels and read
-//! glyph by glyph with the templates in `<glyphs.json>` (`mtc-overlay`'s `ui_glyphs_json`; `asset`:
-//! the reference configuration's).
-//!   cargo run --release -p mtc-vision --example label_from_crop -- <crop.png> <glyphs.json> <shells.json> <dpi,width,height>
+//! glyph by glyph.
+//!   cargo run --release -p mtc-vision --example label_from_crop -- <crop.png> <shells.json> <dpi,width,height>
 use mtc_ammo::AmmoData;
 use mtc_dataset::image::RgbImage;
 use mtc_vision::FrameView;
@@ -15,10 +14,10 @@ use mtc_vision::text::TextReader;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let crop = RgbImage::load_png(std::path::Path::new(&args[0])).expect("crop png");
-    let reader = if args[1] == "asset" { TextReader::new() } else { TextReader::from_json(&std::fs::read_to_string(&args[1]).expect("glyphs")) };
-    let labels = AmmoData::from_json(&std::fs::read_to_string(&args[2]).expect("shells.json")).expect("ammo data").label_texts();
-    let n: Vec<u32> = args[3].split(',').map(|v| v.parse().expect("dpi,width,height")).collect();
+    let labels = AmmoData::from_json(&std::fs::read_to_string(&args[1]).expect("shells.json")).expect("ammo data").label_texts();
+    let n: Vec<u32> = args[2].split(',').map(|v| v.parse().expect("dpi,width,height")).collect();
     let layout = UiLayout { width: n[1], height: n[2], dpi: n[0] };
+    let reader = TextReader::for_layout(&layout, 1.0);
     let placement = Placement::new((0, 0), layout);
     let virtual_origin = Placement::VIRTUAL_ORIGIN;
     let (lx, ly, lw, lh) = LOADING_REGION;

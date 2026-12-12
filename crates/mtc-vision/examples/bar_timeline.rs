@@ -3,7 +3,7 @@
 //! weapon label, and the readout label's client x.
 //!   cargo run --release -p mtc-vision --example bar_timeline -- <session>
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult, TextScale};
 use mtc_vision::bar::BarReader;
@@ -12,14 +12,10 @@ use mtc_vision::text::TextReader;
 
 fn main() {
     let id = std::env::args().nth(1).expect("session");
-    let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+    let session = Session::open(raw_dir().join(&id)).expect("session");
     // The readout's text scale on a remapped recording of another configuration (`aim_scan`).
     let mut aim = AimReader::with_scale(std::env::var("MTC_AIM_SCALE").ok().map_or(TextScale::REFERENCE, |v| v.parse().expect("MTC_AIM_SCALE")));
-    // The bar headers' text scale likewise ("sx,sy").
-    let bar = BarReader::with_text_scale(std::env::var("MTC_BAR_SCALE").ok().map_or((1.0, 1.0), |v| {
-        let f: Vec<f32> = v.split(',').map(|x| x.trim().parse().expect("MTC_BAR_SCALE")).collect();
-        (f[0], f[1])
-    }));
+    let bar = BarReader::new();
     let text = TextReader::new();
     let mut metas: Vec<_> = session.frames.iter().collect();
     metas.sort_by_key(|m| m.t_ms);
@@ -31,8 +27,8 @@ fn main() {
         let menu = read_menu(&view, origin).map(|m| format!("menu {:?} {}", m.seat, m.cards.len())).unwrap_or_default();
         let countdown = if countdown_shown(&view, origin) { "countdown" } else { "" };
         let label_x = match aim.read(&view, origin) {
-            AimResult::Read(r) => Some(r.label_x),
-            AimResult::Unreadable { label_x, .. } => Some(label_x),
+            AimResult::Read(r) => Some(r.anchor_x),
+            AimResult::Unreadable { anchor_x, .. } => Some(anchor_x),
             AimResult::Absent => None,
         };
         let layout = label_x.and_then(|x| bar.layout(&view, origin, x));

@@ -39,7 +39,7 @@ use crate::window;
 pub const WIDTH: i32 = 336;
 /// Tall enough for the full card with the shell list open (eight rows) and the administrator
 /// notice above it.
-const MAX_HEIGHT: i32 = 560 + ADMIN_H as i32 + SWITCH_H as i32;
+const MAX_HEIGHT: i32 = 560 + ADMIN_H as i32 + SWITCH_H as i32 + ROW_H as i32;
 /// The surface is made for scales up to this; the window shows the scaled card.
 const MAX_SCALE: f32 = 1.6;
 const SURFACE: (u32, u32) = ((WIDTH as f32 * MAX_SCALE) as u32, (MAX_HEIGHT as f32 * MAX_SCALE) as u32);
@@ -91,6 +91,8 @@ pub struct PanelArc {
     pub active: bool,
     /// Outside the elevation the gun is known to reach: its angle is drawn amber.
     pub beyond_reach: bool,
+    /// Time-fuze path exceeds the maximum travel distance and airbursts short of the target.
+    pub airburst_short: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +213,8 @@ pub struct PanelState {
     /// The selected target's arc is picked automatically (`Some(true)`) or is the one the player
     /// clicked (`Some(false)`): a switch over the arcs. `None`: no switch.
     pub arc_auto: Option<bool>,
+    /// The active aimed arc of the loaded cluster shell hits before it can disperse.
+    pub no_disperse: bool,
 }
 
 /// A problem shown above the panel's header (`PanelState::alert`).
@@ -263,6 +267,8 @@ pub enum PanelAction {
     Hover(Option<String>),
     /// Open (`true`) or close the plan panel's terrain profile.
     Terrain(bool),
+    /// Another of the places in the way on the plan's line of fire, enlarged.
+    Spot(usize),
     /// Open (`true`) or close the settings window.
     Settings(bool),
     /// List every target on the plan panel (`true`) or only the selected one.
@@ -305,8 +311,8 @@ pub struct PanelWindow {
     shown: Option<PanelState>,
     /// The language it was drawn in (a change redraws it).
     drawn_in: crate::lang::Language,
-    /// Window position and height (screen px).
-    placed: Option<(i32, i32, i32)>,
+    /// Window position and size (screen px).
+    placed: Option<(i32, i32, i32, i32)>,
     /// The pointer over the card, in its scale-1 layout.
     hover: Option<(i32, i32)>,
     /// The scale of the card on screen.
@@ -459,6 +465,8 @@ impl PanelWindow {
                 window::hide(self.hwnd);
                 self.placed = None;
                 self.hover = None;
+                self.press = None;
+                self.trace = None;
             }
             return Ok(());
         };
@@ -476,9 +484,9 @@ impl PanelWindow {
         };
         match (self.press, self.placed) {
             // Mid-drag the card stays under the pointer.
-            (Some(p), Some((x, y, _))) if p.dragging => {
+            (Some(p), Some((x, y, _, _))) if p.dragging => {
                 window::place_sized(self.hwnd, x, y, width, height);
-                self.placed = Some((x, y, height));
+                self.placed = Some((x, y, width, height));
             }
             _ => self.place(anchor, width, height),
         }
@@ -489,16 +497,29 @@ impl PanelWindow {
 
     /// The button went down at `at` (window px).
     pub fn press(&mut self, at: (i32, i32)) {
-        if let Some((x, y, _)) = self.placed {
+        if let Some((x, y, _, _)) = self.placed {
             self.press = Some(Press { at, screen: (x + at.0, y + at.1), window: (x, y), dragging: false });
             self.trace = None;
         }
     }
 
+    /// Capture was lost or cancelled: abort any in-flight drag, snap the card back to where the
+    /// drag started, and drop any pending click.
+    pub fn cancel_drag(&mut self) {
+        if let Some(p) = self.press.take()
+            && p.dragging
+            && let Some((_, _, width, height)) = self.placed
+        {
+            window::place_sized(self.hwnd, p.window.0, p.window.1, width, height);
+            self.placed = Some((p.window.0, p.window.1, width, height));
+        }
+        self.trace = None;
+    }
+
     /// The pointer moved to `at` (window px) with the button down: an unlocked card follows it.
     /// Whether the card is being dragged.
     pub fn drag(&mut self, at: (i32, i32)) -> bool {
-        let (Some(press), Some(state), Some((x, y, height))) = (self.press.as_mut(), self.shown.as_ref(), self.placed) else { return false };
+        let (Some(press), Some(state), Some((x, y, width, height))) = (self.press.as_mut(), self.shown.as_ref(), self.placed) else { return false };
         if state.locked {
             return false;
         }
@@ -508,8 +529,8 @@ impl PanelWindow {
         }
         press.dragging = true;
         let to = (press.window.0 + dx, press.window.1 + dy);
-        window::place_sized(self.hwnd, to.0, to.1, scaled(0, self.scale).0, height);
-        self.placed = Some((to.0, to.1, height));
+        window::place_sized(self.hwnd, to.0, to.1, width, height);
+        self.placed = Some((to.0, to.1, width, height));
         let now = std::time::Instant::now();
         self.trace = Some(match self.trace {
             Some(t) => DragTrace { last: now, moves: t.moves + 1, longest: t.longest.max(now - t.last), ..t },
@@ -533,8 +554,8 @@ impl PanelWindow {
                 t.longest.as_secs_f64() * 1000.0
             );
         }
-        let (x, y, height) = self.placed?;
-        let anchor = (x + scaled(0, self.scale).0, y + height);
+        let (x, y, width, height) = self.placed?;
+        let anchor = (x + width, y + height);
         if let Some(state) = &self.shown {
             self.dropped = Some((state.anchor, anchor));
         }
@@ -542,7 +563,7 @@ impl PanelWindow {
     }
 
     fn place(&mut self, anchor: (i32, i32), width: i32, height: i32) {
-        let at = (anchor.0 - width, anchor.1 - height, height);
+        let at = (anchor.0 - width, anchor.1 - height, width, height);
         if self.placed != Some(at) {
             window::place_sized(self.hwnd, at.0, at.1, width, height);
             self.placed = Some(at);
@@ -659,14 +680,34 @@ impl PanelWindow {
         if let Some(notice) = &state.notice {
             s.flat_text(notice, &self.label, rect(x, 0.0, w - PAD, h), p.amber);
         } else if let Some(sol) = &state.solution {
-            s.flat_text(&format!("{:.0} m", sol.distance_m), &self.value, rect(x, 0.0, x + 100.0, h), p.white);
+            let dist = format!("{:.0} m", sol.distance_m);
+            s.flat_text(&dist, &self.value, rect(x, 0.0, x + 100.0, h), p.white);
             let charge = match (&state.charge, &state.recommended) {
                 (now, Some(best)) if now.as_ref() != Some(best) => Some((true, best)),
                 (Some(now), _) => Some((false, now)),
                 (None, _) => None,
             };
+            let mut right_limit = w - PAD;
             if let Some((advice, (name, index))) = charge {
                 self.charge_right(advice, name, *index, w - PAD, h / 2.0, &self.value_right)?;
+                right_limit -= s.text_width(name, &self.value_right)? + BAGS_W;
+                if advice {
+                    let before = t("panel.use").split("{0}").next().unwrap_or("").trim_end();
+                    right_limit -= 6.0 + s.text_width(before, &self.value_right)?;
+                }
+            }
+            let tag = if state.no_disperse {
+                Some(t("plan.no_disperse"))
+            } else if Self::active_airburst(sol) {
+                Some(t("plan.airburst"))
+            } else {
+                None
+            };
+            if let Some(text) = tag {
+                let left = x + s.text_width(&dist, &self.value)? + 10.0;
+                if left + s.text_width(text, &self.caption)? + 8.0 <= right_limit {
+                    s.flat_text(text, &self.caption, rect(left, 0.0, right_limit - 6.0, h), p.amber);
+                }
             }
         } else if state.selected.is_none() {
             s.flat_text(t("panel.no_target"), &self.label, rect(x, 0.0, w - PAD, h), p.dim);
@@ -800,7 +841,7 @@ impl PanelWindow {
             if state.notice.is_none() {
                 if let Some(auto) = state.arc_auto {
                     line(y);
-                    let hits = self.arc_switch(auto, y, w)?;
+                    let hits = self.arc_switch(auto, state.no_disperse, y, w)?;
                     self.hits.extend(hits);
                     y += SWITCH_H;
                 }
@@ -831,14 +872,22 @@ impl PanelWindow {
                                 (false, false) => p.white,
                             };
                             s.flat_text(&format!("{:.2}°", a.elevation), &self.value, rect(x + PAD + ARC_TEXT, y, x + PAD + 110.0, y + ROW_H), angle_color);
-                            // Seconds written like the game's countdown ("17.1s").
-                            s.flat_text(&format!("{:.1}s", a.time_of_flight), &self.label_right, rect(x + PAD + 100.0, y, x + w / 2.0 - PAD, y + ROW_H), if chosen { p.ink } else { p.white });
+                            // Seconds written like the game's countdown ("17.1s"); highlighted when
+                            // a time-fuze shell airbursts short of the target on this arc.
+                            let tof_color = match (a.airburst_short, chosen) {
+                                (true, true) => p.ink_alert,
+                                (true, false) => p.amber,
+                                (false, true) => p.ink,
+                                (false, false) => p.white,
+                            };
+                            s.flat_text(&format!("{:.1}s", a.time_of_flight), &self.label_right, rect(x + PAD + 100.0, y, x + w / 2.0 - PAD, y + ROW_H), tof_color);
                             self.hits.push((cell, PanelAction::Arc(i == 1)));
                         }
                         None => s.flat_text("—", &self.value, rect(x + PAD + ARC_TEXT, y, x + PAD + 110.0, y + ROW_H), p.dim),
                     }
                 }
                 y += ROW_H;
+                y += self.draw_airburst_note(sol, y, w);
             }
             line(y);
         } else if state.notice.is_none() && !state.targets.is_empty() {
@@ -887,8 +936,9 @@ impl PanelWindow {
             }
             // Not seen loading since the HUD started (or nothing loaded yet).
             None => {
-                s.flat_text("unknown", &self.value, rect(PAD + 76.0, y, w - PAD, y + ROW_H), p.dim);
-                caret_x += s.text_width("unknown", &self.value)?;
+                let unknown = t("plan.none_known");
+                s.flat_text(unknown, &self.value, rect(PAD + 76.0, y, w - PAD, y + ROW_H), p.dim);
+                caret_x += s.text_width(unknown, &self.value)?;
             }
         }
         if let Some(menu) = &state.menu {
@@ -896,13 +946,17 @@ impl PanelWindow {
             if hovered || menu.open {
                 s.fill_rect(shell_box, p.hover);
             }
+            let max_x = shell_box.right - 14.0;
             if menu.manual {
                 // Picked by hand: said in amber after the name.
                 let x = caret_x + 8.0;
-                s.flat_text(t("common.manual"), &self.caption, rect(x, y + 1.0, x + 60.0, y + ROW_H + 1.0), p.amber);
-                caret_x = x + s.text_width(t("common.manual"), &self.caption)?;
+                let mw = s.text_width(t("common.manual"), &self.caption)?;
+                if x + mw <= max_x {
+                    s.flat_text(t("common.manual"), &self.caption, rect(x, y + 1.0, max_x, y + ROW_H + 1.0), p.amber);
+                    caret_x = x + mw;
+                }
             }
-            let (cx, cy) = (caret_x + 11.0, y + ROW_H / 2.0);
+            let (cx, cy) = ((caret_x + 11.0).min(shell_box.right - 8.0), y + ROW_H / 2.0);
             let caret = if menu.open { [(cx - 4.0, cy + 2.0), (cx + 4.0, cy + 2.0), (cx, cy - 2.5)] } else { [(cx - 4.0, cy - 2.0), (cx + 4.0, cy - 2.0), (cx, cy + 2.5)] };
             s.polygon(&caret, Some(if hovered || menu.open { p.white } else { p.grey }), None)?;
             self.hits.push((shell_box, PanelAction::Menu(!menu.open)));
@@ -929,23 +983,30 @@ impl PanelWindow {
                 }
                 // A shell with charges whose loaded charge was not read.
                 None if state.charge_menu.is_some() && state.shell.is_some() => {
-                    s.flat_text("unknown", &self.value, rect(PAD + 76.0, y, PAD + 170.0, y + ROW_H), p.dim);
-                    caret_x += s.text_width("unknown", &self.value)?;
+                    let unknown = t("plan.none_known");
+                    s.flat_text(unknown, &self.value, rect(PAD + 76.0, y, PAD + 170.0, y + ROW_H), p.dim);
+                    caret_x += s.text_width(unknown, &self.value)?;
                 }
                 None => {}
             }
             if let Some(menu) = &state.charge_menu {
-                let charge_box = rect(PAD + 70.0, y + 3.0, w - PAD - 160.0, y + ROW_H - 3.0);
+                let has_rec = state.recommended.as_ref().is_some_and(|r| state.charge.as_ref() != Some(r));
+                let box_right = if has_rec { w - PAD - 120.0 } else { w - PAD };
+                let charge_box = rect(PAD + 70.0, y + 3.0, box_right, y + ROW_H - 3.0);
                 let hovered = self.hovered(&charge_box);
                 if hovered || menu.open {
                     s.fill_rect(charge_box, p.hover);
                 }
+                let max_x = charge_box.right - 14.0;
                 if menu.manual {
                     let x = caret_x + 8.0;
-                    s.flat_text(t("common.manual"), &self.caption, rect(x, y + 1.0, x + 60.0, y + ROW_H + 1.0), p.amber);
-                    caret_x = x + s.text_width(t("common.manual"), &self.caption)?;
+                    let mw = s.text_width(t("common.manual"), &self.caption)?;
+                    if x + mw <= max_x {
+                        s.flat_text(t("common.manual"), &self.caption, rect(x, y + 1.0, max_x, y + ROW_H + 1.0), p.amber);
+                        caret_x = x + mw;
+                    }
                 }
-                let (cx, cy) = (caret_x + 11.0, y + ROW_H / 2.0);
+                let (cx, cy) = ((caret_x + 11.0).min(charge_box.right - 8.0), y + ROW_H / 2.0);
                 let caret = if menu.open { [(cx - 4.0, cy + 2.0), (cx + 4.0, cy + 2.0), (cx, cy - 2.5)] } else { [(cx - 4.0, cy - 2.0), (cx + 4.0, cy - 2.0), (cx, cy + 2.5)] };
                 s.polygon(&caret, Some(if hovered || menu.open { p.white } else { p.grey }), None)?;
                 self.hits.push((charge_box, PanelAction::ChargeMenu(!menu.open)));
@@ -964,7 +1025,7 @@ impl PanelWindow {
     /// Height of the card for `state`, section by section as `draw` lays them out.
     /// Automatic or the player's arc: a caption, then two segments at the right, the one in force
     /// framed amber. Only AUTO is clicked (to go back); choosing the other arc makes it MANUAL.
-    fn arc_switch(&self, auto: bool, y: f32, w: f32) -> windows::core::Result<Vec<(D2D_RECT_F, PanelAction)>> {
+    fn arc_switch(&self, auto: bool, no_disperse: bool, y: f32, w: f32) -> windows::core::Result<Vec<(D2D_RECT_F, PanelAction)>> {
         let p = palette();
         let s = &self.surface;
         s.flat_text(t("panel.arc"), &self.caption, rect(PAD, y, 160.0, y + SWITCH_H), p.grey);
@@ -974,7 +1035,12 @@ impl PanelWindow {
             widths[i] = s.text_width(name, &self.caption)? + 22.0;
         }
         let (top, bottom) = (y + 5.0, y + SWITCH_H - 5.0);
-        let mut x = w - PAD - widths.iter().sum::<f32>();
+        let switch_left = w - PAD - widths.iter().sum::<f32>();
+        if no_disperse {
+            let x = PAD + s.text_width(t("panel.arc"), &self.caption)? + 6.0;
+            s.flat_text(&format!("· {}", t("plan.no_disperse")), &self.caption, rect(x, y, switch_left - 6.0, y + SWITCH_H), p.amber);
+        }
+        let mut x = switch_left;
         let mut hits = Vec::new();
         for ((name, value), width) in segments.iter().zip(widths) {
             let r = rect(x, top, x + width, bottom);
@@ -1013,10 +1079,10 @@ impl PanelWindow {
                 h += CELL_H;
             }
         }
-        if state.selected.is_some() && state.solution.is_some() {
+        if let (Some(_), Some(sol)) = (&state.selected, &state.solution) {
             h += 54.0;
             if state.notice.is_none() {
-                h += ROW_H + if state.arc_auto.is_some() { SWITCH_H } else { 0.0 };
+                h += ROW_H + if state.arc_auto.is_some() { SWITCH_H } else { 0.0 } + Self::airburst_note_height(sol);
             }
         } else if state.notice.is_none() && !state.targets.is_empty() {
             h += ROW_H;
@@ -1035,5 +1101,23 @@ impl PanelWindow {
             h += ROW_H;
         }
         (h as i32).min(MAX_HEIGHT)
+    }
+
+    fn active_airburst(sol: &PanelSolution) -> bool {
+        [sol.low, sol.high].into_iter().flatten().any(|a| a.active && a.airburst_short)
+    }
+
+    fn airburst_note_height(sol: &PanelSolution) -> f32 {
+        if Self::active_airburst(sol) { ROW_H } else { 0.0 }
+    }
+
+    fn draw_airburst_note(&self, sol: &PanelSolution, y: f32, w: f32) -> f32 {
+        if !Self::active_airburst(sol) {
+            return 0.0;
+        }
+        let p = palette();
+        self.surface.fill_rect(rect(0.0, y, w, y + 1.0), p.line);
+        self.surface.flat_text(t("panel.airburst_short"), &self.label, rect(PAD, y, w - PAD, y + ROW_H), p.amber);
+        ROW_H
     }
 }

@@ -42,7 +42,7 @@ fn main() {
     for l in &lines {
         let f: Vec<&str> = l.split_whitespace().collect();
         if ["gun", "picture", "ring", "tag", "hover", "fields"].contains(&f[0]) && planning.is_none() {
-            planning = Some(Planning { gun: (0.0, 0.0), picture: (0.0, 0.0, 10_000.0, 10_000.0), rings: Vec::new(), labels: Vec::new(), fields: mtc_overlay::LabelFields { time: true, precision: true, ..Default::default() }, hover: None, stopped: None });
+            planning = Some(Planning { gun: (0.0, 0.0), picture: (0.0, 0.0, 10_000.0, 10_000.0), rings: Vec::new(), labels: Vec::new(), fields: mtc_overlay::LabelFields { time: true, precision: true, ..Default::default() }, hover: None, stopped: None, stopped_maybe: false });
         }
         let Some(plan) = planning.as_mut() else { continue };
         match f[0] {
@@ -102,9 +102,11 @@ fn main() {
         marks,
         coarse_m: 2.0,
         // A reach of 0 draws no blast (a mockup that shows the blast its own way).
-        blast: (reach_m > 0.0).then_some(Blast { reach_px: reach_m * px_per_m, kill_px: kill_m * px_per_m, reach_m, spread: None }),
+        blast: (reach_m > 0.0).then_some(Blast { reach_px: reach_m * px_per_m, kill_px: kill_m * px_per_m, reach_m }),
+        zone: None,
         planning,
         follow: None,
+        zoom: None,
         pred: lines.iter().find(|l| word(l, "pred")).map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             (num(f[1]).unwrap(), num(f[2]).unwrap())

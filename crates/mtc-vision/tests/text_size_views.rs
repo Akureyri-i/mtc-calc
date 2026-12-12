@@ -5,7 +5,7 @@
 //! the Ping icon sits and whether the sight's black surround shows.
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::UiLayout;
 use mtc_vision::map::{CueReader, MapView};
@@ -15,7 +15,7 @@ const ONE_STEP_MS: (u64, u64) = (258_000, 370_000);
 
 #[test]
 fn views_show_with_the_text_size_one_step_up() {
-    let dir = datasets_dir().join("raw").join(SESSION);
+    let dir = raw_dir().join(SESSION);
     let Ok(session) = Session::open(&dir) else {
         eprintln!("skipped: the recording is not on this machine");
         return;

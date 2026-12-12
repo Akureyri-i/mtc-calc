@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use crate::FrameView;
 use crate::aim::AimReader;
+use crate::game_ui::SeatColumn;
 use crate::layout::{Placement, UiLayout};
 use crate::loading::LOADING_REGION;
 use crate::map::cues::CueReader;
@@ -103,9 +104,7 @@ pub fn regions(keep: Keep, view: &FrameView, origin: (i32, i32), layout: UiLayou
             let (lx, ly, lw, lh) = LOADING_REGION;
             source(placement.bottom_source((lx + bo.0, ly + bo.1, lw, lh), size));
             source(placement.bottom_source(AimReader::new().wanted_region(bo), size));
-            let client = (origin.0, origin.1, layout.width, layout.height);
-            let (sx, sy, sw, sh) = SeatReader::region(placement.seats_client(client));
-            source(placement.seats_source((sx, sy, sw as i32, sh as i32), size));
+            source(SeatReader::region(&placement, &SeatColumn::ALL, size));
         }
         Keep::Bottom => {
             let b = layout.bottom();
@@ -124,9 +123,8 @@ pub fn regions(keep: Keep, view: &FrameView, origin: (i32, i32), layout: UiLayou
     let shown = match shown {
         Some(MapView::Full) => {
             kept.push(container(MapView::Full));
-            if let Some((x, y, w, h)) = cues.ping_band(origin) {
-                kept.push((f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)));
-            }
+            let (x, y, w, h) = cues.ping_band(origin);
+            kept.push((f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)));
             Shown::FullMap
         }
         Some(MapView::Scope) => {

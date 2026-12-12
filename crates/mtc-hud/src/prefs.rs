@@ -51,6 +51,9 @@ pub struct Prefs {
     pub flight_folded: bool,
     /// What its cards show beside the profile.
     pub flight_view: FlightView,
+    /// The profiles of a map of our own data draw what the line of fire passes by too (what is in
+    /// the way shows either way).
+    pub show_scenery: bool,
     pub tolerance_mode: ToleranceMode,
     /// Elevation and azimuth tolerance by angle (°).
     pub tolerance_angle: (f64, f64),
@@ -75,12 +78,14 @@ pub struct Prefs {
     pub language: Option<mtc_overlay::lang::Language>,
     /// The angle readout's text scale (a multiple of the configuration's rule) and value-line
     /// offset last fitted on screen, per display configuration ("2560x1440@96"): a run starts from
-    /// it instead of fitting again.
-    #[serde(default)]
+    /// it instead of fitting again. Stored under a name of its own since the rule gives the size the
+    /// game draws: multiples of the rule before it would be taken for a raised text size.
+    #[serde(default, rename = "readout_text_fits")]
     pub readout_fits: Vec<(String, f32, i32)>,
     /// The loading cards' text size found on screen (a multiple of the configuration's table
-    /// size), per display configuration, when not the table's (`card_fit`).
-    #[serde(default)]
+    /// size), per display configuration, when not the table's (`card_fit`); renamed with
+    /// `readout_fits`.
+    #[serde(default, rename = "card_name_fits")]
     pub card_text_fits: Vec<(String, f32)>,
     /// Rows (reference geometry) the angle readout and the weapon box with its group sit off their
     /// rules, per display configuration, when they do (`readout_rows`, `bottom`).
@@ -118,6 +123,7 @@ impl Default for Prefs {
             show_flight: true,
             flight_folded: false,
             flight_view: FlightView::Terrain,
+            show_scenery: true,
             tolerance_mode: ToleranceMode::Impact,
             tolerance_angle: (DEFAULT_ANGLE, DEFAULT_ANGLE),
             tolerance_impact: (DEFAULT_IMPACT, DEFAULT_IMPACT),
@@ -178,6 +184,7 @@ impl Prefs {
     }
 
     /// The cards' text size multiple remembered for a display configuration.
+    #[allow(dead_code)]
     pub fn card_text_fit(&self, layout: &mtc_vision::layout::UiLayout) -> Option<f32> {
         let key = layout_key(layout);
         self.card_text_fits.iter().find(|f| f.0 == key).map(|f| f.1)
@@ -185,6 +192,7 @@ impl Prefs {
 
     /// Remembers the cards' text size multiple for a display configuration (forgotten when it is
     /// the table's own).
+    #[allow(dead_code)]
     pub fn remember_card_text_fit(&mut self, layout: &mtc_vision::layout::UiLayout, factor: f32) {
         let key = layout_key(layout);
         self.card_text_fits.retain(|f| f.0 != key);
@@ -226,6 +234,7 @@ impl Prefs {
             Setting::Flight(on) => self.show_flight = on,
             Setting::FlightFold(on) => self.flight_folded = on,
             Setting::FlightView(v) => self.flight_view = v,
+            Setting::Scenery(on) => self.show_scenery = on,
             Setting::Mode(mode) => self.tolerance_mode = mode,
             Setting::Rule(rule) => self.charge_rule = rule,
             Setting::Label(field, on) => self.map_labels.set(field, on),
@@ -289,6 +298,7 @@ impl Prefs {
             pred: self.show_pred,
             flight: self.show_flight,
             flight_view: self.flight_view,
+            scenery: self.show_scenery,
             mode: self.tolerance_mode,
             angle: self.tolerance_angle,
             impact: self.tolerance_impact,

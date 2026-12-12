@@ -33,17 +33,4 @@ fn main() {
         }
         println!("{view:?} 1920x1080 100 %: source {sw}x{sh}, out {}x{}: {:.2} ms per remap ({sum})", rect.2, rect.3, t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
     }
-    // The seat menu at 100 %, 1920 x 1080.
-    let client = placement.seats_client((0, 34, 1920, 1080));
-    let (rx, ry, rw, rh) = mtc_vision::seats::SeatReader::region(client);
-    let rect = (rx, ry, rw as i32, rh as i32);
-    let (sx, sy, sw, sh) = placement.seats_source(rect, (1920, 1114));
-    let data: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 7 % 251) as u8).collect();
-    let src = FrameView { data: &data, format: mtc_vision::PixelFormat::Bgra, origin: (sx, sy), width: sw as u32, height: sh as u32, stride: sw as usize * 4 };
-    let t = std::time::Instant::now();
-    for _ in 0..n {
-        let r = placement.seats_remap(&src, rect);
-        sum += u64::from(r.data[r.data.len() / 2]);
-    }
-    println!("seats 1920x1080 100 %: source {sw}x{sh}, out {rw}x{rh}: {:.2} ms per remap ({sum})", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
 }

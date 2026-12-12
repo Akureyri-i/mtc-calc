@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::layout::{UiLayout, remap};
@@ -41,7 +41,7 @@ fn client_origin(img: &RgbImage, _size: (u32, u32)) -> (i32, i32) {
 
 fn main() {
     for id in std::env::args().skip(1) {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut by_config: BTreeMap<(u32, u32, u32), (usize, usize, BTreeMap<String, usize>)> = BTreeMap::new();
         let mut readers: BTreeMap<(u32, u32, u32), AimReader> = BTreeMap::new();
         // The reader's time per frame (ms), by whether it read.

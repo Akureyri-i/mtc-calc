@@ -202,7 +202,7 @@ fn main() {
             } else {
                 TerrainNote::Clear
             };
-            let terrain = PlanTerrain { distance_m: d as f32, target_m: h as f32, ground: ground.clone(), obstacles: obstacles.clone(), arcs, skims: None, note };
+            let terrain = PlanTerrain { distance_m: d as f32, target_m: h as f32, ground: ground.clone(), obstacles: obstacles.clone(), arcs, skims: None, note, scene: None };
             let arc_row = |high: bool| {
                 checked.iter().find(|c| c.charge == used.charge && c.high == high).map(|c| PlanArc {
                     elevation: c.arc.elevation,
@@ -210,6 +210,8 @@ fn main() {
                     beyond_reach: false,
                     blocked_m: c.stop.map(|x| x as f32),
                     hint_m: c.hint.map(|x| x as f32),
+                    airburst_short: false,
+                    no_disperse: false,
                 })
             };
             let row = |label: &str, dist: f64| PlanRow {
@@ -239,7 +241,7 @@ fn main() {
                     height_m: h,
                     azimuth: 194.47,
                     precision: Some((1.2, false)),
-                    blast_m: Some((49.7, 20.7)), width_m: None,
+                    blast_m: Some((49.7, 20.7)), zone_m: None, no_disperse: false,
                     low: arc_row(false),
                     high: arc_row(true),
                     high_chosen: used.high,

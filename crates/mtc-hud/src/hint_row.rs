@@ -52,10 +52,8 @@ impl HintRowSearch {
         let mut read = cues_read;
         if let Some(band) = band.filter(|_| read.primary().is_none() && !read.scoped()) {
             self.last_scan = Some(now_ms);
-            if let Some((score, shift)) = cues.find_ping(std::slice::from_ref(band), client_origin)
-                && score >= LEARN_SCORE
-                && shift != self.shift
-            {
+            let (score, shift) = cues.find_ping(std::slice::from_ref(band), client_origin);
+            if score >= LEARN_SCORE && shift != self.shift {
                 log::info!("Full map's hint row found {} px right and {} px down of its rule (score {score:.2}, before {:?}): the cues read it there", shift.0, shift.1, self.shift);
                 self.shift = shift;
                 cues.set_hint_shift(shift);

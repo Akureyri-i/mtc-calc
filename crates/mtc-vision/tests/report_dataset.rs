@@ -5,7 +5,7 @@
 //! The weapon name and the cards are read by the HUD's replay of the same recordings.
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, datasets_dir, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult, AimReading};
 use mtc_vision::layout::{Placement, UiLayout, remap};
@@ -54,7 +54,7 @@ fn reports_read_where_their_screenshots_were_taken() {
         let Ok(text) = std::fs::read_to_string(entry.path().join("expected.json")) else { continue };
         let expected: serde_json::Value = serde_json::from_str(&text).expect("expected.json");
         let id = expected["session"].as_str().expect("session");
-        let Ok(session) = Session::open(datasets_dir().join("raw").join(id)) else {
+        let Ok(session) = Session::open(raw_dir().join(id)) else {
             eprintln!("{id}: not on this machine (made by examples/report_session from the report)");
             continue;
         };

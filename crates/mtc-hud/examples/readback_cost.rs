@@ -34,7 +34,6 @@ const PHASE: Duration = Duration::from_secs(20);
 const ROUNDS: usize = 2;
 /// The client's top-left in the frame (the 34 px title bar of a maximised window).
 const ORIGIN: (i32, i32) = (0, 34);
-const CLIENT: (i32, i32, u32, u32) = (0, 34, 2560, 1334);
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -304,8 +303,10 @@ impl GraphicsCaptureApiHandler for Probe {
         }
         if matches!(mode, Mode::All | Mode::Seat) && due(self.last[2], Duration::from_millis(1000)) {
             self.last[2] = Some(Instant::now());
-            let (x, y, w, h) = mtc_vision::seats::SeatReader::region(CLIENT);
-            self.readback.read_region(frame, x, y, w, h, &mut self.seat).map_err(|e| e.to_string())?;
+            // The column beside the gunner's status rings, as while playing.
+            let placement = mtc_vision::layout::Placement::new(ORIGIN, mtc_vision::layout::UiLayout::REFERENCE);
+            let (x, y, w, h) = mtc_vision::seats::SeatReader::region(&placement, &[mtc_vision::game_ui::SeatColumn::BesideStatus], (frame.width(), frame.height()));
+            self.readback.read_region(frame, x, y, w as u32, h as u32, &mut self.seat).map_err(|e| e.to_string())?;
         }
         Ok(())
     }

@@ -4,11 +4,13 @@
 //! proxy" mode sets it; the HTTP library reads none on its own) and directly when connecting
 //! through it fails. One download of a file runs at a time: another asking for the same file
 //! waits for it instead of writing the same partial file. Downloads for the map on screen are
-//! urgent: background ones (the other maps' pictures) start no new file while one runs. What the
-//! downloads did this run is summed up for the log and the statistics record.
+//! urgent: background ones (the other maps' pictures) start no new file or block while one runs.
+//! What the downloads did this run is summed up for the log and the statistics record, and how far
+//! the running ones are is there for the notification area icon.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A read waiting longer gives the connection up.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A read waiting this long counts as a stall in the summary (the connection carried on).
-const STALL: Duration = Duration::from_secs(5);
+pub(crate) const STALL: Duration = Duration::from_secs(5);
 
 /// What a download is for; the summary counts them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,18 +28,22 @@ pub enum Kind {
     Terrain,
     /// The profile panel's layers beside the terrain layer: bare ground, kinds, water.
     Profile,
+    /// A map's ground, water and obstacles (`WORLD_FILE`).
+    World,
 }
 
+const KINDS: usize = 5;
+
 /// What the map data downloads did this run. Counts by kind are in `Kind` order (picture,
-/// heightmap, terrain layer, profile layers).
+/// heightmap, terrain layer, profile layers, ground and obstacles).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct DownloadSummary {
     /// Files the cache lacked when they were needed: the pictures at start, the heightmap and
     /// terrain layer of each map played.
-    pub missing: [u32; 4],
+    pub missing: [u32; KINDS],
     /// Files that arrived, and downloads of a file that failed.
-    pub arrived: [u32; 4],
-    pub failed: [u32; 4],
+    pub arrived: [u32; KINDS],
+    pub failed: [u32; KINDS],
     /// Failed connections: not connected (no TCP or TLS connection), stalled past the read
     /// timeout, anything else (cut short, an HTTP error, not a PNG).
     pub not_connected: u32,
@@ -48,8 +54,14 @@ pub struct DownloadSummary {
     pub stalls: u32,
     pub stall_waits: [u32; 3],
     /// Bytes of downloads that failed part way (fetched again from the start: the map service
-    /// sends whole files only, a byte range is answered with all of it).
+    /// sends whole files only, a byte range is answered with all of it; from the data host a block).
     pub lost_bytes: u64,
+    /// Blocks of the data host's files: arrived this run, asked for again (a connection that broke
+    /// or hung, or a block that came damaged), and found in the cache from a download an earlier
+    /// run left unfinished.
+    pub blocks: u32,
+    pub blocks_again: u32,
+    pub blocks_kept: u32,
     /// Bytes of the files that arrived whole, and the seconds they took.
     pub bytes: u64,
     pub seconds: f64,
@@ -59,15 +71,18 @@ pub struct DownloadSummary {
 }
 
 static SUMMARY: Mutex<DownloadSummary> = Mutex::new(DownloadSummary {
-    missing: [0; 4],
-    arrived: [0; 4],
-    failed: [0; 4],
+    missing: [0; KINDS],
+    arrived: [0; KINDS],
+    failed: [0; KINDS],
     not_connected: 0,
     stalled: 0,
     other: 0,
     stalls: 0,
     stall_waits: [0; 3],
     lost_bytes: 0,
+    blocks: 0,
+    blocks_again: 0,
+    blocks_kept: 0,
     bytes: 0,
     seconds: 0.0,
     via_proxy: 0,
@@ -98,11 +113,80 @@ pub(crate) fn note_file(kind: Kind, arrived: bool) {
     }
 }
 
+/// Counts blocks of the data host's files (`DownloadSummary::blocks` and the two after it).
+pub(crate) fn note_blocks(arrived: u32, again: u32, kept: u32) {
+    let mut s = summary();
+    s.blocks += arrived;
+    s.blocks_again += again;
+    s.blocks_kept += kept;
+}
+
+/// How far the downloads running now are, all together since none last ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub bytes: u64,
+    /// Of the files begun: one waiting for its turn is not in it yet.
+    pub of: u64,
+}
+
+struct Transfers {
+    running: u32,
+    sum: Progress,
+}
+
+static TRANSFERS: Mutex<Transfers> = Mutex::new(Transfers { running: 0, sum: Progress { bytes: 0, of: 0 } });
+
+fn transfers() -> MutexGuard<'static, Transfers> {
+    TRANSFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How far the running downloads are; `None` while none runs.
+pub fn progress() -> Option<Progress> {
+    let t = transfers();
+    (t.running > 0 && t.sum.of > 0).then_some(t.sum)
+}
+
+/// One file's part in `progress`: what it brought stays in the sum once it is whole, and leaves it
+/// when it is dropped unfinished.
+pub(crate) struct Transfer {
+    own: Progress,
+}
+
+impl Transfer {
+    pub(crate) fn start(of: u64) -> Self {
+        let mut t = transfers();
+        t.running += 1;
+        t.sum.of += of;
+        Self { own: Progress { bytes: 0, of } }
+    }
+
+    pub(crate) fn add(&mut self, bytes: u64) {
+        self.own.bytes += bytes;
+        transfers().sum.bytes += bytes;
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        let mut t = transfers();
+        if self.own.bytes < self.own.of {
+            t.sum.bytes -= self.own.bytes;
+            t.sum.of -= self.own.of;
+        }
+        t.running -= 1;
+        if t.running == 0 {
+            t.sum = Progress::default();
+        }
+    }
+}
+
 /// Why a request gave no file.
 #[derive(Debug)]
 pub(crate) enum Failure {
     NotConnected(String),
     Stalled(String),
+    /// The server has no such file.
+    Absent(String),
     Other(String),
 }
 
@@ -111,7 +195,7 @@ impl std::fmt::Display for Failure {
         match self {
             Self::NotConnected(e) => write!(f, "not connected: {e}"),
             Self::Stalled(e) => write!(f, "stalled: {e}"),
-            Self::Other(e) => f.write_str(e),
+            Self::Absent(e) | Self::Other(e) => f.write_str(e),
         }
     }
 }
@@ -129,6 +213,7 @@ fn timed_out(e: &io::Error) -> bool {
 fn classify(e: ureq::Error) -> Failure {
     use ureq::ErrorKind as K;
     match e {
+        ureq::Error::Status(code @ (404 | 410), _) => Failure::Absent(format!("HTTP {code}")),
         ureq::Error::Status(code, _) => Failure::Other(format!("HTTP {code}")),
         ureq::Error::Transport(t) => match t.kind() {
             K::Dns | K::ConnectionFailed | K::ProxyConnect | K::ProxyUnauthorized => Failure::NotConnected(t.to_string()),
@@ -138,9 +223,10 @@ fn classify(e: ureq::Error) -> Failure {
     }
 }
 
-fn agent(proxy: Option<&str>) -> ureq::Agent {
-    let builder = ureq::AgentBuilder::new().timeout_connect(CONNECT_TIMEOUT).timeout_read(READ_TIMEOUT);
-    match proxy.and_then(|p| ureq::Proxy::new(p).ok()) {
+/// An agent keeping up to `kept` connections open between requests.
+fn agent(proxy: Option<ureq::Proxy>, kept: usize) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new().timeout_connect(CONNECT_TIMEOUT).timeout_read(READ_TIMEOUT).max_idle_connections_per_host(kept);
+    match proxy {
         Some(p) => builder.proxy(p).build(),
         None => builder.build(),
     }
@@ -169,65 +255,96 @@ fn without_credentials(proxy: &str) -> String {
 }
 
 fn is_loopback(url: &str) -> bool {
-    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or("");
-    host == "localhost" || host.starts_with("127.") || host == "[::1]"
-}
-
-/// The response for `url`: through the Windows proxy when one is set, directly when connecting
-/// through it fails.
-fn call(url: &str) -> Result<ureq::Response, Failure> {
-    call_through(url, system_proxy().filter(|_| !is_loopback(url)))
-}
-
-fn call_through(url: &str, proxy: Option<String>) -> Result<ureq::Response, Failure> {
-    use ureq::ErrorKind as K;
-    if let Some(proxy) = proxy {
-        match agent(Some(&proxy)).get(url).call() {
-            Ok(response) => {
-                summary().via_proxy += 1;
-                log_route(Some(&proxy), "");
-                return Ok(response);
-            }
-            Err(ureq::Error::Transport(t)) if matches!(t.kind(), K::ConnectionFailed | K::ProxyConnect | K::ProxyUnauthorized | K::InvalidProxyUrl | K::Dns) => {
-                summary().proxy_failed += 1;
-                log_route(None, &format!(" (the Windows proxy {} failed: {t})", without_credentials(&proxy)));
-            }
-            Err(e) => return Err(classify(e)),
-        }
-    } else {
-        log_route(None, "");
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    if rest.starts_with("[::1]") {
+        return true;
     }
-    agent(None).get(url).call().map_err(classify)
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    host == "localhost" || host.starts_with("127.")
 }
 
-/// The whole body of `url`, at most `limit` bytes; one shorter than its Content-Length fails.
-/// Counts its stalls and failure, and the bytes and time of a body that arrived whole.
+/// Where requests go: through the Windows proxy when one is set, directly once connecting through
+/// it failed. Connections are kept open between requests, so the blocks of a file share them.
+pub(crate) struct Connections {
+    proxy: Option<(String, ureq::Agent)>,
+    proxy_down: AtomicBool,
+    direct: ureq::Agent,
+}
+
+impl Connections {
+    /// For requests to `url`'s server, up to `kept` at once.
+    pub(crate) fn to(url: &str, kept: usize) -> Self {
+        Self::through(system_proxy().filter(|_| !is_loopback(url)), kept)
+    }
+
+    fn through(proxy: Option<String>, kept: usize) -> Self {
+        let proxy = proxy.and_then(|p| ureq::Proxy::new(&p).ok().map(|parsed| (p, agent(Some(parsed), kept))));
+        Self { proxy, proxy_down: AtomicBool::new(false), direct: agent(None, kept) }
+    }
+
+    fn call(&self, url: &str) -> Result<ureq::Response, Failure> {
+        use ureq::ErrorKind as K;
+        match &self.proxy {
+            Some((proxy, agent)) if !self.proxy_down.load(Ordering::Relaxed) => match agent.get(url).call() {
+                Ok(response) => {
+                    summary().via_proxy += 1;
+                    log_route(Some(proxy), "");
+                    return Ok(response);
+                }
+                Err(ureq::Error::Transport(t)) if matches!(t.kind(), K::ConnectionFailed | K::ProxyConnect | K::ProxyUnauthorized | K::InvalidProxyUrl | K::Dns) => {
+                    self.proxy_down.store(true, Ordering::Relaxed);
+                    summary().proxy_failed += 1;
+                    log_route(None, &format!(" (the Windows proxy {} failed: {t})", without_credentials(proxy)));
+                }
+                Err(e) => return Err(classify(e)),
+            },
+            Some(_) => {}
+            None => log_route(None, ""),
+        }
+        self.direct.get(url).call().map_err(classify)
+    }
+
+    /// The whole body of `url`, at most `limit` bytes; one shorter than its Content-Length fails.
+    /// Counts its stalls and failure, and the bytes and time of a body that arrived whole. `heard`
+    /// is called whenever something of it arrives.
+    pub(crate) fn fetch(&self, url: &str, limit: u64, heard: &dyn Fn()) -> Result<Vec<u8>, Failure> {
+        self.fetch_shown(url, limit, heard, false)
+    }
+
+    /// As `fetch`, with the body in `progress` when `shown`.
+    fn fetch_shown(&self, url: &str, limit: u64, heard: &dyn Fn(), shown: bool) -> Result<Vec<u8>, Failure> {
+        let started = Instant::now();
+        let result = self.call(url).and_then(|r| read_body(r, limit, heard, shown));
+        let mut s = summary();
+        match &result {
+            Ok(bytes) => {
+                s.bytes += bytes.len() as u64;
+                s.seconds += started.elapsed().as_secs_f64();
+            }
+            Err(Failure::NotConnected(_)) => s.not_connected += 1,
+            Err(Failure::Stalled(_)) => s.stalled += 1,
+            Err(Failure::Absent(_) | Failure::Other(_)) => s.other += 1,
+        }
+        result
+    }
+}
+
+/// The whole body of `url` over a connection of its own (`Connections::fetch`), shown in `progress`.
 pub(crate) fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
-    let started = Instant::now();
-    let result = fetch_body(url, limit);
-    let mut s = summary();
-    match &result {
-        Ok(bytes) => {
-            s.bytes += bytes.len() as u64;
-            s.seconds += started.elapsed().as_secs_f64();
-        }
-        Err(Failure::NotConnected(_)) => s.not_connected += 1,
-        Err(Failure::Stalled(_)) => s.stalled += 1,
-        Err(Failure::Other(_)) => s.other += 1,
-    }
-    result
+    Connections::to(url, 1).fetch_shown(url, limit, &|| {}, true)
 }
 
-fn fetch_body(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
-    let response = call(url)?;
+fn read_body(response: ureq::Response, limit: u64, heard: &dyn Fn(), shown: bool) -> Result<Vec<u8>, Failure> {
     let expected: Option<usize> = response.header("Content-Length").and_then(|v| v.parse().ok());
     let mut reader = response.into_reader().take(limit);
     let mut bytes = Vec::with_capacity(expected.unwrap_or(0).min(limit as usize));
+    let mut transfer = expected.filter(|_| shown).map(|n| Transfer::start(n as u64));
     let mut chunk = vec![0u8; 64 << 10];
     loop {
         let waited = Instant::now();
         let read = reader.read(&mut chunk);
         let wait = waited.elapsed();
+        heard();
         let n = match read {
             Ok(n) => n,
             Err(e) => {
@@ -244,6 +361,9 @@ fn fetch_body(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
             break;
         }
         bytes.extend_from_slice(&chunk[..n]);
+        if let Some(t) = &mut transfer {
+            t.add(n as u64);
+        }
     }
     if let Some(n) = expected
         && n != bytes.len()
@@ -306,6 +426,14 @@ pub(crate) fn claim(path: &Path, urgent: bool) -> Option<Claim> {
         t.urgent += 1;
     }
     Some(Claim { path: path.to_path_buf(), urgent })
+}
+
+/// Waits while an urgent download runs: called by a background one between its blocks.
+pub(crate) fn give_way() {
+    let mut t = traffic();
+    while t.urgent > 0 {
+        t = TRAFFIC_CHANGED.wait(t).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
 }
 
 /// The HTTP proxy Windows is set to for the user ("http://127.0.0.1:7890"); `None` when it is off,
@@ -427,6 +555,7 @@ Connection: close
     fn through_the_proxy_and_directly_when_it_is_down() {
         let url = format!("http://{}/user.png", answering("direct"));
         let proxy = format!("http://{}", answering("via proxy"));
+        let call_through = |url: &str, proxy: Option<String>| Connections::through(proxy, 1).call(url);
         assert_eq!(call_through(&url, Some(proxy)).unwrap().into_string().unwrap(), "via proxy");
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         assert_eq!(call_through(&url, Some(format!("http://{dead}"))).unwrap().into_string().unwrap(), "direct");
@@ -439,17 +568,24 @@ Connection: close
     fn one_download_of_a_file_and_urgent_ones_first() {
         let path = std::env::temp_dir().join("mtc-claim-test").join("a.png");
         let first = claim(&path, true).expect("first");
+        // The clock starts once both threads run: a busy machine takes its time to start them.
+        let (up, both_up) = std::sync::mpsc::channel();
         let waiting = std::thread::spawn({
-            let path = path.clone();
-            move || claim(&path, false).is_none()
+            let (path, up) = (path.clone(), up.clone());
+            move || {
+                up.send(()).unwrap();
+                claim(&path, false).is_none()
+            }
         });
         let other = std::env::temp_dir().join("mtc-claim-test").join("b.png");
         let background = std::thread::spawn(move || {
+            up.send(()).unwrap();
             let started = Instant::now();
             drop(claim(&other, false).expect("background"));
             started.elapsed()
         });
-        std::thread::sleep(Duration::from_millis(150));
+        both_up.recv().and_then(|()| both_up.recv()).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
         drop(first);
         assert!(waiting.join().unwrap(), "the same file is not downloaded twice");
         assert!(background.join().unwrap() >= Duration::from_millis(100), "the background download waited");

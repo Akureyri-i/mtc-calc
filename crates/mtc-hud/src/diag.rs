@@ -18,7 +18,7 @@ use serde::Serialize;
 
 /// Bumped when what is collected grows, so the startup question comes back for players who
 /// agreed to an earlier version.
-pub const RECORD_VERSION: u32 = 5;
+pub const RECORD_VERSION: u32 = 6;
 /// Where the statistics go: the receiver on our own domain (`tools/diag/worker.js`; workers.dev
 /// is blocked in mainland China). `MTC_DIAG_URL` overrides it, for a local test receiver.
 const ENDPOINT: Option<&str> = Some("https://stats.mtc-calc.dev/");
@@ -66,8 +66,23 @@ pub struct ShotRecord {
     /// the charge was picked by hand.
     pub shell_source: Option<&'static str>,
     pub charge_by_hand: bool,
-    /// The launch point used: measured for this weapon, or borrowed from the named one.
+    /// The ammo slot (1-based) loaded or lit when the shot was fired.
+    pub slot: Option<u8>,
+    /// Number of shell types sharing the same trajectory that still fit when fired (1 when decided).
+    pub ballistic_candidates: Option<u8>,
+    /// The launch point used: constant measured for this weapon, barrel-pivot geometry ("model"),
+    /// or borrowed from the named weapon.
     pub launch: Option<String>,
+    /// The gun barrel's health ring as it was fired (0..1): below a half each shot leaves the
+    /// barrel off its aim. Null when no gun ring showed or read (another seat, a vehicle without
+    /// one, a translated interface).
+    pub barrel: Option<f64>,
+    /// The seat the player sat in when the gun's arrow was read ("gunner", "loader", "commander",
+    /// "driver", "bow_gunner", "aa_gunner", "passenger").
+    pub gun_seat: Option<&'static str>,
+    /// Mean game frame interval (ms) during the shot's flight (or just before firing when none fell
+    /// in flight); capped by the display refresh rate when the game runs faster than it.
+    pub frame_ms: Option<f64>,
     pub elevation: Option<f64>,
     pub azimuth: Option<f64>,
     /// The readout was the one the shot was fired at.
@@ -122,6 +137,16 @@ pub struct ShotRecord {
     /// they do not, "no_layer" on a map without a terrain layer (the prediction counts them).
     pub path: Option<&'static str>,
     pub objects_m: Option<f64>,
+    /// Trajectory arc length (m) from launch to the predicted landing.
+    pub path_m: Option<f64>,
+    /// Data version of the map's ground and obstacle file when used; null on other maps.
+    pub world: Option<u32>,
+    /// What the predicted landing comes down on ("ground", "water", or an obstacle kind) when
+    /// using the map's own ground and obstacle data.
+    pub lands_on: Option<&'static str>,
+    /// The first destructible obstacle along the path and how far its box sits from the line (m).
+    pub may_kind: Option<&'static str>,
+    pub may_gap_m: Option<f64>,
     /// A cluster shell's bomblets as the map views showed them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmRecord>,
@@ -158,6 +183,14 @@ pub struct SwarmRecord {
     pub clipped: f64,
     /// Its first bomblet's X (what an ordinary shell's landing would be): along, across (m).
     pub first_x_m: Option<[f64; 2]>,
+    /// Predicted 90 % footprint: length along the line of fire, width across it, and centre offset
+    /// along the line from the predicted landing (m).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_length_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_width_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_centre_m: Option<f64>,
 }
 
 /// A pick the player made by hand in the shell list: what ("shell", "charge", "gun"), the gun, the
@@ -210,6 +243,9 @@ pub struct ConfigRecord {
     pub client: [u32; 2],
     pub scaling_pct: u32,
     pub monitor: Option<[i32; 2]>,
+    /// Refresh rate (Hz) of the display holding the game window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_hz: Option<u32>,
     pub minutes: f64,
     /// The minimap's and the full map's containers found on screen less the rules' (left, top,
     /// side; px).
@@ -482,6 +518,7 @@ pub enum Event {
     /// The readout's text scale (times the rule's), value-line offset and decode cost found on screen.
     ReadoutFit(f32, i32, u32),
     /// The cards' text size settled on at this configuration (times the table size).
+    #[allow(dead_code)]
     CardText(f32),
     /// The picture found off the window geometry (px).
     PictureOffset((i32, i32)),
@@ -616,14 +653,19 @@ impl Diag {
         }
     }
 
-    /// The display configuration on screen now (client size, DPI, monitor size).
-    pub fn config(&mut self, client: (u32, u32), dpi: u32, monitor: Option<(i32, i32)>) {
+    /// The display configuration on screen now (client size, DPI, monitor size, refresh rate).
+    pub fn config(&mut self, client: (u32, u32), dpi: u32, monitor: Option<(i32, i32)>, display_hz: Option<u32>) {
         let key = ([client.0, client.1], dpi * 100 / 96);
         let now = Instant::now();
         let index = match self.counts.configs.iter().position(|c| (c.client, c.scaling_pct) == key) {
-            Some(i) => i,
+            Some(i) => {
+                if display_hz.is_some() {
+                    self.counts.configs[i].display_hz = display_hz;
+                }
+                i
+            }
             None => {
-                self.counts.configs.push(ConfigRecord { client: key.0, scaling_pct: key.1, monitor: monitor.map(|m| [m.0, m.1]), ..Default::default() });
+                self.counts.configs.push(ConfigRecord { client: key.0, scaling_pct: key.1, monitor: monitor.map(|m| [m.0, m.1]), display_hz, ..Default::default() });
                 self.counts.configs.len() - 1
             }
         };
@@ -748,7 +790,7 @@ impl Diag {
             manual_picks: self.counts.manual_picks.clone(),
             settings,
             panics: PANICS.load(std::sync::atomic::Ordering::Relaxed),
-            bundled_maps: cfg!(feature = "bundle"),
+            bundled_maps: crate::bundle::FILES.iter().any(|(p, _)| p.starts_with("maps/")),
             downloads: mtc_maps::download_summary(),
             capture: CAPTURE.lock().ok().and_then(|c| c.clone()),
         }
@@ -1037,13 +1079,14 @@ mod tests {
         let mut d = Diag::new(true);
         d.add_shot(ShotRecord {
             kind: "shot", v: RECORD_VERSION, run: String::new(), app: "test", day: String::new(), map: "rohkshort".into(),
-            weapon: Some("155mm M284".into()), shell: Some("M107 Low Charge".into()), charge: Some("Low Charge".into()), shell_source: Some("card"), charge_by_hand: false, launch: Some("measured".into()),
+            weapon: Some("155mm M284".into()), shell: Some("M107 Low Charge".into()), charge: Some("Low Charge".into()), shell_source: Some("card"), charge_by_hand: false,
+            slot: Some(1), ballistic_candidates: Some(1), launch: Some("measured".into()), barrel: Some(1.0), gun_seat: Some("gunner"), frame_ms: Some(16.7),
             elevation: Some(14.96), azimuth: Some(187.49), sure: true, gun: Some([0.7965, 0.3184]), gun_view: Some("V3"), gun_px_per_m: Some(0.077),
             predicted: Some([0.742, 0.742]), predicted_m: Some(1415.4), predicted_s: Some(8.7), x: Some([0.742, 0.742]), x_px_per_m: Some(0.077),
             along_m: Some(1.9), across_m: Some(-7.1), late_s: Some(0.1), recorded: "screen", outcome: "x", n: 1, fired_s: 12.3,
             elevation_moved: Some(0.0), azimuth_moved: Some(0.02), seat_changes: 0, driver_entries: 0, gun_updates: 1, gun_moved_m: Some(0.4),
             solution_gun_off_m: Some(1.2), gun_age: Some(2), target: Some([0.742, 0.741]), aim_elevation: Some(14.97), aim_azimuth: Some(187.5),
-            arc: Some("low"), path: Some("clear"), objects_m: None, swarm: None,
+            arc: Some("low"), path: Some("clear"), objects_m: None, path_m: Some(1482.6), world: Some(44), lands_on: Some("ground"), may_kind: None, may_gap_m: None, swarm: None,
         });
         let pending = dir.join("pending.jsonl");
         assert!(std::fs::read_to_string(&pending).unwrap().contains("\"along_m\":1.9"));
@@ -1078,16 +1121,23 @@ mod tests {
         assert!(line.contains("\"capture\":{\"way\":\"window\"}"), "{line}");
     }
 
+    /// Serialises tests that drain the process-global diagnostic `EVENTS` queue.
+    static TEST_EVENTS_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_run_record_carries_the_day_and_the_configuration() {
+        let _guard = TEST_EVENTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = Diag::new(false);
-        d.config((1920, 1080), 96, Some((2560, 1440)));
+        d.take_events();
+        d.config((1920, 1080), 96, Some((2560, 1440)), Some(144));
         note(Event::Container(false, [0.1, -0.4, 0.1]));
         d.take_events();
         let record = d.run_record(BTreeMap::new());
+        assert_eq!(record.v, 6);
         assert_eq!(record.day.len(), 10);
         assert_eq!(record.configs[0].client, [1920, 1080]);
         assert_eq!(record.configs[0].scaling_pct, 100);
+        assert_eq!(record.configs[0].display_hz, Some(144));
         assert_eq!(record.configs[0].minimap_found, Some([0.1, -0.4, 0.1]));
     }
 
@@ -1129,8 +1179,10 @@ mod tests {
     /// The counts go with the configuration they were made at, in the run record.
     #[test]
     fn the_run_record_carries_each_configurations_health() {
+        let _guard = TEST_EVENTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = Diag::new(false);
-        d.config((2560, 1369), 96, None);
+        d.take_events();
+        d.config((2560, 1369), 96, None, None);
         note(Event::Health(Health::WeaponLabel(true)));
         d.take_events();
         let record = d.run_record(BTreeMap::new());
@@ -1145,7 +1197,7 @@ mod tests {
     fn a_long_run_record_is_cut_to_fit() {
         let mut d = Diag::new(false);
         for i in 0..60u32 {
-            d.config((1000 + i, 700), 96, None);
+            d.config((1000 + i, 700), 96, None, None);
             let mut h = HealthRecord::default();
             h.add(Health::Markers(1000, 999));
             h.add(Health::Arrow(1, true));

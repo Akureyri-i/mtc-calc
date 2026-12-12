@@ -1,21 +1,26 @@
-//! The seat menu in the HUD. Seats change by clicking the menu, there is no key: after a left
-//! click on it the menu is read every `CLICK_READ_EVERY_MS` until it shows the new seat (a switch
-//! passes through every seat empty first), for at most `CLICK_WINDOW_MS`; otherwise every
+//! The seat menu in the HUD. Seats change by holding the mouse on the menu for `HOLD_MS`, there is
+//! no key: from then on the menu is read every `HELD_READ_EVERY_MS` until it shows the new seat (a
+//! switch passes through every seat empty first), for at most `HELD_WINDOW_MS`; otherwise every
 //! `READ_EVERY_MS` (other players take and leave seats with no input of ours) and when the seat
-//! the frame shows changes. The player's own row is found by the name learnt in the seat the
-//! frame shows (gunner: the angle readout is read; loader: the loader's ammo bar is there), as the
-//! panel goes by. The name stays in memory only.
+//! the frame shows changes. Only the column the menu was last found in is read back; when it is not
+//! there the other columns are looked at on the same frame. The player's own row is found by the
+//! name learnt in the seat the frame shows (gunner: the angle readout is read; loader: the loader's
+//! ammo bar is there), as the panel goes by. The name stays in memory only.
 
 use mtc_vision::FrameView;
+use mtc_vision::game_ui::SeatColumn;
+use mtc_vision::layout::{Placement, UiLayout};
 use mtc_vision::seats::{SeatKind, SeatMenu, SeatReader};
 
 use crate::PanelSeat;
 
-/// How often the menu is read when nothing changes (a read takes about 7 ms).
+/// How often the menu is read when nothing changes.
 const READ_EVERY_MS: u64 = 1000;
-/// After a click on the menu: reads this often, until the menu changes or the window ends.
-const CLICK_READ_EVERY_MS: u64 = 100;
-const CLICK_WINDOW_MS: u64 = 3000;
+/// How long the game wants the mouse held on a seat to change to it.
+const HOLD_MS: u64 = 1000;
+/// After such a hold: reads this often, until the menu changes or the window ends.
+const HELD_READ_EVERY_MS: u64 = 100;
+const HELD_WINDOW_MS: u64 = 3000;
 
 #[derive(Default)]
 pub struct SeatWatch {
@@ -25,10 +30,15 @@ pub struct SeatWatch {
     last_panel: Option<PanelSeat>,
     /// The menu as last read.
     menu: Option<SeatMenu>,
-    /// When the menu was last clicked and what it showed then, until the new seat shows or the
-    /// window ends.
-    clicked_at: Option<u64>,
-    click_line: Option<String>,
+    /// The column it was last found in, at which display configuration.
+    column: Option<SeatColumn>,
+    layout: Option<UiLayout>,
+    /// The menu was not in that column on the frame just read: the others are to be looked at.
+    elsewhere: bool,
+    /// When the mouse went down on the menu and what it showed then, until it is let go too soon,
+    /// the new seat shows or the window ends.
+    pressed_at: Option<u64>,
+    pressed_line: Option<String>,
     last_line: Option<String>,
     /// The player's own seat as last read, how many times it changed and how many times it
     /// became the driver's (for the shot records).
@@ -64,26 +74,52 @@ impl SeatWatch {
         (self.changes, self.driver_entries)
     }
 
-    /// A left click at `pos` (frame px): on the menu as last read, it may change the seat.
-    pub fn clicked(&mut self, pos: (f64, f64), now_ms: u64) {
-        if self.menu.as_ref().is_some_and(|m| on_menu(m, pos)) {
-            self.clicked_at = Some(now_ms);
-            self.click_line = self.last_line.clone();
+    /// The left button went down at `pos` (frame px): held on the menu as last read, it changes the
+    /// seat.
+    pub fn pressed(&mut self, pos: (f64, f64), now_ms: u64) {
+        if self.menu.as_ref().is_some_and(|m| m.contains(pos)) {
+            self.pressed_at = Some(now_ms);
+            self.pressed_line = self.last_line.clone();
         }
     }
 
-    /// The frame region to read now, if a read is due.
-    pub fn wanted(&self, client: (i32, i32, u32, u32), panel: Option<PanelSeat>, now_ms: u64) -> Option<(i32, i32, u32, u32)> {
+    /// The left button was let go: before `HOLD_MS` nothing changes.
+    pub fn released(&mut self, now_ms: u64) {
+        if self.pressed_at.is_some_and(|t| now_ms.saturating_sub(t) < HOLD_MS) {
+            self.pressed_at = None;
+        }
+    }
+
+    fn columns(&self, layout: UiLayout) -> Vec<SeatColumn> {
+        match self.column {
+            Some(c) if !self.elsewhere && self.layout == Some(layout) => vec![c],
+            _ => SeatColumn::ALL.to_vec(),
+        }
+    }
+
+    /// The frame region to read now, if a read is due. To be asked again after `process`: a menu
+    /// that left its column is looked for in the others on the same frame.
+    pub fn wanted(&self, placement: &Placement, frame_size: (u32, u32), panel: Option<PanelSeat>, now_ms: u64) -> Option<(i32, i32, i32, i32)> {
         let since = |t: Option<u64>| t.map(|t| now_ms.saturating_sub(t));
-        let after_click = since(self.clicked_at).is_some_and(|c| c <= CLICK_WINDOW_MS) && since(self.last_read).is_none_or(|r| r >= CLICK_READ_EVERY_MS);
-        let due = since(self.last_read).is_none_or(|r| r >= READ_EVERY_MS) || panel != self.last_panel || after_click;
-        due.then(|| SeatReader::region(client))
+        let after_hold = since(self.pressed_at).is_some_and(|c| (HOLD_MS..=HOLD_MS + HELD_WINDOW_MS).contains(&c)) && since(self.last_read).is_none_or(|r| r >= HELD_READ_EVERY_MS);
+        let due = self.elsewhere || since(self.last_read).is_none_or(|r| r >= READ_EVERY_MS) || panel != self.last_panel || after_hold;
+        due.then(|| SeatReader::region(placement, &self.columns(placement.layout), frame_size)).filter(|r| r.2 > 0 && r.3 > 0)
     }
 
     /// Reads the menu from a view covering `wanted`'s region.
-    pub fn process(&mut self, view: &FrameView, client: (i32, i32, u32, u32), panel: Option<PanelSeat>, now_ms: u64) {
+    pub fn process(&mut self, view: &FrameView, placement: &Placement, panel: Option<PanelSeat>, now_ms: u64) {
+        let columns = self.columns(placement.layout);
+        if self.layout != Some(placement.layout) {
+            self.reader.configuration_changed();
+            self.layout = Some(placement.layout);
+        }
+        let mut menu = self.reader.read(view, placement, &columns);
+        self.elsewhere = menu.is_none() && columns.len() < SeatColumn::ALL.len();
+        if self.elsewhere {
+            return;
+        }
+        self.column = menu.as_ref().map(|m| m.column);
         self.last_read = Some(now_ms);
-        let mut menu = self.reader.read(view, client);
         if let Some(m) = menu.as_mut()
             && let Some(seat) = panel.filter(|&p| Some(p) == self.last_panel)
         {
@@ -111,32 +147,23 @@ impl SeatWatch {
                 self.last_line = Some(line);
             }
         }
-        if let Some(at) = self.clicked_at {
+        if let Some(at) = self.pressed_at {
             let ms = now_ms.saturating_sub(at);
-            // The new seat shows: another menu than at the click, with the player in it (someone,
+            // The new seat shows: another menu than at the press, with the player in it (someone,
             // while the name is not known yet), not the all-empty moment of the switch.
             let settled = menu.as_ref().is_some_and(|m| {
-                self.click_line.as_deref() != Some(describe(m).as_str()) && if m.own_known { m.mine().is_some() } else { m.rows.iter().any(|r| r.taken) }
+                self.pressed_line.as_deref() != Some(describe(m).as_str()) && if m.own_known { m.mine().is_some() } else { m.rows.iter().any(|r| r.taken) }
             });
-            if settled {
-                log::info!("Seats: new seat read {ms} ms after the menu was clicked");
-                self.clicked_at = None;
-            } else if ms > CLICK_WINDOW_MS {
-                log::info!("Seats: menu clicked, no new seat read within {CLICK_WINDOW_MS} ms");
-                self.clicked_at = None;
+            if settled && ms >= HOLD_MS {
+                log::info!("Seats: new seat read {ms} ms after the mouse went down on the menu");
+                self.pressed_at = None;
+            } else if ms > HOLD_MS + HELD_WINDOW_MS {
+                log::info!("Seats: mouse held on the menu, no new seat read within {HELD_WINDOW_MS} ms");
+                self.pressed_at = None;
             }
         }
         self.menu = menu;
     }
-}
-
-/// Whether `pos` (frame px) is on the menu's rows: icons and names.
-fn on_menu(menu: &SeatMenu, pos: (f64, f64)) -> bool {
-    let s = f64::from(menu.scale());
-    let (Some(first), Some(last)) = (menu.rows.first(), menu.rows.last()) else { return false };
-    let left = menu.rows.iter().map(|r| f64::from(r.center.0)).fold(f64::INFINITY, f64::min);
-    let (x, y) = pos;
-    x >= left - 30.0 * s && x <= left + 260.0 * s && y >= f64::from(first.center.1) - 32.0 * s && y <= f64::from(last.center.1) + 32.0 * s
 }
 
 fn kind_name(kind: SeatKind) -> &'static str {
@@ -146,6 +173,8 @@ fn kind_name(kind: SeatKind) -> &'static str {
         SeatKind::Commander => "commander",
         SeatKind::Loader => "loader",
         SeatKind::Passenger => "passenger",
+        SeatKind::BowGunner => "bow gunner",
+        SeatKind::AaGunner => "AA gunner",
     }
 }
 
@@ -164,42 +193,72 @@ fn describe(menu: &SeatMenu) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mtc_vision::seats::{MenuLayout, SeatRow};
+    use mtc_vision::seats::SeatRow;
 
-    fn row(kind: SeatKind, y: f32) -> SeatRow {
+    const SIZE: (u32, u32) = (2560, 1368);
+
+    fn placement() -> Placement {
+        Placement::new((0, 34), UiLayout::REFERENCE)
+    }
+
+    fn row(kind: SeatKind, y: f64) -> SeatRow {
         SeatRow { kind, center: (141.0, y), taken: false, mine: false, score: 0.9 }
     }
 
     fn menu() -> SeatMenu {
-        SeatMenu { layout: MenuLayout::Usual, rows: vec![row(SeatKind::Driver, 1136.0), row(SeatKind::Gunner, 1197.0), row(SeatKind::Commander, 1257.0), row(SeatKind::Loader, 1317.0)], own_known: true }
+        let rows = vec![row(SeatKind::Driver, 1136.0), row(SeatKind::Gunner, 1197.0), row(SeatKind::Commander, 1257.0), row(SeatKind::Loader, 1317.0)];
+        SeatMenu { column: SeatColumn::BesideStatus, unit: 1.4384, rows, own_known: true }
     }
 
     #[test]
-    fn clicks_on_the_menu_count() {
+    fn presses_on_the_menu_count() {
         let m = menu();
         // A row's icon, a name, the gaps between rows.
-        assert!(on_menu(&m, (141.0, 1317.0)));
-        assert!(on_menu(&m, (300.0, 1198.0)));
-        assert!(on_menu(&m, (141.0, 1166.0)));
+        assert!(m.contains((141.0, 1317.0)));
+        assert!(m.contains((300.0, 1198.0)));
+        assert!(m.contains((141.0, 1166.0)));
         // Beside it (the TRT/BRC/GUN column), above it, far right.
-        assert!(!on_menu(&m, (58.0, 1250.0)));
-        assert!(!on_menu(&m, (141.0, 1090.0)));
-        assert!(!on_menu(&m, (900.0, 1250.0)));
+        assert!(!m.contains((58.0, 1250.0)));
+        assert!(!m.contains((141.0, 1090.0)));
+        assert!(!m.contains((900.0, 1250.0)));
     }
 
     #[test]
-    fn a_click_on_the_menu_reads_it_often_for_a_while() {
-        let client = (0, 34, 2560, 1334);
-        let mut w = SeatWatch { menu: Some(menu()), last_read: Some(10_000), ..SeatWatch::default() };
-        assert!(w.wanted(client, None, 10_100).is_none());
-        w.clicked((900.0, 1250.0), 10_100);
-        assert!(w.wanted(client, None, 10_150).is_none(), "a click elsewhere");
-        w.clicked((141.0, 1317.0), 10_100);
-        assert!(w.wanted(client, None, 10_150).is_some(), "100 ms after the last read");
-        w.last_read = Some(10_150);
-        assert!(w.wanted(client, None, 10_200).is_none());
-        assert!(w.wanted(client, None, 10_250).is_some());
-        w.last_read = Some(13_050);
-        assert!(w.wanted(client, None, 13_200).is_none(), "the window ended");
+    fn a_hold_on_the_menu_reads_it_often_for_a_while() {
+        let p = placement();
+        let mut w = SeatWatch { menu: Some(menu()), last_read: Some(10_900), ..SeatWatch::default() };
+        let due = |w: &SeatWatch, at: u64| w.wanted(&p, SIZE, None, at).is_some();
+        w.pressed((900.0, 1250.0), 10_000);
+        assert!(!due(&w, 11_050), "a press elsewhere");
+        w.pressed((141.0, 1317.0), 10_000);
+        assert!(!due(&w, 10_990), "not held long enough yet");
+        assert!(due(&w, 11_050), "held: 100 ms after the last read");
+        w.last_read = Some(11_050);
+        assert!(!due(&w, 11_100));
+        assert!(due(&w, 11_150));
+        w.last_read = Some(13_950);
+        assert!(!due(&w, 14_100), "the window ended");
+        // A click does not change the seat.
+        let mut w = SeatWatch { menu: Some(menu()), last_read: Some(10_900), ..SeatWatch::default() };
+        w.pressed((141.0, 1317.0), 10_000);
+        w.released(10_200);
+        assert!(!due(&w, 11_050), "let go after 200 ms");
+    }
+
+    /// Only the column the menu is in is read back; once it is not there, all of them, on the same
+    /// frame, and then no more until the next read is due.
+    #[test]
+    fn a_menu_that_left_its_column_is_looked_for_everywhere() {
+        let p = placement();
+        let data = vec![40u8; (SIZE.0 * SIZE.1 * 3) as usize];
+        let view = FrameView::rgb(&data, SIZE.0, SIZE.1);
+        let mut w = SeatWatch { column: Some(SeatColumn::Plain), layout: Some(p.layout), ..SeatWatch::default() };
+        let one = w.wanted(&p, SIZE, None, 1_000).expect("first read");
+        w.process(&view, &p, None, 1_000);
+        let all = w.wanted(&p, SIZE, None, 1_000).expect("the other columns");
+        assert!(all.2 > 2 * one.2, "{one:?}, {all:?}");
+        w.process(&view, &p, None, 1_000);
+        assert!(w.wanted(&p, SIZE, None, 1_000).is_none());
+        assert!(w.wanted(&p, SIZE, None, 2_000).is_some());
     }
 }

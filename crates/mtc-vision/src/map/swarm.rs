@@ -38,7 +38,7 @@ const TALLY_CELL_M: f64 = 10.0;
 const RECORD_CELL_M: [f64; 3] = [20.0, 40.0, 80.0];
 const RECORD_CELLS_MAX: usize = 300;
 
-/// A pixel of a fresh X: its colour (210, 180, 5) nearly unmixed. Each pixel is counted when it
+/// A pixel of a fresh X: its colour (255, 217, 0) at half its opacity or more over a dark map. Each pixel is counted when it
 /// first turns X colour, so a fading X need not be read.
 pub fn fresh_x(p: [u8; 3]) -> bool {
     let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
@@ -429,7 +429,7 @@ impl SwarmWatch {
                         if let Some((spec, tally)) = self.shots.iter_mut().find(|(s, _)| s.key == p.key) {
                             tally.add(p.along, p.across, p.seen_ms as i64 - spec.lands_ms as i64, area, p.edge);
                         }
-                        still.flags[i] = COUNTED;
+                        still.flags[i] = NOT_YELLOW;
                     }
                     continue;
                 }

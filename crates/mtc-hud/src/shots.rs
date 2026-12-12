@@ -24,11 +24,13 @@ use std::collections::VecDeque;
 use mtc_vision::map::MapView;
 use mtc_vision::map::impacts::Impact;
 use mtc_vision::map::swarm::{Swarm, SwarmSpec};
+use mtc_vision::seats::SeatKind;
 
 use crate::fire::{FireControl, Prediction, ShotPath};
 use crate::loading::LoadingPipeline;
 use crate::maps::{ExpectedImpact, GunSighting, MapPipeline};
 use crate::marks;
+use crate::route;
 
 /// Readings kept to look back over a shot's window (ms).
 const READINGS_KEPT_MS: u64 = 15_000;
@@ -45,13 +47,17 @@ const JOIN_DISTANCE_M: f64 = 150.0;
 const JOIN_DISTANCE_SHARE: f64 = 0.15;
 /// A shot whose X has not come this long (ms) after its predicted landing missed being seen.
 const UNSEEN_AFTER_MS: f64 = 4_000.0;
-/// The X shows this long (ms) after the landing: it fades out in ~2 s (`impacts::FADE_PER_S`).
+/// The X shows this long (ms) after the landing: it fades out in ~2 s (`impacts::FADE_MS`).
 const X_SHOWS_MS: f64 = 2_000.0;
 /// An X no shot claimed is kept this long (ms) after it landed and tried again as shots come on
 /// the record: a shot can be confirmed after its X (a short flight fired on the full map, the
 /// menu read only back on the minimap 3 s later; a pod's rounds fired with the full map open are
 /// counted only once it closes, which may be a while after they landed).
 const UNCLAIMED_KEPT_MS: u64 = 60_000;
+/// How long the gun ring read at an F press is kept for its shot (a press with a map open is
+/// confirmed only back on the minimap), and how far a shot's time may be from the press it takes.
+const BARREL_PRESS_KEPT_MS: u64 = 120_000;
+const BARREL_PRESS_MATCH_MS: u64 = 1_500;
 /// How the readout moved before a shot is taken over this long (ms).
 const STEADY_MS: u64 = 2_000;
 /// An X no prediction explains is a shot's off-prediction landing when it lands within this long
@@ -107,6 +113,24 @@ fn moved(readings: &VecDeque<(u64, (f64, f64))>, at_ms: u64) -> (Option<f64>, Op
     (Some(range(&elevations)), Some(range(&azimuths)))
 }
 
+/// How many seconds of per-second game frame interval buckets to keep for per-shot mean frame time.
+const FRAME_BUCKETS_KEPT_S: u64 = 120;
+/// Pre-shot fallback window (s) when no game frame intervals fall inside a shot's flight window.
+const FRAME_FALLBACK_S: u64 = 5;
+
+/// Lowercase seat name for diagnostic records.
+fn seat_name(seat: SeatKind) -> &'static str {
+    match seat {
+        SeatKind::Gunner => "gunner",
+        SeatKind::Loader => "loader",
+        SeatKind::Commander => "commander",
+        SeatKind::Driver => "driver",
+        SeatKind::BowGunner => "bow_gunner",
+        SeatKind::AaGunner => "aa_gunner",
+        SeatKind::Passenger => "passenger",
+    }
+}
+
 /// One shot.
 #[derive(Clone, Debug)]
 pub struct Shot {
@@ -125,6 +149,13 @@ pub struct Shot {
     /// Where the shell came from (`ShellPick::source`) and whether the charge was picked by hand.
     pub shell_source: Option<&'static str>,
     pub charge_by_hand: bool,
+    /// The ammo slot (1-based) and number of unresolved same-trajectory candidates when fired.
+    pub slot: Option<u8>,
+    pub ballistic_candidates: Option<u8>,
+    /// The player's seat when `gun` was read.
+    pub gun_seat: Option<SeatKind>,
+    /// Predicted cluster 90 % footprint: (length_m, width_m, centre offset from predicted landing m).
+    pub predicted_footprint: Option<(f64, f64, f64)>,
     /// Its arc and the trees and houses in its way (`FireControl::shot_path`).
     pub path: ShotPath,
     /// A press the screen did not confirm, joined to its X afterwards.
@@ -143,11 +174,20 @@ pub struct Shot {
     /// Unique over the run (rounds of a pod fired with the full map open share their times).
     pub id: u64,
     pub context: ShotContext,
+    /// The gun barrel's health ring as it was fired (0..1); `None` when no gun ring showed or read.
+    pub barrel: Option<f32>,
     /// Printed in full (the X faded) or given up on.
     pub done: bool,
 }
 
 impl Shot {
+    fn log_barrel(&self) {
+        match self.barrel {
+            Some(h) => log::info!("Shot {} barrel health {:.0} %", self.n, h * 100.0),
+            None => log::info!("Shot {} barrel health unknown: no gun ring read", self.n),
+        }
+    }
+
     /// When it was fired (ms): between the two reads.
     pub fn fired_ms(&self) -> f64 {
         (self.lit_ms + self.dark_ms) as f64 / 2.0
@@ -203,6 +243,14 @@ impl Shot {
     }
 }
 
+/// Where the loaded cluster shell's bomblets come down fired from `gun` at `reading`
+/// (`FireControl::footprint`): `None` for other shells, or with the charge unknown.
+fn bomblets(fire: &FireControl, gun: Option<GunSighting>, reading: Option<(f64, f64)>, seat: Option<mtc_ammo::CrewSeat>) -> Option<std::sync::Arc<mtc_ballistics::Footprint>> {
+    let pick = fire.shell().filter(|p| p.charge_known)?;
+    let g = gun?;
+    fire.footprint_seated(&pick.weapon, &pick.shell, g.map, reading?, seat, Some(g.mounted))
+}
+
 /// The miss of one shot from the arrow it was fired from: along the line of fire (beyond the
 /// predicted landing positive) and across it (right positive), in metres; where the X is from
 /// the gun; and how much later than predicted it landed (s).
@@ -219,12 +267,19 @@ pub struct Miss {
 /// whose X is at `impact` (normalised map coordinates, a map `size_m` across), landed at
 /// `landed_ms` against a predicted `lands_ms`.
 pub fn miss(gun: (f64, f64), azimuth: f64, predicted: &Prediction, impact: (f64, f64), size_m: f64, landed_ms: f64, lands_ms: f64) -> Miss {
-    let (dx, dy) = ((impact.0 - gun.0) * size_m, (impact.1 - gun.1) * size_m);
-    let distance_m = dx.hypot(dy);
-    // Azimuth 0° is up the map (−v), 90° to the right (+u).
-    let bearing = (dx.atan2(-dy).to_degrees() + 360.0) % 360.0;
-    let off = (bearing - azimuth).to_radians();
-    Miss { along_m: distance_m * off.cos() - predicted.distance_m, across_m: distance_m * off.sin(), distance_m, azimuth: bearing, late_s: (landed_ms - lands_ms) / 1000.0 }
+    // A point from the gun: its distance, bearing, and metres along the line of fire and right of it.
+    let seen = |at: (f64, f64)| {
+        let (dx, dy) = ((at.0 - gun.0) * size_m, (at.1 - gun.1) * size_m);
+        let distance_m = dx.hypot(dy);
+        // Azimuth 0° is up the map (−v), 90° to the right (+u).
+        let bearing = (dx.atan2(-dy).to_degrees() + 360.0) % 360.0;
+        let off = (bearing - azimuth).to_radians();
+        (distance_m, bearing, distance_m * off.cos(), distance_m * off.sin())
+    };
+    // From the predicted point: beside the arrow's line where the shell leaves beside it.
+    let (_, _, along, across) = seen(predicted.map);
+    let (distance_m, bearing, x_along, x_across) = seen(impact);
+    Miss { along_m: x_along - along, across_m: x_across - across, distance_m, azimuth: bearing, late_s: (landed_ms - lands_ms) / 1000.0 }
 }
 
 /// A shot settled (its diagnostic record written): when its slot was last lit (its key over the
@@ -259,8 +314,13 @@ impl Settled {
 #[derive(Default)]
 pub struct ShotLog {
     readings: VecDeque<(u64, (f64, f64))>,
-    /// The player's arrow: the latest, or a finer one the latest agrees with.
+    /// The player's arrow: the latest, or a finer one the latest agrees with; and the player's
+    /// seat when it was read.
     arrow: Option<GunSighting>,
+    arrow_seat: Option<mtc_ammo::CrewSeat>,
+    arrow_seat_kind: Option<SeatKind>,
+    /// Per-second sums of game frame intervals: `(second, sum_ms, count)`.
+    frame_buckets: VecDeque<(u64, f64, u32)>,
     shots: Vec<Shot>,
     /// The last `Shot::id` given.
     next_id: u64,
@@ -277,6 +337,10 @@ pub struct ShotLog {
     settled: Vec<Settled>,
     /// Shots numbered over the run (`Shot::n` restarts on each map).
     run_n: u32,
+    /// Shots and presses (`Shot::id`) added since the barrel's health was last given.
+    barrel_due: Vec<u64>,
+    /// The barrel's health read as recent F presses went down: (key ms, health).
+    barrel_presses: VecDeque<(u64, f32)>,
     /// Seat changes, entries into the driver's seat and UPDATE GUN presses so far
     /// (`note_counters`), and their values at the last shot.
     counters: (u32, u32, u32),
@@ -308,12 +372,19 @@ impl ShotLog {
 
     /// The frame's state at `now_ms`: the readout, a shot the loading pipeline saw, Xs the map
     /// pipeline saw; prints each shot as it is fired and its miss once its X faded.
-    pub fn update(&mut self, now_ms: u64, reading: Option<(f64, f64)>, loading: &mut LoadingPipeline, maps: &mut MapPipeline, fire: &FireControl) {
+    pub fn update(&mut self, now_ms: u64, reading: Option<(f64, f64)>, loading: &mut LoadingPipeline, maps: &mut MapPipeline, fire: &FireControl, seat: Option<mtc_vision::seats::SeatKind>) {
         let map = maps.map();
         if map.map(|m| m.id.clone()) != self.map {
             self.flush();
-            let (records, settled, run_n, counters, next_id) = (std::mem::take(&mut self.records), std::mem::take(&mut self.settled), self.run_n, self.counters, self.next_id);
-            *self = ShotLog { map: map.map(|m| m.id.clone()), records, settled, run_n, counters, counters_at_shot: counters, next_id, ..ShotLog::default() };
+            let (records, settled, run_n, counters, next_id, frame_buckets) = (
+                std::mem::take(&mut self.records),
+                std::mem::take(&mut self.settled),
+                self.run_n,
+                self.counters,
+                self.next_id,
+                std::mem::take(&mut self.frame_buckets),
+            );
+            *self = ShotLog { map: map.map(|m| m.id.clone()), records, settled, run_n, counters, counters_at_shot: counters, next_id, frame_buckets, ..ShotLog::default() };
         }
         if let Some(r) = reading {
             self.readings.push_back((now_ms, r));
@@ -329,6 +400,8 @@ impl ShotLog {
             });
             if !same_finer {
                 self.arrow = Some(arrow);
+                self.arrow_seat = crate::fire::crew_seat(seat);
+                self.arrow_seat_kind = seat;
             }
         }
         let mut added = false;
@@ -341,6 +414,9 @@ impl ShotLog {
                 log::info!("Fired with no shell known and no angle readout at {:.1} s: not recorded", lit_ms as f64 / 1000.0);
             } else {
                 self.fired(lit_ms, dark_ms, fire);
+                if self.shots.last().is_some_and(|s| s.barrel.is_none()) {
+                    self.barrel_due.push(self.next_id);
+                }
                 added = true;
             }
         }
@@ -348,6 +424,9 @@ impl ShotLog {
             let shot = self.shot_at(key, key, fire);
             if shot.predicted.is_some() {
                 let shot = Shot { id: self.new_id(), ..shot };
+                if shot.barrel.is_none() {
+                    self.barrel_due.push(shot.id);
+                }
                 self.candidates.push(shot);
                 added = true;
             }
@@ -463,6 +542,80 @@ impl ShotLog {
         gone.into_iter().filter(|c| c.salvo).collect()
     }
 
+    /// Shots were just added: the gun's ring is to be read now.
+    pub fn barrel_wanted(&self) -> bool {
+        !self.barrel_due.is_empty()
+    }
+
+    /// The barrel's health as the gun's ring read when F went down at `key_ms` (`None`: not
+    /// shown or not read).
+    pub fn barrel_at_press(&mut self, key_ms: u64, health: Option<f32>) {
+        self.barrel_presses.retain(|&(k, _)| key_ms.saturating_sub(k) <= BARREL_PRESS_KEPT_MS);
+        if let Some(h) = health {
+            self.barrel_presses.push_back((key_ms, h));
+        }
+    }
+
+    /// The barrel health saved at the F press nearest `lit_ms`, within `BARREL_PRESS_MATCH_MS`.
+    fn barrel_for(&self, lit_ms: u64) -> Option<f32> {
+        self.barrel_presses
+            .iter()
+            .filter(|(k, _)| k.abs_diff(lit_ms) <= BARREL_PRESS_MATCH_MS)
+            .min_by_key(|(k, _)| k.abs_diff(lit_ms))
+            .map(|&(_, h)| h)
+    }
+
+    /// For the shots just added: the barrel's health read at their F press, or failing that as the
+    /// gun's ring reads now (`health`).
+    pub fn barrel_read(&mut self, health: Option<f32>) {
+        for id in std::mem::take(&mut self.barrel_due) {
+            if let Some(i) = self.shots.iter().position(|s| s.id == id) {
+                let h = self.barrel_for(self.shots[i].lit_ms).or(health);
+                self.shots[i].barrel = h;
+                self.shots[i].log_barrel();
+            } else if let Some(i) = self.candidates.iter().position(|s| s.id == id) {
+                self.candidates[i].barrel = self.barrel_for(self.candidates[i].lit_ms).or(health);
+            }
+        }
+    }
+
+    /// Records one measured game frame interval (ms) at `now_ms`, aggregated per second for
+    /// per-shot mean frame duration.
+    pub fn note_frame_interval(&mut self, now_ms: u64, gap_ms: f64) {
+        if !(gap_ms > 0.0 && gap_ms < 200.0) {
+            return;
+        }
+        let sec = now_ms / 1000;
+        if let Some(back) = self.frame_buckets.back_mut().filter(|b| b.0 == sec) {
+            back.1 += gap_ms;
+            back.2 += 1;
+        } else {
+            self.frame_buckets.push_back((sec, gap_ms, 1));
+        }
+        while self.frame_buckets.front().is_some_and(|b| sec.saturating_sub(b.0) > FRAME_BUCKETS_KEPT_S) {
+            self.frame_buckets.pop_front();
+        }
+    }
+
+    /// Mean game frame interval (ms) during `shot`'s flight window, or over the last
+    /// `FRAME_FALLBACK_S` seconds up to firing when none fell in flight.
+    fn mean_frame_ms(&self, shot: &Shot) -> Option<f64> {
+        let average = |from_s: u64, to_s: u64| {
+            let (sum, count) = self
+                .frame_buckets
+                .iter()
+                .filter(|b| b.0 >= from_s && b.0 <= to_s)
+                .fold((0.0, 0u32), |(s, n), b| (s + b.1, n + b.2));
+            (count > 0).then(|| sum / f64::from(count))
+        };
+        let fired_s = (shot.fired_ms().max(0.0) as u64) / 1000;
+        let in_flight = shot.lands_ms().and_then(|lands| {
+            let end_s = (lands.max(shot.fired_ms()) as u64) / 1000;
+            average(fired_s, end_s)
+        });
+        in_flight.or_else(|| average(fired_s.saturating_sub(FRAME_FALLBACK_S), fired_s))
+    }
+
     /// The run's totals so far of seat changes, entries into the driver's seat and UPDATE GUN
     /// presses.
     pub fn note_counters(&mut self, seat_changes: u32, driver_entries: u32, gun_updates: u32) {
@@ -533,13 +686,19 @@ impl ShotLog {
             charge: shot.charge.map(str::to_owned),
             shell_source: shot.shell_source,
             charge_by_hand: shot.charge_by_hand,
-            launch: shot.weapon.as_deref().map(|w| match mtc_ammo::launch_point(w).1 {
-                Some(from) => format!("borrowed {from}"),
-                None => "measured".to_owned(),
+            slot: shot.slot,
+            ballistic_candidates: shot.ballistic_candidates,
+            launch: shot.weapon.as_deref().map(|w| match mtc_ammo::launch_point_for(w, shot.gun.map(|g| g.mounted)) {
+                (_, Some(from)) => format!("borrowed {from}"),
+                (point, None) if point.arm_m > 0.0 => "model".to_owned(),
+                _ => "measured".to_owned(),
             }),
             elevation: shot.reading.map(|r| r.0),
             azimuth: shot.reading.map(|r| r.1),
             sure: shot.unsure.is_none(),
+            barrel: shot.barrel.map(|h| (f64::from(h) * 1000.0).round() / 1000.0),
+            gun_seat: shot.gun_seat.map(seat_name),
+            frame_ms: self.mean_frame_ms(shot).map(r1),
             gun: shot.gun.map(|g| [r5(g.map.0), r5(g.map.1)]),
             gun_view: shot.gun.map(|g| match g.view {
                 MapView::Full => "V1",
@@ -581,6 +740,11 @@ impl ShotLog {
                 Some(Some(_)) => "objects",
             }),
             objects_m: shot.path.objects.flatten().map(r1),
+            path_m: shot.path.path_m.map(r1),
+            world: shot.path.world_version,
+            lands_on: shot.path.lands_on,
+            may_kind: shot.path.may.map(|m| route::kind_name(m.kind)),
+            may_gap_m: shot.path.may.map(|m| r2(m.gap_m)),
             swarm: shot.swarm.as_ref().zip(shot.predicted.and_then(|p| p.half_width_m)).map(|(s, half)| crate::diag::SwarmRecord {
                 half_width_m: r1(half),
                 area_m2: s.area_m2.round(),
@@ -598,6 +762,9 @@ impl ShotLog {
                 glyph_m: r1(s.glyph_m),
                 clipped: r3(s.clipped),
                 first_x_m: first_x.map(|m| [r1(m.along_m), r1(m.across_m)]),
+                predicted_length_m: shot.predicted_footprint.map(|f| r1(f.0)),
+                predicted_width_m: shot.predicted_footprint.map(|f| r1(f.1)),
+                predicted_centre_m: shot.predicted_footprint.map(|f| r1(f.2)),
             }),
         });
     }
@@ -617,6 +784,9 @@ impl ShotLog {
         shot.n = self.shots.len() as u32 + 1;
         shot.id = self.new_id();
         self.print_fired(&shot, fire, "");
+        if shot.barrel.is_some() {
+            shot.log_barrel();
+        }
         self.commit(&shot, fire);
         self.shots.push(shot);
     }
@@ -679,20 +849,31 @@ impl ShotLog {
             Some(_) => None,
         };
         let gun = self.arrow;
-        let predicted = gun.zip(reading).and_then(|(g, r)| fire.landing_from(g.map, r));
+        let gun_seat = self.arrow_seat_kind;
+        // A cluster shell's bomblets too: how far to the sides to read them, and for the record.
+        let footprint = bomblets(fire, gun, reading, self.arrow_seat);
+        let reach = footprint.as_ref().map(|f| f.reach_across_m);
+        let predicted = gun.zip(reading).and_then(|(g, r)| fire.landing_from(g.map, r, self.arrow_seat, Some(g.mounted))).map(|p| Prediction { half_width_m: reach, ..p });
+        let predicted_footprint = footprint.zip(predicted).map(|(f, p)| (f.length_m, f.width_m, f.centre.0 - p.distance_m));
         let pick = fire.shell();
         // With the charge unknown, the shell without it.
-        let shell = pick.map(|p| if p.charge_known { p.shell.name.clone() } else { p.shell.base_name() });
+        let shell = pick.map(crate::loading::ShellPick::log_name);
         let weapon = pick.map(|p| p.weapon.clone());
         let charge = pick.and_then(|p| p.loaded_charge()).map(|c| c.word());
         let salvo = pick.is_some_and(|p| p.shell.salvo());
         let (shell_source, charge_by_hand) = (pick.and_then(|p| p.source), pick.is_some_and(|p| p.charge_by_hand));
+        let slot = pick.map(|p| (p.slot + 1).min(u8::MAX as usize) as u8);
+        let ballistic_candidates = pick.map(|p| if p.ambiguous_kind { p.candidates.len().clamp(2, u8::MAX as usize) as u8 } else { 1 });
         let path = match (gun, reading, predicted) {
-            (Some(g), Some(r), Some(p)) => fire.shot_path(g.map, r, &p),
+            (Some(g), Some(r), Some(p)) => fire.shot_path(g.map, r, &p, self.arrow_seat, Some(g.mounted)),
             _ => ShotPath::default(),
         };
         let context = self.context(lit_ms, gun, fire);
-        Shot { n: 0, lit_ms, dark_ms, reading, unsure, shell, weapon, charge, shell_source, charge_by_hand, path, backfilled: false, salvo, gun, predicted, impact: None, far: None, swarm: None, id: 0, context, done: false }
+        let barrel = self.barrel_for(lit_ms);
+        Shot {
+            n: 0, lit_ms, dark_ms, reading, unsure, shell, weapon, charge, shell_source, charge_by_hand, slot, ballistic_candidates, gun_seat, predicted_footprint,
+            path, backfilled: false, salvo, gun, predicted, impact: None, far: None, swarm: None, id: 0, context, barrel, done: false,
+        }
     }
 
     fn print_fired(&self, shot: &Shot, fire: &FireControl, note: &str) {
@@ -705,6 +886,9 @@ impl ShotLog {
         let landing = predicted.map_or(", no prediction".to_owned(), |p| format!(", predicted {:.1} m out, landing after {:.1} s", p.distance_m, p.time_s));
         let unsure = shot.unsure.as_ref().map_or(String::new(), |u| format!(" (the readout may not be the one fired at: {u})"));
         log::info!("Shot {} ({}){note}: fired between {:.1} and {:.1} s, {read}{from}{landing}{unsure}", shot.n, shot.shell.as_deref().unwrap_or("shell unknown"), lit_ms as f64 / 1000.0, dark_ms as f64 / 1000.0);
+        if let (Some(f), Some(p)) = (bomblets(fire, gun, shot.reading, self.arrow_seat), predicted) {
+            log::info!("Shot {} bomblets predicted: nine tenths within {:.0} m along by {:.0} m across, centred {:+.0} m from the predicted landing", shot.n, f.length_m, f.width_m, f.centre.0 - p.distance_m);
+        }
     }
 
     /// Joins an X to the shot it is, or keeps it for a shot recorded later (`unclaimed`).
@@ -754,6 +938,10 @@ impl ShotLog {
                 shot.n = self.shots.len() as u32 + 1;
                 shot.backfilled = true;
                 self.print_fired(&shot, fire, " (not confirmed on screen at F; its X matched the prediction, recorded afterwards)");
+                // A press added just now gets its barrel line once the ring is read.
+                if !self.barrel_due.contains(&shot.id) {
+                    shot.log_barrel();
+                }
                 shot.impact = Some(impact);
                 self.commit(&shot, fire);
                 self.shots.push(shot);
@@ -878,13 +1066,13 @@ mod tests {
     fn a_miss_splits_along_and_across_the_line_of_fire() {
         let size = 1000.0;
         let gun = (0.2, 0.5);
-        let p = Prediction { map: (0.7, 0.5), distance_m: 500.0, time_s: 3.0, half_width_m: None };
+        let p = Prediction { map: (0.7, 0.5), distance_m: 500.0, time_s: 3.0, half_width_m: None, stop: None };
         let m = miss(gun, 90.0, &p, (0.74, 0.51), size, 10_300.0, 10_000.0);
         assert!((m.along_m - 40.0).abs() < 0.2, "{m:?}");
         assert!((m.across_m - 10.0).abs() < 0.2, "{m:?}");
         assert!((m.late_s - 0.3).abs() < 1e-9);
         // North (0°), the X left of the line: across negative.
-        let p = Prediction { map: (0.2, 0.3), distance_m: 200.0, time_s: 2.0, half_width_m: None };
+        let p = Prediction { map: (0.2, 0.3), distance_m: 200.0, time_s: 2.0, half_width_m: None, stop: None };
         let m = miss(gun, 0.0, &p, (0.19, 0.3), size, 0.0, 0.0);
         assert!((m.across_m + 10.0).abs() < 0.1 && m.along_m.abs() < 0.5, "{m:?}");
     }
@@ -914,16 +1102,21 @@ mod tests {
             charge: None,
             shell_source: None,
             charge_by_hand: false,
+            slot: None,
+            ballistic_candidates: None,
+            gun_seat: None,
+            predicted_footprint: None,
             path: ShotPath::default(),
             backfilled: false,
             salvo,
             gun: None,
-            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4, half_width_m: None }),
+            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4, half_width_m: None, stop: None }),
             impact: None,
             far: None,
             swarm: None,
             id: 0,
             context: ShotContext::default(),
+            barrel: None,
             done: false,
         };
         let mut log = ShotLog::default();
@@ -953,20 +1146,25 @@ mod tests {
             charge: None,
             shell_source: None,
             charge_by_hand: false,
+            slot: None,
+            ballistic_candidates: None,
+            gun_seat: None,
+            predicted_footprint: None,
             path: ShotPath::default(),
             backfilled: false,
             salvo: false,
             gun: Some(gun),
             // 2700 m east of the gun, landing after 7.4 s.
-            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4, half_width_m: None }),
+            predicted: Some(Prediction { map: (1.0, 0.5), distance_m: 2700.0, time_s: 7.4, half_width_m: None, stop: None }),
             impact: None,
             far: None,
             swarm: None,
             id: 0,
             context: ShotContext::default(),
+            barrel: None,
             done: false,
         };
-        let x = |landed_ms: u64, map: (f64, f64)| Impact { id: 1, map, scale: 1000.0, first_ms: landed_ms, last_ms: landed_ms, landed_ms, first_alpha: 1.2, last_alpha: 1.2, sightings: 1 };
+        let x = |landed_ms: u64, map: (f64, f64)| Impact { id: 1, map, scale: 1000.0, first_ms: landed_ms, last_ms: landed_ms, landed_ms, first_alpha: 1.0, last_alpha: 1.0, sightings: 1 };
         // Shot 1 east, shot 2 north-east; an X 2940 m east, 8.5 s after shot 1.
         let shots = vec![shot(1, 10_000, 90.0), shot(2, 11_000, 45.0)];
         let (k, m) = far_shot(&shots, &x(18_550, (1.08, 0.5)), size).expect("shot 1");
@@ -976,5 +1174,40 @@ mod tests {
         assert!(far_shot(&shots[1..], &x(10_500, (1.08, 0.5)), size).is_none());
         // 300 m off the line (beyond max(60 m, 4 % of 2940 m)): no shot.
         assert!(far_shot(&shots[..1], &x(18_550, (1.08, 0.6)), size).is_none());
+    }
+
+    /// Per-shot mean frame duration averages the buckets during the flight window and falls back
+    /// to the pre-shot window when no intervals fell in flight.
+    #[test]
+    fn mean_frame_ms_uses_flight_window_then_pre_shot_fallback() {
+        let mut log = ShotLog::default();
+        // Before firing (seconds 7..=9): ~16.7 ms.
+        for s in 7..=9 {
+            log.note_frame_interval(s * 1000 + 100, 16.0);
+            log.note_frame_interval(s * 1000 + 200, 17.4);
+        }
+        // During flight (seconds 10..=14): ~33.3 ms (drops to 30 fps).
+        for s in 10..=14 {
+            log.note_frame_interval(s * 1000 + 100, 33.3);
+        }
+        let make_shot = |lit_ms: u64, time_s: f64| Shot {
+            n: 1, lit_ms, dark_ms: lit_ms, reading: Some((10.0, 90.0)), unsure: None,
+            shell: None, weapon: None, charge: None, shell_source: None, charge_by_hand: false,
+            slot: Some(1), ballistic_candidates: Some(1), gun_seat: Some(SeatKind::Gunner), predicted_footprint: None,
+            path: ShotPath::default(), backfilled: false, salvo: false, gun: None,
+            predicted: Some(Prediction { map: (0.5, 0.5), distance_m: 1000.0, time_s, half_width_m: None, stop: None }),
+            impact: None, far: None, swarm: None, id: 1, context: ShotContext::default(), barrel: Some(1.0), done: false,
+        };
+        let in_flight = log.mean_frame_ms(&make_shot(10_000, 4.0)).expect("flight mean");
+        assert!((in_flight - 33.3).abs() < 0.05, "{in_flight}");
+        // Shot at 18 s (no buckets in 18..=22): falls back to 13..=18 -> 33.3 ms.
+        let fallback = log.mean_frame_ms(&make_shot(18_000, 4.0)).expect("fallback mean");
+        assert!((fallback - 33.3).abs() < 0.05, "{fallback}");
+        // Shot at 8 s with no prediction: falls back to 3..=8 -> 16.7 ms.
+        let mut no_pred = make_shot(8_000, 4.0);
+        no_pred.predicted = None;
+        let pre = log.mean_frame_ms(&no_pred).expect("pre-shot mean");
+        assert!((pre - 16.7).abs() < 0.05, "{pre}");
+        assert_eq!(seat_name(SeatKind::Loader), "loader");
     }
 }

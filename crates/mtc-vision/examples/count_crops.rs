@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::bar::BarReader;
@@ -19,7 +19,7 @@ fn main() {
     std::fs::create_dir_all(&out).expect("out dir");
     let bar = BarReader::new();
     for id in args {
-        let Ok(session) = Session::open(datasets_dir().join("raw").join(&id)) else { continue };
+        let Ok(session) = Session::open(raw_dir().join(&id)) else { continue };
         let mut aim = AimReader::new();
         let mut saved = 0;
         for meta in session.frames.iter().step_by(step) {
@@ -32,8 +32,8 @@ fn main() {
             let c = g.client_in_frame();
             let origin = (c.x, c.y);
             let label_x = match aim.read(&view, origin) {
-                AimResult::Read(r) => r.label_x,
-                AimResult::Unreadable { label_x, .. } => label_x,
+                AimResult::Read(r) => r.anchor_x,
+                AimResult::Unreadable { anchor_x, .. } => anchor_x,
                 AimResult::Absent => continue,
             };
             let Some(layout) = bar.layout(&view, origin, label_x) else { continue };

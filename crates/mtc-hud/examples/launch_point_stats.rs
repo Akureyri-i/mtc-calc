@@ -1,23 +1,34 @@
 //! Development: the statistics database's shots with a seen X, recomputed as the HUD predicts them
-//! (terrain layer, the weapon's launch point now in `data/launch_points.json`), with how far the
-//! landing moves for a launch point 1 m higher and 1 m further ahead, for fitting launch points to
-//! the shots (`launch_point` below). One CSV row a shot.
+//! (terrain layer, the weapon's launch point in `data/launch_points.json` or the one given), with how
+//! far the landing moves for a launch point 1 m higher, for fitting launch points to the shots
+//! (`tools/stats/launch_fit.py`). One CSV row a shot.
 //!   cargo run --release -p mtc-hud --example launch_point_stats -- <shells.json> <shots.json>
+//!       [--weapon <name>] [--point <height,ahead,right,arm,arm_deg>] [--mounted true|false]
 //! shots.json: the `record` objects of the `shots` table, as a JSON array.
+//! `--weapon`: only that weapon's shots; `--point`: another launch point for them.
 use std::collections::HashMap;
 
 use mtc_ballistics::LaunchPoint;
 use serde_json::Value;
 
+/// Ground this close to the gun (m) is not checked, as the HUD's landing prediction.
+const NEAR_M: f64 = 100.0;
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    let option = |name: &str| a.iter().position(|v| v == name).map(|i| a[i + 1].clone());
     let ammo = mtc_ammo::AmmoData::from_json(&std::fs::read_to_string(&a[0]).expect("shells json")).expect("ammo data");
     let recs: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&a[1]).expect("records")).expect("records json");
+    let only = option("--weapon");
+    let mounted = option("--mounted").map(|v| v.parse::<bool>().expect("--mounted true|false"));
+    let given = option("--point").map(|v| {
+        let f: Vec<f64> = v.split(',').map(|x| x.parse().expect("--point height,ahead,right,arm,arm_deg")).collect();
+        LaunchPoint { height_m: f[0], ahead_m: f[1], right_m: f[2], arm_m: f[3], arm_deg: f[4] }
+    });
     let mut layers: HashMap<String, Option<(mtc_maps::Heightmap, mtc_maps::Heightmap)>> = HashMap::new();
-    println!(
-        "run,n,app,map,weapon,shell,charge,launch,elevation,gun_view,gun_px_per_m,x_px_per_m,gun_age,gun_moved_m,solution_gun_off_m,seat_changes,gun_updates,height_m,ahead_m,predicted_m,seen_along_m,across_m,error_m,per_height_m,per_ahead_m,verdict,recorded_along_m"
-    );
-    for r in &recs {
+    println!("run,n,app,map,weapon,shell,charge,launch,elevation,azimuth,gun_view,gun_px_per_m,x_px_per_m,arm_m,muzzle_height_m,muzzle_ahead_m,predicted_m,seen_along_m,across_m,error_m,across_error_m,per_height_m,per_ahead_m,verdict");
+    for rec in &recs {
+        let r = rec.get("record").unwrap_or(rec);
         if r.get("outcome").and_then(Value::as_str) != Some("x") || r.get("sure").and_then(Value::as_bool) != Some(true) {
             continue;
         }
@@ -27,6 +38,9 @@ fn main() {
         let pair = |k: &str| r.get(k).and_then(Value::as_array).and_then(|v| Some((v.first()?.as_f64()?, v.get(1)?.as_f64()?)));
         let (Some(el), Some(az), Some(gun), Some(x)) = (num("elevation"), num("azimuth"), pair("gun"), pair("x")) else { continue };
         let (map_id, weapon, shell_name) = (text("map"), text("weapon"), text("shell"));
+        if only.as_ref().is_some_and(|w| *w != weapon) {
+            continue;
+        }
         let Some(map) = mtc_maps::by_id(&map_id) else { continue };
         let Some(shell) = ammo.shells(&weapon).iter().find(|s| s.name == shell_name).map(|s| s.projectile()) else { continue };
         let Some((full, terrain)) = layers
@@ -36,12 +50,12 @@ fn main() {
         else {
             continue;
         };
+        let launch = given.unwrap_or_else(|| mtc_ammo::launch_point_for(&weapon, mounted).0);
         let size = map.size_m();
         let (du, dv) = (az.to_radians().sin(), -az.to_radians().cos());
         let base = terrain.height_m(gun.0, gun.1);
-        let at = |layer: &mtc_maps::Heightmap, d: f64| layer.height_m(gun.0 + du * d / size, gun.1 + dv * d / size) - base;
-        let ground = |d: f64| if d < 30.0 { f64::NEG_INFINITY } else { at(terrain, d) };
-        let launch = mtc_ammo::launch_point(&weapon).0;
+        let at = |layer: &mtc_maps::Heightmap, d: f64| layer.height_m(gun.0 + (du * d - dv * launch.right_m) / size, gun.1 + (dv * d + du * launch.right_m) / size) - base;
+        let ground = |d: f64| if d < NEAR_M { f64::NEG_INFINITY } else { at(terrain, d) };
         let land = |l: LaunchPoint| l.impact(&shell, el, ground).map(|(d, _)| d);
         let Some(predicted) = land(launch) else { continue };
         let higher = land(LaunchPoint { height_m: launch.height_m + 1.0, ..launch }).map_or(f64::NAN, |d| d - predicted);
@@ -61,8 +75,9 @@ fn main() {
             Some(h) if (h - t_x).abs() <= 3.0 => "terrain",
             Some(_) => "under terrain",
         };
+        let (m_ahead, m_up) = launch.muzzle(el);
         println!(
-            "{},{},{},{map_id},{weapon},{shell_name},{},{},{el:.2},{},{},{},{},{},{},{},{},{:.2},{:.2},{predicted:.1},{seen_along:.1},{across:.1},{:.1},{higher:.2},{ahead:.2},{verdict},{}",
+            "{},{},{},{map_id},{weapon},{shell_name},{},{},{el:.2},{az:.2},{},{},{},{:.2},{m_up:.2},{m_ahead:.2},{predicted:.1},{seen_along:.1},{across:.1},{:.2},{:.2},{higher:.2},{ahead:.2},{verdict}",
             text("run"),
             opt("n"),
             text("app"),
@@ -71,15 +86,9 @@ fn main() {
             text("gun_view"),
             opt("gun_px_per_m"),
             opt("x_px_per_m"),
-            opt("gun_age"),
-            opt("gun_moved_m"),
-            opt("solution_gun_off_m"),
-            opt("seat_changes"),
-            opt("gun_updates"),
-            launch.height_m,
-            launch.ahead_m,
+            launch.arm_m,
             seen_along - predicted,
-            opt("along_m")
+            across - launch.right_m
         );
     }
 }

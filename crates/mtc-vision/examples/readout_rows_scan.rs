@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::layout::{Placement, UiLayout, remap};
@@ -16,7 +16,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let step: usize = args.next().and_then(|s| s.parse().ok()).expect("step");
     for id in args {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut readers: BTreeMap<(u32, u32, u32), AimReader> = BTreeMap::new();
         let (mut frames, mut at_rule, mut ms, mut read_ms) = (0u32, 0u32, 0.0f64, 0.0f64);
         let mut rows: BTreeMap<i32, u32> = BTreeMap::new();

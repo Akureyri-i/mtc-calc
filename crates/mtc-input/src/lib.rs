@@ -62,11 +62,13 @@ pub struct Input {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Where the input thread's events go: the channel, the keys passed on, and when.
+/// Where the input thread's events go: the channel, the keys passed on, when, and an optional
+/// immediate callback on the input thread.
 struct Sink {
     tx: Sender<InputEvent>,
     keys: Vec<u16>,
     accept: Box<dyn Fn() -> bool>,
+    hook: Option<Box<dyn Fn(InputEvent)>>,
 }
 
 thread_local! {
@@ -81,7 +83,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         if read != u32::MAX && read > 0 {
             SINK.with(|sink| {
                 if let Some(sink) = sink.borrow().as_ref() {
-                    pass_on(decode(&raw, &sink.keys), &*sink.accept, &sink.tx);
+                    pass_on(decode(&raw, &sink.keys), &*sink.accept, &sink.tx, sink.hook.as_deref());
                 }
             });
         }
@@ -90,12 +92,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// Sends `events` on when `accept` holds now; asks it only when there is an event (not for every
-/// mouse movement).
-fn pass_on(events: Vec<InputEvent>, accept: &dyn Fn() -> bool, tx: &Sender<InputEvent>) {
+/// mouse movement). Runs `hook` before queueing on `tx` so a listener always sees the event first.
+fn pass_on(events: Vec<InputEvent>, accept: &dyn Fn() -> bool, tx: &Sender<InputEvent>, hook: Option<&dyn Fn(InputEvent)>) {
     if events.is_empty() || !accept() {
         return;
     }
     for event in events {
+        if let Some(f) = hook {
+            f(event);
+        }
         let _ = tx.send(event);
     }
 }
@@ -155,6 +160,15 @@ impl Input {
     /// Starts the input thread, passing on `keys` (virtual-key codes), mouse buttons and wheel while
     /// `accept` holds when they arrive.
     pub fn spawn(keys: Vec<u16>, accept: impl Fn() -> bool + Send + 'static) -> windows::core::Result<Self> {
+        Self::spawn_inner(keys, Box::new(accept), None)
+    }
+
+    /// Like `spawn`, also invoking `hook` on the input thread as each accepted event arrives.
+    pub fn spawn_with_hook(keys: Vec<u16>, accept: impl Fn() -> bool + Send + 'static, hook: impl Fn(InputEvent) + Send + 'static) -> windows::core::Result<Self> {
+        Self::spawn_inner(keys, Box::new(accept), Some(Box::new(hook)))
+    }
+
+    fn spawn_inner(keys: Vec<u16>, accept: Box<dyn Fn() -> bool + Send>, hook: Option<Box<dyn Fn(InputEvent) + Send>>) -> windows::core::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new().name("input".into()).spawn(move || {
@@ -173,7 +187,7 @@ impl Input {
             if !started {
                 return;
             }
-            SINK.with(|sink| *sink.borrow_mut() = Some(Sink { tx, keys, accept: Box::new(accept) }));
+            SINK.with(|sink| *sink.borrow_mut() = Some(Sink { tx, keys, accept, hook: hook.map(|f| f as Box<dyn Fn(InputEvent)>) }));
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -214,10 +228,14 @@ mod tests {
     #[test]
     fn events_pass_only_while_accepted() {
         let (tx, rx) = mpsc::channel();
-        pass_on(vec![key(), key()], &|| true, &tx);
+        let hooked = Cell::new(0);
+        let hook = |_: InputEvent| hooked.set(hooked.get() + 1);
+        pass_on(vec![key(), key()], &|| true, &tx, Some(&hook));
         assert_eq!(rx.try_iter().count(), 2);
-        pass_on(vec![key()], &|| false, &tx);
+        assert_eq!(hooked.get(), 2);
+        pass_on(vec![key()], &|| false, &tx, Some(&hook));
         assert_eq!(rx.try_iter().count(), 0);
+        assert_eq!(hooked.get(), 2);
     }
 
     #[test]
@@ -227,7 +245,7 @@ mod tests {
         pass_on(Vec::new(), &|| {
             asked.set(asked.get() + 1);
             true
-        }, &tx);
+        }, &tx, None);
         assert_eq!(asked.get(), 0);
         assert_eq!(rx.try_iter().count(), 0);
     }

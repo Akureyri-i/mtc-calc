@@ -114,7 +114,7 @@ fn x_under_objective_icons() {
         return;
     }
     use mtc_vision::map::impacts::read_impact_under;
-    let Ok(session) = mtc_dataset::Session::open(mtc_dataset::datasets_dir().join("raw").join("20261121-202442")) else {
+    let Ok(session) = mtc_dataset::Session::open(mtc_dataset::raw_dir().join("20261121-202442")) else {
         eprintln!("x under icons: recording 20261121-202442 not here, skipped");
         return;
     };

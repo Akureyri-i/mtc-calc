@@ -42,6 +42,7 @@ fn show(overlay: &Overlay, k: i32) {
         shell_kind: None,
         charge_menu: None,
         arc_auto: None,
+        no_disperse: false,
     }));
     overlay.show_aim(Some(AimStrip {
         right: OFF + 400,
@@ -52,7 +53,7 @@ fn show(overlay: &Overlay, k: i32) {
         mirror: false, lost: false, stale: false,
         scale: 1.0,
     }));
-    overlay.show_map(Some(MapMarks { left: OFF, top: OFF, size: 882, small: false, marks: vec![mark.clone()], coarse_m: 5.0, blast: None, planning: None, follow: None, pred: None, scale: 1.0 }));
+    overlay.show_map(Some(MapMarks { left: OFF, top: OFF, size: 882, small: false, marks: vec![mark.clone()], coarse_m: 5.0, blast: None, zone: None, planning: None, follow: None, zoom: None, pred: None, scale: 1.0 }));
     overlay.show_charges(Some(ChargeMarks { left: OFF, top: OFF, width: 100, height: 40, dots: vec![ChargeDot { x: (OFF + 20) as f32, y: (OFF + 20) as f32, reaches: k % 2 == 0 }], scale: 1.0 }));
     overlay.show_drag(Some(DragMark { mark, coarse_m: 5.0, grab: (OFF, OFF), released_at: Some((0, 0)), snap: None, press: (0.0, 0.0), pressed_at: std::time::Instant::now(), scale: 1.0 }));
 }

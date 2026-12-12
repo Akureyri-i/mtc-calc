@@ -1,44 +1,66 @@
 //! Gunner ammo bar layout.
 //!
-//! The bar is centred on screen: shell slots, an optional `G` cell (smoke grenade launcher)
-//! and the `V` rangefinder cell, 110 px apart. The angle readout is attached to its left edge,
-//! so the readout's label position already gives the cell count; the `G`/`V` header letters
-//! (white on an opaque dark box, unlike the translucent slot headers) confirm it. The cells are
-//! placed from the screen's centre line, not from the label: the label is text, which the game
-//! lays out again at another display scaling (4 px off in testing), the bar is not.
+//! The bar is a row of cells 110 px apart: the shell slots, each with its number in its header, then
+//! the utilities the vehicle has (smoke, thermal sight, stabiliser, rangefinder, ...), each with its
+//! key's letter. Above the cells stands a row of weapon tabs. The whole is as wide as the wider of
+//! the two and centred on the client; the cells start at its left edge, so on a vehicle with long or
+//! several weapon names over few cells they are not centred themselves.
+//!
+//! The angle readout hangs a fixed way left of the first cell, so its label gives the bar's left
+//! edge; a centred bar's edge is taken from the cell count it fits instead, which is exact. From the
+//! right, the first header that is no key's letter is the last shell slot's, whichever utilities the
+//! vehicle has.
 
-use serde::Deserialize;
+use std::cell::Cell;
 
-use crate::map::raster::{Plane, resize};
+use crate::text::{TextReader, TextStyle};
 use crate::view::FrameView;
 
-/// The bar's centre line (client x): the client's centre. Measured on the V header of 2- to
-/// 6-cell bars (7 vehicles): the first cell's left edge at 1280 − span / 2 in all of them.
-const BAR_CENTRE_X: i32 = 1280;
-/// Cell spacing.
+/// The client's centre line, which the bar is centred on.
+const BAR_CENTRE_X: f64 = 1280.0;
+/// Client px of the reference per unit of the game's gunner HUD.
+const UNIT: f64 = 1.595_556;
+/// Cell spacing and width.
 const CELL_PITCH: i32 = 110;
 const CELL_WIDTH: i32 = 106;
-/// Label x for a five-cell bar; each extra cell moves the label half a pitch left.
-const FIVE_CELL_LABEL_X: f32 = 903.0;
-const HALF_PITCH: f32 = 55.25;
-/// Header letter box (client y and height); its letter is centred on the cell and the box.
+/// The first cell's left edge from the readout label's centre as `AimReading::anchor_x` gives it:
+/// 48 units, less the 3.6 px that centre lies right of the label's (2.5-5.6 px at 60 display
+/// configurations).
+const LABEL_TO_CELLS: f64 = 48.0 * UNIT - 3.6;
+/// A label this near where a centred bar of so many cells puts it belongs to one.
+const CENTRED_PX: f64 = 4.0;
+const MAX_CELLS: usize = 9;
+/// Header box (client y and height); its text is centred on the cell and the box.
 const HEADER_TOP: i32 = 1192;
 const HEADER_HEIGHT: i32 = 24;
-/// The letter's centre is looked for this far (px) round the box's middle.
-const SEARCH: i32 = 3;
-/// A header letter is white: at least this many of its window's pixels this bright (luma, on the
-/// source pixels). The grey slot digits peak at 148; a small V peaks at 194 with one pixel above
-/// 170 (125 %, 1920x1120), 13-14 at 150 % on 2560x1334.
-const HEADER_MIN_VALUE: f32 = 170.0;
-const MIN_BRIGHT_PIXELS: usize = 2;
-const LETTER_MIN_SCORE: f32 = 0.6;
+/// The text's centre is looked for this far (px) round the box's middle.
+const SEARCH: (i32, i32) = (2, 2);
+/// What a header's number has to score, and by how much to lead every other character.
+const NUMBER_MIN: f32 = 0.6;
+const NUMBER_LEAD: f32 = 0.05;
+/// The same for a utility's key.
+const LETTER_MIN: f32 = 0.6;
+const LETTER_LEAD: f32 = 0.1;
+/// Keys scoring this stand where the bar's rule puts them (0.84 and up; 0.4-0.75 with the bar caught
+/// sliding in): a slot's number that does not read left of them is washed out, not a key missed.
+const SURE: f32 = 0.79;
+/// A last slot's header reading as a key this well is a key.
+const KEY_AT_BOUNDARY: f32 = 0.5;
+/// A key is drawn white: one whose brightest pixel is below this lies under the scoreboard (96 there,
+/// 236 and up otherwise), where a lit slot is not told from an unlit one.
+const KEY_BRIGHT: f32 = 160.0;
+/// Text has to stand out of its box by at least this much (luma levels, standard deviation).
+const MIN_SPREAD: f32 = 6.0;
+/// A header box this much yellower than grey can be lit, its text dark on amber.
+const LIT_YELLOW: f32 = 50.0;
+/// The characters a header can show: the slots' numbers, the utilities' keys.
+const CHARS: &str = "123456789VGKZHB";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarLayout {
-    /// All cells including `G` and `V`.
+    /// All cells, the utilities among them, as far as they were told.
     pub cells: usize,
-    pub has_grenade: bool,
-    /// Shell slots (cells minus `G` and `V`).
+    /// Shell slots.
     pub shell_slots: usize,
     /// Frame x of the first cell's left edge.
     pub first_cell_x: i32,
@@ -54,49 +76,40 @@ impl BarLayout {
     }
 }
 
-#[derive(Deserialize)]
-struct HeaderFile {
-    #[serde(rename = "G")]
-    g: GreyFile,
-    #[serde(rename = "V")]
-    v: GreyFile,
-}
-
-/// A header letter's grey levels round its ink, centred on it, cut from recorded frames.
-#[derive(Deserialize)]
-struct GreyFile {
-    width: usize,
-    height: usize,
-    /// Two hex digits a pixel, row by row.
-    grey: String,
-}
-
-/// A header letter resampled to the configuration's text scale, mean removed.
-struct LetterTemplate {
-    width: i32,
-    height: i32,
+/// A character in a box all of them share, mean removed.
+struct HeaderChar {
+    ch: char,
     values: Vec<f32>,
     norm: f32,
 }
 
-impl LetterTemplate {
-    fn from(file: &GreyFile, (sx, sy): (f32, f32)) -> Self {
-        let grey: Vec<f32> = (0..file.width * file.height)
-            .map(|i| f32::from(u8::from_str_radix(&file.grey[2 * i..2 * i + 2], 16).expect("hex grey")))
-            .collect();
-        let plane = Plane { width: file.width, height: file.height, data: grey };
-        let (w, h) = (((file.width as f32 * sx).round() as usize).max(3), ((file.height as f32 * sy).round() as usize).max(3));
-        let scaled = resize(&plane, w, h);
-        let mean = scaled.data.iter().sum::<f32>() / scaled.data.len() as f32;
-        let values: Vec<f32> = scaled.data.iter().map(|v| v - mean).collect();
-        let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
-        Self { width: w as i32, height: h as i32, values, norm }
+/// What a header box shows.
+#[derive(Clone, Copy, Debug)]
+struct Header {
+    ch: char,
+    score: f32,
+    /// The best score of any other character.
+    next: f32,
+    /// The box's brightest pixel (luma).
+    bright: f32,
+}
+
+impl Header {
+    fn is_letter(&self) -> bool {
+        !self.ch.is_ascii_digit() && self.score >= LETTER_MIN && self.score >= self.next + LETTER_LEAD
+    }
+
+    fn is_number(&self, n: usize) -> bool {
+        self.ch.to_digit(10) == Some(n as u32) && self.score >= NUMBER_MIN && self.score >= self.next + NUMBER_LEAD
     }
 }
 
 pub struct BarReader {
-    g: LetterTemplate,
-    v: LetterTemplate,
+    chars: Vec<HeaderChar>,
+    /// The characters' box (px).
+    size: (i32, i32),
+    /// The label centre and layout last read, checked first when the label is still there.
+    last: Cell<Option<(i32, BarLayout)>>,
 }
 
 impl Default for BarReader {
@@ -106,85 +119,213 @@ impl Default for BarReader {
 }
 
 impl BarReader {
+    /// At the reference configuration.
     pub fn new() -> Self {
-        Self::with_text_scale((1.0, 1.0))
+        Self::with_text(&TextReader::new())
     }
 
-    /// `text_scale`: the header letters' horizontal and vertical scale in this configuration,
-    /// against 150 % on 2560 x 1334, after the bar is mapped to that geometry (measured: 125 %
-    /// (1.14, 0.96), 100 % (1.08, 0.90)).
-    pub fn with_text_scale(text_scale: (f32, f32)) -> Self {
-        let file: HeaderFile = serde_json::from_str(include_str!("../assets/bar_headers.json")).expect("header asset");
-        Self { g: LetterTemplate::from(&file.g, text_scale), v: LetterTemplate::from(&file.v, text_scale) }
-    }
-
-    /// Layout of the bar whose angle readout label starts at `label_x` (frame coordinates).
-    pub fn layout(&self, view: &FrameView, client_origin: (i32, i32), label_x: i32) -> Option<BarLayout> {
-        let steps = (FIVE_CELL_LABEL_X + client_origin.0 as f32 - label_x as f32) / HALF_PITCH;
-        let rounded = steps.round();
-        if (steps - rounded).abs() > 0.1 {
-            return None;
-        }
-        let cells = usize::try_from(5 + rounded as i32).ok().filter(|&c| c >= 2)?;
-        let first_cell_x = client_origin.0 + BAR_CENTRE_X - (CELL_PITCH * (cells as i32 - 1) + CELL_WIDTH) / 2;
-        let header_top = client_origin.1 + HEADER_TOP;
-        let center = |i: usize| first_cell_x + CELL_PITCH * i as i32 + CELL_WIDTH / 2;
-        if self.score(view, &self.v, center(cells - 1), header_top) < LETTER_MIN_SCORE {
-            return None;
-        }
-        let has_grenade = cells >= 3 && self.score(view, &self.g, center(cells - 2), header_top) >= LETTER_MIN_SCORE;
-        let shell_slots = cells - 1 - usize::from(has_grenade);
-        (shell_slots >= 1).then_some(BarLayout {
-            cells,
-            has_grenade,
-            shell_slots,
-            first_cell_x,
-        })
-    }
-
-    /// Best normalised correlation of the letter's grey template with the luma, centred within
-    /// `SEARCH` px of the header box's middle at `center_x`. Grey levels, not a threshold: at another
-    /// display scaling the letter is drawn again and resampled to the reference geometry, most of
-    /// its strokes fall between 110 and 170 (at 125 % and 100 %).
-    fn score(&self, view: &FrameView, t: &LetterTemplate, center_x: i32, header_top: i32) -> f32 {
-        let (cx, cy) = (center_x, header_top + HEADER_HEIGHT / 2);
-        let n = t.values.len() as f32;
-        let mut best = (0f32, 0, 0);
-        for dy in -SEARCH..=SEARCH {
-            for dx in -SEARCH..=SEARCH {
-                let (x0, y0) = (cx - t.width / 2 + dx, cy - t.height / 2 + dy);
-                if !view.covers(x0, y0, t.width, t.height) {
-                    continue;
+    /// With the header text's templates for the configuration on screen.
+    pub fn with_text(text: &TextReader) -> Self {
+        let drawn: Vec<(char, usize, usize, &[f32])> = CHARS.chars().flat_map(|ch| text.glyphs(TextStyle::Header, ch).map(move |(w, h, pixels)| (ch, w, h, pixels))).collect();
+        // One box for all, with room for the ground round the widest.
+        let (w, h) = (drawn.iter().map(|d| d.1).max().unwrap_or(1) + 4, drawn.iter().map(|d| d.2).max().unwrap_or(1) + 4);
+        let chars = drawn
+            .into_iter()
+            .map(|(ch, gw, gh, pixels)| {
+                let (x0, y0) = ((w - gw) / 2, (h - gh) / 2);
+                let mut values = vec![0.0f32; w * h];
+                for y in 0..gh {
+                    for x in 0..gw {
+                        values[(y0 + y) * w + x0 + x] = pixels[y * gw + x];
+                    }
                 }
-                let (mut sum, mut sum2, mut dot) = (0f32, 0f32, 0f32);
-                for r in 0..t.height {
-                    for c in 0..t.width {
-                        let v = view.luma(x0 + c, y0 + r);
+                let mean = values.iter().sum::<f32>() / values.len() as f32;
+                values.iter_mut().for_each(|v| *v -= mean);
+                let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
+                HeaderChar { ch, values, norm }
+            })
+            .collect();
+        Self { chars, size: (w as i32, h as i32), last: Cell::new(None) }
+    }
+
+    /// Layout of the bar whose angle readout label is centred at `anchor_x` (frame coordinates,
+    /// `AimReading::anchor_x`).
+    pub fn layout(&self, view: &FrameView, client_origin: (i32, i32), anchor_x: i32) -> Option<BarLayout> {
+        if let Some((x, l)) = self.last.get()
+            && (x - anchor_x).abs() <= 1
+            && self.still_there(view, client_origin, &l)
+        {
+            return Some(l);
+        }
+        let layout = self.find(view, client_origin, anchor_x);
+        self.last.set(layout.map(|l| (anchor_x, l)));
+        layout
+    }
+
+    fn find(&self, view: &FrameView, client_origin: (i32, i32), anchor_x: i32) -> Option<BarLayout> {
+        let left = f64::from(anchor_x - client_origin.0) + LABEL_TO_CELLS;
+        let width = |cells: usize| (69 * cells) as f64 * UNIT - 4.0 * UNIT;
+        let centred = (2..=MAX_CELLS).find(|&n| (BAR_CENTRE_X - width(n) / 2.0 - left).abs() <= CENTRED_PX);
+        let (left, most) = match centred {
+            Some(n) => (BAR_CENTRE_X - (CELL_PITCH * (n as i32 - 1) + CELL_WIDTH) as f64 / 2.0, n),
+            // As many cells as fit the bar the tabs make.
+            None => (left, (1..=MAX_CELLS).rev().find(|&n| width(n) <= 2.0 * (BAR_CENTRE_X - left) + CENTRED_PX)?),
+        };
+        let at = |cells: usize, shell_slots: usize| BarLayout { cells, shell_slots, first_cell_x: client_origin.0 + left.round() as i32 };
+        let all = at(most, 0);
+        // The last cell with a key's letter, the utilities before it, then the last slot's number.
+        let headers: Vec<Option<Header>> = (0..most).map(|i| self.header(view, client_origin, all.cell_x(i))).collect();
+        let letter = |i: usize| headers[i].is_some_and(|h| h.is_letter());
+        let number = |i: usize| headers[i].is_some_and(|h| h.is_number(i + 1));
+        let cells = match centred {
+            Some(n) => n,
+            None => (0..most).rev().find(|&i| letter(i) || number(i))? + 1,
+        };
+        let shell_slots = (1..=cells).rev().find(|&n| !letter(n - 1))?;
+        let keys = headers[shell_slots..cells].iter().flatten();
+        let covered = keys.clone().any(|k| k.bright < KEY_BRIGHT);
+        // Without its number read, the last slot's header must not read as a key either: a key read
+        // weakly there is a key, and the slots end before it (washed-out numbers score under 0.45
+        // as any key).
+        let numberish = headers[shell_slots - 1].is_none_or(|h| h.ch.is_ascii_digit() || h.score < KEY_AT_BOUNDARY);
+        let sure = shell_slots < cells && numberish && keys.clone().all(|k| k.score >= SURE);
+        (!covered && (number(shell_slots - 1) || sure)).then(|| at(cells, shell_slots))
+    }
+
+    /// Whether the bar read last still shows: its last slot's number, and right of it a key's letter
+    /// when it has utilities. Another vehicle's bar of as many cells ends its slots elsewhere.
+    fn still_there(&self, view: &FrameView, client_origin: (i32, i32), l: &BarLayout) -> bool {
+        let header = |i: usize| self.header(view, client_origin, l.cell_x(i));
+        header(l.shell_slots - 1).is_some_and(|h| h.is_number(l.shell_slots)) && (l.shell_slots == l.cells || header(l.shell_slots).is_some_and(|h| h.is_letter() && h.bright >= KEY_BRIGHT))
+    }
+
+    /// The character in the header of the cell whose left edge is at `cell_x`: white on the dark
+    /// box, or dark on a lit one. `None` where nothing stands out.
+    fn header(&self, view: &FrameView, client_origin: (i32, i32), cell_x: i32) -> Option<Header> {
+        let (w, h) = self.size;
+        let (cx, cy) = (cell_x + CELL_WIDTH / 2, client_origin.1 + HEADER_TOP + HEADER_HEIGHT / 2);
+        let (x0, y0) = (cx - w / 2 - SEARCH.0, cy - h / 2 - SEARCH.1);
+        let (pw, ph) = (w + 2 * SEARCH.0, h + 2 * SEARCH.1);
+        if !view.covers(x0, y0, pw, ph) {
+            return None;
+        }
+        let mut luma = Vec::with_capacity((pw * ph) as usize);
+        let mut yellow = 0.0f32;
+        for y in y0..y0 + ph {
+            for x in x0..x0 + pw {
+                let p = view.px(x, y);
+                yellow += f32::from(p[0]) - f32::from(p[2]);
+                luma.push(0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]));
+            }
+        }
+        // Dark on amber when lit; a flash can turn the box as yellow with its text still white.
+        let may_be_dark = yellow / luma.len() as f32 >= LIT_YELLOW;
+        let n = (w * h) as f32;
+        let mut best = vec![f32::MIN; self.chars.len()];
+        for dy in 0..=2 * SEARCH.1 {
+            for dx in 0..=2 * SEARCH.0 {
+                let row = |r: i32| &luma[((dy + r) * pw + dx) as usize..][..w as usize];
+                let (mut sum, mut sum2) = (0.0f32, 0.0f32);
+                for r in 0..h {
+                    for &v in row(r) {
                         sum += v;
                         sum2 += v * v;
-                        dot += v * t.values[(r * t.width + c) as usize];
                     }
                 }
                 let var = sum2 - sum * sum / n;
-                if var > 0.0 && t.norm > 0.0 && dot / (var.sqrt() * t.norm) > best.0 {
-                    best = (dot / (var.sqrt() * t.norm), x0, y0);
+                if var < MIN_SPREAD * MIN_SPREAD * n {
+                    continue;
+                }
+                for (c, b) in self.chars.iter().zip(&mut best) {
+                    let dot: f32 = (0..h).map(|r| row(r).iter().zip(&c.values[(r * w) as usize..]).map(|(a, t)| a * t).sum::<f32>()).sum();
+                    let score = dot / (var.sqrt() * c.norm);
+                    *b = b.max(if may_be_dark { score.abs() } else { score });
                 }
             }
         }
-        // White letters, unlike the grey digits of the translucent slot headers ("3" of the 60 mm
-        // mortar is G-shaped enough, its brightest pixel 148): 13–14 such pixels in the V at 150 %,
-        // 125 % and 100 %.
-        let (score, x0, y0) = best;
-        // No place within the view (a read-back region that ends short of this cell).
-        if score <= 0.0 {
-            return 0.0;
+        let (i, &score) = best.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+        let next = self.chars.iter().zip(&best).filter(|(c, _)| c.ch != self.chars[i].ch).map(|(_, &s)| s).fold(f32::MIN, f32::max);
+        let bright = luma.iter().copied().fold(0.0, f32::max);
+        (score > f32::MIN).then(|| Header { ch: self.chars[i].ch, score, next, bright })
+    }
+
+    /// Development: each cell's header as read, for the bar whose label is at `anchor_x`.
+    pub fn headers(&self, view: &FrameView, client_origin: (i32, i32), anchor_x: i32) -> Vec<(char, f32, f32)> {
+        let left = anchor_x + LABEL_TO_CELLS.round() as i32;
+        (0..MAX_CELLS).map_while(|i| self.header(view, client_origin, left + CELL_PITCH * i as i32).map(|h| (h.ch, h.score, h.next))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game_font::{GameFont, Weight};
+
+    /// A client with a centred bar whose headers show `keys`, the `lit` one dark on amber.
+    fn bar(keys: &str, lit: Option<usize>) -> Vec<u8> {
+        let (w, h) = (2560usize, 1334usize);
+        let mut data = vec![30u8; w * h * 3];
+        let first = BAR_CENTRE_X as i32 - (CELL_PITCH * (keys.len() as i32 - 1) + CELL_WIDTH) / 2;
+        for (i, ch) in keys.chars().enumerate() {
+            let x0 = first + CELL_PITCH * i as i32;
+            let (ground, ink) = if lit == Some(i) { ([228.0, 176.0, 72.0], [20.0; 3]) } else { ([20.0; 3], [220.0; 3]) };
+            let glyph = GameFont::get().glyph(Weight::Regular, ch, 17, 0).expect("in the font");
+            let (gx, gy) = (x0 + (CELL_WIDTH - glyph.width as i32) / 2, HEADER_TOP + (HEADER_HEIGHT - glyph.height as i32) / 2);
+            for y in HEADER_TOP..HEADER_TOP + HEADER_HEIGHT {
+                for x in x0..x0 + CELL_WIDTH {
+                    let (u, v) = (x - gx, y - gy);
+                    let a = if u >= 0 && v >= 0 && u < glyph.width as i32 && v < glyph.height as i32 { glyph.ink[v as usize * glyph.width + u as usize] } else { 0.0 };
+                    for c in 0..3 {
+                        data[(y as usize * w + x as usize) * 3 + c] = (ground[c] * (1.0 - a) + ink[c] * a) as u8;
+                    }
+                }
+            }
         }
-        // On the source pixels: resampled to the reference geometry from 100 % the V's strokes
-        // peak at 165-223 and only 1-10 of its pixels stay above 170, from 13-14.
-        let bright = (0..t.height).flat_map(|r| (0..t.width).map(move |c| (c, r))).filter(|&(c, r)| view.peak_luma(x0 + c, y0 + r) >= HEADER_MIN_VALUE).count();
-        if bright < MIN_BRIGHT_PIXELS {
-            return 0.0;
+        data
+    }
+
+    /// The readout label's centre beside a centred bar of `cells`.
+    fn label(cells: usize) -> i32 {
+        (BAR_CENTRE_X - (69 * cells - 4) as f64 * UNIT / 2.0 - LABEL_TO_CELLS).round() as i32
+    }
+
+    fn read(reader: &BarReader, keys: &str, lit: Option<usize>) -> Option<(usize, usize)> {
+        let data = bar(keys, lit);
+        reader.layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), label(keys.len())).map(|l| (l.shell_slots, l.cells))
+    }
+
+    #[test]
+    fn any_set_of_slots_and_utilities_is_read() {
+        for (keys, slots) in [("1234V", 4), ("123GV", 3), ("123ZV", 3), ("1GV", 1), ("1V", 1), ("12", 2), ("12345GV", 5)] {
+            for lit in [None, Some(0), Some(slots - 1)] {
+                assert_eq!(read(&BarReader::new(), keys, lit), Some((slots, keys.len())), "{keys}, lit {lit:?}");
+            }
         }
-        score
+    }
+
+    #[test]
+    fn no_bar_is_read_under_the_scoreboard() {
+        let reader = BarReader::new();
+        let mut data = bar("123GV", Some(1));
+        assert!(reader.layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), label(5)).is_some());
+        data.iter_mut().for_each(|v| *v = (f32::from(*v) * 0.4) as u8);
+        assert_eq!(reader.layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), label(5)), None);
+    }
+
+    #[test]
+    fn a_flash_leaves_white_text_on_yellow() {
+        let mut data = bar("1V", None);
+        for p in data.chunks_mut(3) {
+            (p[0], p[1]) = (p[0].saturating_add(150), p[1].saturating_add(110));
+        }
+        assert_eq!(BarReader::new().layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), label(2)).map(|l| (l.shell_slots, l.cells)), Some((1, 2)));
+    }
+
+    #[test]
+    fn another_vehicles_bar_of_as_many_cells_is_read_anew() {
+        let reader = BarReader::new();
+        assert_eq!(read(&reader, "123GV", Some(1)), Some((3, 5)));
+        assert_eq!(read(&reader, "1234V", Some(3)), Some((4, 5)));
+        assert_eq!(read(&reader, "123GV", None), Some((3, 5)));
     }
 }

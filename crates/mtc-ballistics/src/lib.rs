@@ -9,10 +9,13 @@
 //! on freshly shot trajectories.
 //!
 //! Distances are in metres, heights relative to the gun, angles in degrees, times in seconds.
-//! Arithmetic follows the original operation by operation, `hypot` included (V8's: normalised by
-//! the largest value, Kahan-summed), so results match it to rounding.
+//! The integration is the original's step by step (the game's own is the same), so results match it
+//! to rounding.
 
 use serde::Deserialize;
+
+mod cluster;
+pub use cluster::{Footprint, Outlines, encloses, footprint, footprint_with_impact, scatter, scatter_with_impact};
 
 /// In-game gravity (m/s²), the default.
 const G: f64 = 9.81;
@@ -68,27 +71,9 @@ pub fn meters_to_studs(m: f64) -> f64 {
     m * (5.0 / 1.8)
 }
 
-/// `Math.hypot` as V8 computes it: values normalised by the largest, squares Kahan-summed.
-fn hypot(values: &[f64]) -> f64 {
-    if values.iter().any(|v| v.is_nan()) {
-        return if values.iter().any(|v| v.is_infinite()) { f64::INFINITY } else { f64::NAN };
-    }
-    let max = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    if max == f64::INFINITY {
-        return f64::INFINITY;
-    }
-    if max == 0.0 {
-        return 0.0;
-    }
-    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
-    for v in values {
-        let n = v.abs() / max;
-        let summand = n * n - compensation;
-        let preliminary = sum + summand;
-        compensation = (preliminary - sum) - summand;
-        sum = preliminary;
-    }
-    sum.sqrt() * max
+/// The speed of a velocity (the game's `Vector3.Magnitude`).
+fn magnitude(x: f64, y: f64, z: f64) -> f64 {
+    (x * x + y * y + z * z).sqrt()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,12 +99,12 @@ fn in_flight(f: &Flight, p: &Projectile) -> bool {
 fn step_frame(f: &mut Flight, p: &Projectile) {
     let gravity = p.gravity.unwrap_or(G);
     let drag = p.drag_constant.unwrap_or(0.0);
-    let speed = hypot(&[f.vx, f.vy, f.vz]);
+    let speed = magnitude(f.vx, f.vy, f.vz);
     let substeps = ((meters_to_studs(speed) * FRAME_STEP) / SUBSTEP_STUDS).max(1.0).round();
     let dt = FRAME_STEP / substeps;
     for _ in 0..substeps as u32 {
         f.vy -= gravity * dt;
-        let scale = (-drag * hypot(&[f.vx, f.vy, f.vz]) * dt).exp();
+        let scale = (-drag * magnitude(f.vx, f.vy, f.vz) * dt).exp();
         f.vx *= scale;
         f.vy *= scale;
         f.vz *= scale;
@@ -192,10 +177,13 @@ fn miss_on(t: &Trajectory, d: f64, h: f64) -> f64 {
     t.ys[low] + (t.ys[high] - t.ys[low]) * fraction - h
 }
 
-fn refine_arc(p: &Projectile, short: f64, long: f64, d: f64, h: f64) -> Option<Arc> {
+/// Bisects the elevation between `short` and `long` until the shot passes the target as seen from
+/// where it leaves at that elevation (`target`: its distance and height).
+fn refine_arc(p: &Projectile, short: f64, long: f64, target: &impl Fn(f64) -> (f64, f64)) -> Option<Arc> {
     let (mut short, mut long) = (short, long);
     for _ in 0..REFINE_ITERATIONS {
         let middle = (short + long) / 2.0;
+        let (d, h) = target(middle);
         if shoot(p, middle, d, h).0 < 0.0 {
             short = middle;
         } else {
@@ -203,6 +191,7 @@ fn refine_arc(p: &Projectile, short: f64, long: f64, d: f64, h: f64) -> Option<A
         }
     }
     let elevation = (short + long) / 2.0;
+    let (d, h) = target(elevation);
     let (miss, time_of_flight) = shoot(p, elevation, d, h);
     (miss.abs() < REFINE_TOLERANCE).then_some(Arc { elevation, time_of_flight })
 }
@@ -241,18 +230,29 @@ impl Ballistics {
     /// Low and high arcs to a target `d` m away at height `h` (relative to the gun); `None` where
     /// the projectile cannot reach it on that arc.
     pub fn arcs(&self, d: f64, h: f64) -> (Option<Arc>, Option<Arc>) {
+        self.arcs_from(&LaunchPoint::default(), d, h)
+    }
+
+    /// `arcs` to a target `d` m from the arrow and `h` above its ground, fired from `from`: the
+    /// muzzle moves with the elevation, so each elevation tried sees the target from where the
+    /// shell leaves at it.
+    pub fn arcs_from(&self, from: &LaunchPoint, d: f64, h: f64) -> (Option<Arc>, Option<Arc>) {
         if !(d > 0.0) {
             return (None, None);
         }
-        let misses: Vec<f64> = self.trajectories.iter().map(|t| miss_on(t, d, h)).collect();
+        let target = |e: f64| from.seen(e, d, h);
+        let misses: Vec<f64> = (MIN_ANGLE..).zip(&self.trajectories).map(|(e, t)| {
+            let (d, h) = target(f64::from(e));
+            miss_on(t, d, h)
+        }).collect();
         let (mut low, mut high) = (None, None);
         for i in 1..misses.len() {
             let elevation = f64::from(MIN_ANGLE + i as i32);
             if low.is_none() && misses[i - 1] < 0.0 && misses[i] >= 0.0 {
-                low = refine_arc(&self.projectile, elevation - 1.0, elevation, d, h);
+                low = refine_arc(&self.projectile, elevation - 1.0, elevation, &target);
             }
             if misses[i - 1] >= 0.0 && misses[i] < 0.0 {
-                high = refine_arc(&self.projectile, elevation, elevation - 1.0, d, h).or(high);
+                high = refine_arc(&self.projectile, elevation, elevation - 1.0, &target).or(high);
             }
         }
         (low, high)
@@ -289,9 +289,17 @@ impl Ballistics {
     /// about 45° and falls after, so the gun reaches every range between the two by some
     /// elevation. `None` when no elevation in the limits lands.
     pub fn band(&self, h: f64, min_e: f64, max_e: f64) -> Option<(f64, f64)> {
+        self.band_from(&LaunchPoint::default(), h, min_e, max_e)
+    }
+
+    /// `band` fired from `from`, ranges from the arrow, on ground `h` above its ground.
+    pub fn band_from(&self, from: &LaunchPoint, h: f64, min_e: f64, max_e: f64) -> Option<(f64, f64)> {
         let first = (min_e.ceil() as i32).max(MIN_ANGLE);
         let last = (max_e.floor() as i32).min(MAX_ANGLE);
-        let at = |e: i32| self.trajectories.get((e - MIN_ANGLE) as usize).and_then(|t| t.landing(h));
+        let at = |e: i32| {
+            let (ahead, up) = from.muzzle(f64::from(e));
+            self.trajectories.get((e - MIN_ANGLE) as usize).and_then(|t| t.landing(h - up)).map(|r| r + ahead)
+        };
         let longest = (first..=last).filter_map(at).fold(None, |m: Option<f64>, r| Some(m.map_or(r, |m| m.max(r))))?;
         let shortest = [at(first), at(last)].into_iter().flatten().fold(longest, f64::min);
         Some((shortest, longest))
@@ -425,44 +433,121 @@ pub fn trajectory(p: &Projectile, elevation: f64, max_x: f64, below: f64) -> Vec
     points
 }
 
-/// Where the shell leaves the gun, relative to the player's arrow on the map: `height_m` above the
-/// ground under the arrow and `ahead_m` in front of it along the line of fire. The functions above
-/// launch from the ground at the arrow, as the upstream calculator does (`LaunchPoint::default()`
-/// is that); measured shots land as if launched from here (on the debug map and Fulvia Gap: per
-/// gun 1.3–2.75 m up and 13.5–23 m ahead, residuals 1.1–3.8 m RMS). Distances in
-/// and out are from the arrow, heights relative to the ground under it.
+/// Path length (m) travelled by a projectile launched at `elevation` (degrees) until it reaches
+/// horizontal distance `d` (m) from launch, interpolated on the final frame as `shoot` does.
+/// `f64::NAN` if it stops before `d`.
+pub fn path_length_m(p: &Projectile, elevation: f64, d: f64) -> f64 {
+    if !d.is_finite() || d < 0.0 {
+        return f64::NAN;
+    }
+    if d == 0.0 {
+        return 0.0;
+    }
+    let mut f = launch(p.velocity, elevation);
+    let mut length = 0.0;
+    while in_flight(&f, p) {
+        let (x, y) = (f.x, f.y);
+        step_frame(&mut f, p);
+        let seg = (f.x - x).hypot(f.y - y);
+        if f.x >= d {
+            let fraction = (d - x) / (f.x - x);
+            return length + seg * fraction;
+        }
+        length += seg;
+    }
+    f64::NAN
+}
+
+/// Reach tests take the muzzle at this elevation (degrees): its few metres of travel only matter at
+/// the very limit of the range.
+const REACH_ELEVATION: f64 = 30.0;
+
+/// Where the shell leaves the gun, relative to the player's arrow on the map. The muzzle swings
+/// about the gun's trunnions on an arm, so it rises and draws back as the gun is laid higher, and
+/// sits `right_m` to the right of the line of fire; a point measured as one has no arm. The
+/// functions above launch from the ground at the arrow, as the upstream calculator does
+/// (`LaunchPoint::default()` is that). Distances in and out are from the arrow, heights relative to
+/// the ground under it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LaunchPoint {
+    /// The trunnions' (or the point's) height above the ground under the arrow, m.
     pub height_m: f64,
+    /// ...and distance ahead of the arrow along the line of fire, m.
     pub ahead_m: f64,
+    pub right_m: f64,
+    /// From the trunnions to the muzzle: the length (m) and its angle above the bore (degrees).
+    pub arm_m: f64,
+    pub arm_deg: f64,
 }
 
 impl LaunchPoint {
-    /// A target `d` m out at height `h` as the launch point sees it, for `Ballistics::arcs`,
-    /// `reaches` and `ReachTable::reaches`.
+    /// A point that does not move with the elevation.
+    pub const fn fixed(height_m: f64, ahead_m: f64) -> Self {
+        Self { height_m, ahead_m, right_m: 0.0, arm_m: 0.0, arm_deg: 0.0 }
+    }
+
+    /// The same gun for an arrow `forward` m along the bore and `right` m beside it from the
+    /// gunner's seat, which the point is relative to: the arrow marks the player's own seat.
+    pub fn from_seat(&self, forward: f64, right: f64) -> Self {
+        Self { ahead_m: self.ahead_m - forward, right_m: self.right_m - right, ..*self }
+    }
+
+    /// The muzzle laid at `elevation` (degrees): m ahead of the arrow and above its ground.
+    pub fn muzzle(&self, elevation: f64) -> (f64, f64) {
+        if self.arm_m == 0.0 {
+            return (self.ahead_m, self.height_m);
+        }
+        let (up, ahead) = (elevation + self.arm_deg).to_radians().sin_cos();
+        (self.ahead_m + self.arm_m * ahead, self.height_m + self.arm_m * up)
+    }
+
+    /// A target `d` m out at height `h` as the muzzle laid at `elevation` sees it.
+    pub fn seen(&self, elevation: f64, d: f64, h: f64) -> (f64, f64) {
+        let (ahead, up) = self.muzzle(elevation);
+        (d - ahead, h - up)
+    }
+
+    /// A target as the muzzle sees it, for `Ballistics::reaches` and `ReachTable::reaches`.
     pub fn target(&self, d: f64, h: f64) -> (f64, f64) {
-        (d - self.ahead_m, h - self.height_m)
+        self.seen(REACH_ELEVATION, d, h)
+    }
+
+    /// `Ballistics::arcs` to a target from the arrow.
+    pub fn arcs(&self, b: &Ballistics, d: f64, h: f64) -> (Option<Arc>, Option<Arc>) {
+        b.arcs_from(self, d, h)
+    }
+
+    /// The azimuth to lay on a target `d` m out along `bearing` (degrees), the shell leaving
+    /// `right_m` beside the arrow's line.
+    pub fn aim_azimuth(&self, bearing: f64, d: f64) -> f64 {
+        if d <= self.right_m.abs() {
+            return bearing;
+        }
+        (bearing - (self.right_m / d).asin().to_degrees()).rem_euclid(360.0)
     }
 
     /// `impact` from the launch point: `ground(x)` is the ground's height at `x` m from the arrow.
     pub fn impact(&self, p: &Projectile, elevation: f64, ground: impl Fn(f64) -> f64) -> Option<(f64, f64)> {
-        impact(p, elevation, |x| ground(x + self.ahead_m) - self.height_m).map(|(x, t)| (x + self.ahead_m, t))
+        let (ahead, up) = self.muzzle(elevation);
+        impact(p, elevation, |x| ground(x + ahead) - up).map(|(x, t)| (x + ahead, t))
     }
 
     /// `landing_range` from the launch point down to ground at height `h`.
     pub fn landing_range(&self, p: &Projectile, elevation: f64, h: f64) -> f64 {
-        landing_range(p, elevation, h - self.height_m) + self.ahead_m
+        let (ahead, up) = self.muzzle(elevation);
+        landing_range(p, elevation, h - up) + ahead
     }
 
     /// `trajectory` from the launch point, up to `max_x` m from the arrow or `below` m under the
     /// arrow's ground.
     pub fn trajectory(&self, p: &Projectile, elevation: f64, max_x: f64, below: f64) -> Vec<(f64, f64)> {
-        trajectory(p, elevation, max_x - self.ahead_m, below + self.height_m).into_iter().map(|(x, y)| (x + self.ahead_m, y + self.height_m)).collect()
+        let (ahead, up) = self.muzzle(elevation);
+        trajectory(p, elevation, max_x - ahead, below + up).into_iter().map(|(x, y)| (x + ahead, y + up)).collect()
     }
 
     /// `Ballistics::band` on ground at height `h`.
     pub fn band(&self, b: &Ballistics, h: f64, min_e: f64, max_e: f64) -> Option<(f64, f64)> {
-        b.band(h - self.height_m, min_e, max_e).map(|(near, far)| (near + self.ahead_m, far + self.ahead_m))
+        b.band_from(self, h, min_e, max_e)
     }
 }
 
@@ -487,32 +572,6 @@ pub fn map_size(grid_m: f64, grids: f64) -> f64 {
 pub fn blast_diameter(mass: f64, c: f64, b: f64, a: f64) -> f64 {
     let range = (1.0 / a) * ((mass / AIR_DENSITY).powf(1.0 / 3.0) / 0.1);
     range.min(500.0 * c) * b
-}
-
-/// Estimated blast diameter (studs) of a cluster shell's submunitions fired at `elevation` onto
-/// height `h`; NaN when they do not deploy before landing.
-pub fn submunition_blast_diameter(p: &Projectile, elevation: f64, h: f64) -> f64 {
-    let dispersion = p.submunition_angular_dispersion.unwrap_or(0.0);
-    let deploy = p.submunition_deploy_factor.unwrap_or(0.5);
-    let mut f = launch(p.velocity, elevation);
-    let deployment_time = ((f.vy * 2.0) / G) * deploy;
-    while f.time < deployment_time {
-        if !in_flight(&f, p) || has_landed(&f, h) {
-            return f64::NAN;
-        }
-        step_frame(&mut f, p);
-    }
-    let half_angle = (dispersion * std::f64::consts::PI) / 360.0;
-    f.vz = hypot(&[f.vx, f.vy]) * half_angle.sin();
-    f.vx *= half_angle.cos();
-    f.vy *= half_angle.cos();
-    while !has_landed(&f, h) {
-        if !in_flight(&f, p) {
-            return f64::NAN;
-        }
-        step_frame(&mut f, p);
-    }
-    2.0 * meters_to_studs(f.z)
 }
 
 #[cfg(test)]
@@ -629,7 +688,7 @@ mod tests {
         let p = Projectile { velocity: 350.0, gravity: Some(9.81), drag_constant: Some(9.652183153767759e-05), lifetime: Some(50.0), ..Projectile::default() };
         let at_arrow = LaunchPoint::default();
         assert_eq!(at_arrow.landing_range(&p, 2.5, 0.0), landing_range(&p, 2.5, 0.0));
-        let d30 = LaunchPoint { height_m: 1.3, ahead_m: 22.8 };
+        let d30 = LaunchPoint::fixed(1.3, 22.8);
         // On the debug map, Medium at 2.50 degrees landed 1061.4 m out (the model from the ground: 1014.8).
         let r = d30.landing_range(&p, 2.5, 0.0);
         assert!((r - 1061.4).abs() < 8.0, "{r}");
@@ -645,5 +704,56 @@ mod tests {
         assert!(x <= r && r - x < p.velocity / 60.0, "{x} {r}");
         let path = d30.trajectory(&p, 2.5, 500.0, 10.0);
         assert_eq!(path[0], (22.8, 1.3));
+    }
+
+    #[test]
+    fn path_length_grows_with_arc_height_and_detects_time_fuze_limit() {
+        // M107 Low Charge (171 m/s): at 2 000 m horizontal range both arcs land; the low arc stays
+        // well under 2 880 m path length while the high arc climbs past it.
+        let low_p = Projectile { velocity: 171.0, gravity: Some(9.81), drag_constant: Some(7.5e-5), lifetime: Some(45.0), ..Projectile::default() };
+        let low_b = Ballistics::new(low_p.clone());
+        let (low_2k, high_2k) = low_b.arcs(2000.0, 0.0);
+        let low_len = path_length_m(&low_p, low_2k.expect("low 2 km").elevation, 2000.0);
+        let high_len = path_length_m(&low_p, high_2k.expect("high 2 km").elevation, 2000.0);
+        assert!(low_len > 2000.0 && low_len < 2500.0, "low 2 km path length {low_len}");
+        assert!(high_len > 2880.0, "high 2 km path length {high_len}");
+
+        // M107 Medium Charge (342 m/s): at 2 900 m even the low arc exceeds 2 880 m path length.
+        let med_p = Projectile { velocity: 342.0, gravity: Some(9.81), drag_constant: Some(7.5e-5), lifetime: Some(45.0), ..Projectile::default() };
+        let med_b = Ballistics::new(med_p.clone());
+        let (low_2900, _) = med_b.arcs(2900.0, 0.0);
+        let long_len = path_length_m(&med_p, low_2900.expect("low 2.9 km").elevation, 2900.0);
+        assert!(long_len > 2880.0, "low 2.9 km path length {long_len}");
+    }
+
+    /// The muzzle of a swinging gun rises and draws back with the elevation; its arcs pass the
+    /// target as seen from where each leaves, the band's ends land where `landing_range` says, and
+    /// the azimuth is laid across the shell's side offset.
+    #[test]
+    fn a_swinging_muzzle_is_followed_by_the_arcs() {
+        let p = Projectile { velocity: 350.0, gravity: Some(9.81), drag_constant: Some(9.652183153767759e-05), lifetime: Some(50.0), ..Projectile::default() };
+        let b = Ballistics::new(p.clone());
+        let gun = LaunchPoint { height_m: 1.0, ahead_m: 0.2, right_m: 1.1, arm_m: 8.8, arm_deg: -0.5 };
+        let (level, raised) = (gun.muzzle(0.0), gun.muzzle(45.0));
+        assert!(raised.0 < level.0 - 2.0 && raised.1 > level.1 + 5.0, "{level:?} {raised:?}");
+        for d in [300.0, 1500.0, 4000.0] {
+            let (low, high) = gun.arcs(&b, d, 12.0);
+            for arc in [low, high].into_iter().flatten() {
+                let (x, y) = gun.seen(arc.elevation, d, 12.0);
+                assert!(shoot(&p, arc.elevation, x, y).0.abs() < REFINE_TOLERANCE, "{d} {arc:?}");
+                // The path from the arrow passes the target at its height.
+                let path = gun.trajectory(&p, arc.elevation, d + 50.0, 100.0);
+                let w = path.windows(2).find(|w| w[0].0 <= d && d <= w[1].0).expect("reaches the target");
+                let height = w[0].1 + (w[1].1 - w[0].1) * (d - w[0].0) / (w[1].0 - w[0].0);
+                assert!((height - 12.0).abs() < 2.0 * REFINE_TOLERANCE, "{d} {arc:?} {height}");
+            }
+        }
+        let (near, far) = gun.band(&b, 0.0, -5.0, 45.0).expect("lands");
+        let longest = (-5..=45).map(|e| gun.landing_range(&p, f64::from(e), 0.0)).fold(0.0, f64::max);
+        assert!((far - longest).abs() < 10.0 && near < far, "{near} {far} {longest}");
+        // A shell leaving to the right of the arrow is laid a little left of the bearing.
+        let laid = gun.aim_azimuth(90.0, 1000.0);
+        assert!((laid - (90.0 - (0.0011f64).asin().to_degrees())).abs() < 1e-9, "{laid}");
+        assert!((gun.aim_azimuth(0.01, 1000.0) - 359.947).abs() < 1e-2);
     }
 }

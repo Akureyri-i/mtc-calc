@@ -4,14 +4,14 @@
 //!     cargo run --release -p mtc-vision --example cue_read_cost <session> <frame stem>
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::UiLayout;
 use mtc_vision::map::CueReader;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let session = Session::open(&datasets_dir().join("raw").join(&args[0])).expect("session");
+    let session = Session::open(&raw_dir().join(&args[0])).expect("session");
     let meta = session.frames.iter().find(|m| m.file.ends_with(&format!("{}.png", args[1]))).expect("frame");
     let g = &meta.geometry;
     let reader = CueReader::with_layout(&UiLayout { width: g.client.width as u32, height: g.client.height as u32, dpi: g.dpi });

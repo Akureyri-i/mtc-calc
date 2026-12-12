@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use mtc_dataset::eval::{LabelledFrame, Tally, labelled_frames};
 use mtc_dataset::image::RgbImage;
 use mtc_dataset::labels::MapView as LabelView;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::{FrameView, PixelFormat};
 use mtc_vision::map::zoom::V1Registrar;
 use mtc_vision::map::{CueReader, MapIdentifier, MapReference, MapTransform, MapView, Objective};
@@ -106,7 +106,7 @@ fn views_and_maps_match_labels() {
 /// minimap shown) the hint row's place is a white hull varying under a luma level.
 #[test]
 fn a_flat_patch_under_the_ping_place_is_not_v1() {
-    let path = datasets_dir().join("raw/20261124-051627/frames/000524401.png");
+    let path = raw_dir().join("20261124-051627/frames/000524401.png");
     if !path.is_file() {
         eprintln!("skipped: the recordings are not on this machine");
         return;
@@ -127,7 +127,7 @@ fn unknown_map_is_never_identified() {
     let cues = CueReader::new();
     let mut tally = Tally::new("debug map (not in the database): no confident id");
     for id in ["20261117-125220", "20261117-135421"] {
-        let session = Session::open(datasets_dir().join("raw").join(id)).expect("session");
+        let session = Session::open(raw_dir().join(id)).expect("session");
         for meta in session.frames.iter().step_by(4) {
             let image = RgbImage::load_png(&session.frame_path(meta)).expect("frame");
             let view = FrameView::rgb(&image.data, image.width, image.height);
@@ -162,7 +162,7 @@ fn v1_registration_matches_labels() {
     }
     let mut tally = Tally::new("V1 registration: zoom exact, origin within 0.0005");
     for (session_id, frames) in labelled {
-        let session = Session::open(datasets_dir().join("raw").join(&session_id)).expect("session");
+        let session = Session::open(raw_dir().join(&session_id)).expect("session");
         let by_file: HashMap<&str, &LabelledFrame> = frames.iter().map(|f| (f.meta.file.as_str(), f)).collect();
         let mut registrars: HashMap<String, V1Registrar> = HashMap::new();
         let map_of_session = frames[0].label.map.as_ref().map(|m| m.id.clone()).expect("map label");
@@ -249,4 +249,59 @@ fn v1_registration_from_a_canvas_prior() {
     }
     plain.require(0.0);
     prior.require(plain.rate());
+}
+
+/// The registration of a view the input has followed (`register_tracked`): with the canvas a few px
+/// off it reads every labelled full-map frame, zoomed or not, as labelled; the check around a canvas
+/// that is wrong (whole cells, a notch or a pan missed, a reset missed) never confirms it.
+#[test]
+fn v1_registration_where_the_input_led() {
+    if !mtc_dataset::recordings_present() {
+        eprintln!("skipped: the recordings are not on this machine");
+        return;
+    }
+    let refs = references();
+    let mut right = Tally::new("V1 registration where the input led, 2 px off");
+    let mut check = Tally::new("V1 check there alone, zoomed 2x and more");
+    let mut wrong = Tally::new("V1 check of a wrong canvas, not confirmed");
+    let mut by_map: HashMap<String, V1Registrar> = HashMap::new();
+    for frame in labelled_frames().expect("dataset") {
+        let Some(truth) = frame.label.map.as_ref().filter(|m| m.view == LabelView::V1) else { continue };
+        let Some(zoom) = truth.zoom else { continue };
+        let Some(origin) = truth.origin.or((zoom < 1.1).then_some((0.0, 0.0))) else { continue };
+        let image = frame.image().expect("frame");
+        let view = FrameView::rgb(&image.data, image.width, image.height);
+        let o = frame.meta.geometry.client_in_frame();
+        let info = mtc_maps::by_id(&truth.id).expect("map");
+        let registrar = by_map.entry(truth.id.clone()).or_insert_with(|| V1Registrar::new(refs.iter().find(|r| r.id == truth.id).expect("reference"), info.grid_cell_m));
+        let at = MapTransform::zoomed(MapView::Full, (o.x, o.y), zoom, origin);
+        let moved = |dx: f64, dy: f64| MapTransform { origin: (origin.0 + dx / at.scale(), origin.1 + dy / at.scale()), ..at };
+        let same = |r: Option<mtc_vision::map::zoom::Registration>| {
+            r.is_some_and(|r| (r.transform.zoom - zoom).abs() < 1e-6 && (r.transform.origin.0 - origin.0).abs() <= ORIGIN_TOLERANCE && (r.transform.origin.1 - origin.1).abs() <= ORIGIN_TOLERANCE)
+        };
+        let cursor = frame.meta.cursor.map(|(x, y)| (f64::from(x) + 0.5, f64::from(y) + 0.5));
+        registrar.forget();
+        let zoomed = zoom > 1.1;
+        let prior = if zoomed { moved(2.0, -2.0) } else { at };
+        let r = right.time(|| registrar.register_tracked(&view, (o.x, o.y), cursor, prior));
+        right.check(&frame.id(), same(r), || format!("{:?}", r.map(|r| (r.method, r.transform.zoom, r.transform.origin))));
+        if zoom >= 1.95 {
+            let r = check.time(|| registrar.check_prior(&view, (o.x, o.y), &prior));
+            check.check(&frame.id(), same(r), || format!("{:?}", r.map(|r| (r.method, r.transform.zoom, r.transform.origin))));
+        }
+        let priors = if zoomed {
+            let cell = info.grid_cell_m.expect("measured") / info.size_m() * at.scale();
+            let notch = |d: f64| MapTransform { zoom: zoom + d, ..at };
+            vec![moved(cell, 0.0), moved(0.0, -cell), moved(-2.0 * cell, cell), moved(25.0, 0.0), moved(-40.0, 60.0), notch(0.2), notch(-0.2)]
+        } else {
+            [1.2, 2.0, 3.0, 5.0].into_iter().flat_map(|z| [0.0, 0.4, 1.0].map(|f| MapTransform { zoom: z, origin: (f * (1.0 - 1.0 / z), f * (1.0 - 1.0 / z)), ..at })).collect()
+        };
+        for p in priors.iter().filter(|p| p.zoom > 1.1) {
+            let r = wrong.time(|| registrar.check_prior(&view, (o.x, o.y), p));
+            wrong.check(&frame.id(), r.is_none() || same(r), || format!("canvas {:.1}x {:?} confirmed: {:?}", p.zoom, p.origin, r.map(|r| (r.method, r.score, r.transform.origin))));
+        }
+    }
+    right.require(1.0);
+    check.require(0.98);
+    wrong.require(1.0);
 }

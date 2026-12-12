@@ -10,7 +10,7 @@
 
 use serde::Deserialize;
 
-use crate::map::geometry::MapTransform;
+use crate::map::geometry::{MapTransform, MapView};
 use crate::map::raster::area_resample;
 use crate::view::FrameView;
 
@@ -32,15 +32,27 @@ const MIN_GLYPH_IOU: f32 = 0.6;
 /// none newly wrong).
 const MIN_GLYPH_IOU_ELSEWHERE: f32 = 0.45;
 const MIN_GLYPH_LEAD_ELSEWHERE: f32 = 0.05;
-/// Off the reference, the icon scales tried besides the one given, as multiples of it
-/// (`read_elsewhere`), and how close (px) two finds are to be one letter.
-const ELSEWHERE_SCALES: [f64; 3] = [0.92, 0.85, 0.75];
+/// Off the reference the icons follow their rule (`objective_icon_scale`), but the letters in them
+/// come smaller by up to an eighth (best fits on 9 configurations 0.88-1.04 times the icons'
+/// scale, most 0.94-1.0): the letters are tried at these multiples of it (`read_elsewhere`), and
+/// two finds this close (px) are one letter.
+const LETTER_FACTORS: [f64; 3] = [1.0, 0.94, 0.88];
 const SAME_LETTER_PX: f64 = 3.0;
 /// A sighting matches a table entry of the same letter within this distance (map units; 4 px on
 /// V3, 11 px on unzoomed V1).
 pub const LAYOUT_MATCH: f64 = 0.012;
 /// A layout decides only with at least this many matching letters and no contradicting one.
 pub const LAYOUT_MIN_MATCHES: usize = 2;
+
+/// The objective icons' size on a view of `placement`'s configuration mapped to the reference
+/// container, against the reference's (`UiLayout::objective_icon_px`): they follow their own rule,
+/// not the view's group as markers and arrows do (`Placement::map_icon_scale`).
+pub fn objective_icon_scale(placement: &crate::layout::Placement, view: MapView) -> f64 {
+    if placement.is_reference() {
+        return 1.0;
+    }
+    placement.layout.objective_icon_px() / crate::layout::UiLayout::REFERENCE.objective_icon_px() / placement.map_similarity(view).s
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObjectiveSighting {
@@ -112,17 +124,14 @@ impl ObjectiveReader {
             .collect()
     }
 
-    /// As `read_at` on a view of another display configuration mapped to the reference container:
-    /// a letter taken from `MIN_GLYPH_IOU_ELSEWHERE` when it leads the next template by
-    /// `MIN_GLYPH_LEAD_ELSEWHERE`. The icons are tried at `icon_scale` and `ELSEWHERE_SCALES`
-    /// times it, each letter at the size it overlaps its template best: on the minimap the icons
-    /// follow the display scaling up to the minimap's own size, not the minimap, so after mapping
-    /// they come at 0.75–1 times the minimap's scale (best fits measured per configuration: 0.75
-    /// at 2560x1369 100 %, 0.79–0.83 at 1920x1240–1334 100 %, about 0.91 at 1920x720–1200 100 %,
-    /// 0.91–0.95 at 125 %, 0.99 from 150 % up).
+    /// As `read_at` on a view of another display configuration mapped to the reference container,
+    /// the icons at `icon_scale` (`objective_icon_scale`): a letter taken from
+    /// `MIN_GLYPH_IOU_ELSEWHERE` when it leads the next template by `MIN_GLYPH_LEAD_ELSEWHERE`.
+    /// The letters are tried at `LETTER_FACTORS` times the icons' scale, each at the size it
+    /// overlaps its template best.
     pub fn read_elsewhere(&self, view: &FrameView, t: &MapTransform, icon_scale: f64) -> Vec<ObjectiveSighting> {
         let mut best: Vec<LetterScores> = Vec::new();
-        for k in std::iter::once(1.0).chain(ELSEWHERE_SCALES).map(|f| f * icon_scale) {
+        for k in LETTER_FACTORS.map(|f| f * icon_scale) {
             for s in self.scored_at(view, t, k) {
                 match best.iter_mut().find(|b| (b.frame.0 - s.frame.0).hypot(b.frame.1 - s.frame.1) <= SAME_LETTER_PX) {
                     Some(b) if s.best.1 > b.best.1 => *b = s,
@@ -212,7 +221,7 @@ impl ObjectiveReader {
                 }
             }
         }
-        if (ring.len() as f64) < RING_MIN_PIXELS as f64 * k * k {
+        if ring.is_empty() || (ring.len() as f64) < RING_MIN_PIXELS as f64 * k * k {
             return false;
         }
         let median = |c: usize| {

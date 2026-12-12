@@ -7,13 +7,13 @@
 //! Output: `session file among T ms, under T ms; icons=[L(x,y)…] among=[(x,y) a.. arms..] under=[L:(x,y) arms..]`
 use std::io::BufRead;
 
-use mtc_dataset::{Session, datasets_dir, image::RgbImage};
+use mtc_dataset::{Session, raw_dir, image::RgbImage};
 use mtc_vision::FrameView;
 use mtc_vision::map::impacts::{read_impact_under, read_impacts_among};
 use mtc_vision::map::{MapTransform, MapView};
 
 fn main() {
-    let raw = datasets_dir().join("raw");
+    let raw = raw_dir();
     let mut open: Option<(String, Session)> = None;
     for line in std::io::stdin().lock().lines() {
         let line = line.expect("stdin");

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mtc_overlay::{FlightCard, FlightShell, FlightState, FlightTopView, FlightView, Landing, ObstacleKind, ProfileObstacle};
+use mtc_overlay::{CardScene, FlightCard, FlightShell, FlightState, FlightTopView, FlightView, Landing, ObstacleKind, PathMeets, ProfileObstacle, Scenery, ThingName, Zone};
 use mtc_vision::layout::Placement;
 use mtc_vision::map::{MapTransform, MapView};
 
@@ -33,12 +33,17 @@ const KEEP_GROUP: Duration = Duration::from_secs(6);
 const TOP_SIDE: usize = 256;
 const TOP_REACH_SHARE: f64 = 1.3;
 const TOP_PLAIN_M: f64 = 50.0;
-/// A cluster shell's view from above reaches this many times its bomblets' lateral half-width.
-const TOP_CLUSTER_SHARE: f64 = 2.0;
+/// A cluster shell's view from above reaches past its footprint by this share.
+const TOP_FOOTPRINT_MARGIN: f64 = 1.1;
 const TOP_WIDEST: f64 = 4.0;
 /// A shot known only within a window longer than this (ms) is not drawn in flight: only when it
 /// may land is told.
 const WINDOW_DRAWN_MAX_MS: f64 = 2_000.0;
+/// A shot fired within this many degrees of the selected target's line, coming down this much (m,
+/// or this share of the distance) short of it, was stopped on the way.
+const SAME_LINE_DEG: f64 = 3.0;
+const SHORT_OF_M: f64 = 30.0;
+const SHORT_OF_SHARE: f64 = 0.05;
 
 struct Entry {
     n: u32,
@@ -67,6 +72,10 @@ struct Card {
     /// Gone from the panel; kept while it is the last group, to come back if the group goes on.
     hidden: bool,
     top: Option<FlightTopView>,
+    /// On a map of our own data: it stops short of what it was fired at, and whether it comes down
+    /// under water.
+    blocked: bool,
+    under_water: bool,
 }
 
 impl Card {
@@ -74,14 +83,16 @@ impl Card {
         if self.shells.len() > 1 { KEEP_GROUP } else { KEEP }
     }
 
-    /// The view from above's reach each way (m): the blast's (a cluster shell's bomblets' lateral
-    /// reach), widened in steps to take in the Xs.
+    /// The view from above's reach each way (m): the blast's (a cluster shell's footprint),
+    /// widened in steps to take in the Xs.
     fn view_m(&self) -> f64 {
-        let base = match self.path.blast {
-            // A cluster shell's rails halfway out.
-            Some((kill, half)) if kill <= 0.0 => (half * TOP_CLUSTER_SHARE).max(TOP_PLAIN_M),
-            Some((_, reach)) => (reach * TOP_REACH_SHARE).max(10.0),
-            None => TOP_PLAIN_M,
+        let base = match (&self.path.footprint, self.path.blast) {
+            (Some(f), _) => {
+                let reach = from_landing(f, self.path.distance_m, self.azimuth).outer.iter().flatten().map(|&(e, s)| e.abs().max(s.abs())).fold(0.0, f32::max);
+                (f64::from(reach) * TOP_FOOTPRINT_MARGIN).max(TOP_PLAIN_M)
+            }
+            (None, Some((_, reach))) => (reach * TOP_REACH_SHARE).max(10.0),
+            (None, None) => TOP_PLAIN_M,
         };
         let far = self
             .shells
@@ -106,12 +117,16 @@ pub struct FlightBoard {
     last_n: u32,
     map: Option<String>,
     sent: Option<FlightState>,
+    sent_lang: Option<mtc_overlay::lang::Language>,
     /// Views from above made so far (their ids).
     tops: u64,
     /// What the cards show beside the profile (the setting), and the game's map picture of the
     /// current map for `FlightView::Map` (loaded when first wanted).
     view: FlightView,
-    picture: Option<(String, Option<Arc<mtc_maps::RgbaImage>>)>,
+    picture: Option<(String, Arc<mtc_maps::RgbaImage>)>,
+    /// The profiles over our own map data draw only what is in a shot's way, not what it passes
+    /// by (the setting).
+    bare: bool,
 }
 
 impl FlightBoard {
@@ -128,6 +143,10 @@ impl FlightBoard {
         }
     }
 
+    pub fn set_scenery(&mut self, on: bool) {
+        self.bare = !on;
+    }
+
     /// The shot log at `now_ms` (the frames' clock), `now` being that moment.
     pub fn update(&mut self, log: &ShotLog, fire: &FireControl, now_ms: u64, now: Instant) {
         let map = fire.map().map(|m| m.id.clone());
@@ -141,7 +160,7 @@ impl FlightBoard {
         for shot in log.shots().iter().filter(|s| s.n > since) {
             self.last_n = shot.n;
             let (Some(gun), Some(reading), Some(predicted)) = (shot.gun, shot.reading, shot.predicted) else { continue };
-            let Some(path) = fire.flight_path(gun.map, reading, &predicted) else { continue };
+            let Some(path) = fire.flight_path(gun.map, reading, &predicted, crate::fire::crew_seat(shot.gun_seat), Some(gun.mounted)) else { continue };
             // A shot known only within a long window (a pod's round fired with the full map open)
             // flies from the window's start and lands somewhere in it; others from their middle.
             let window_ms = shot.dark_ms.saturating_sub(shot.lit_ms) as f64;
@@ -159,7 +178,15 @@ impl FlightBoard {
                     card.hidden = false;
                 }
                 None => {
-                    log::info!("Flight panel: card for shot {} ({:.0} m, {:.1} s, {} path points, {} obstacles{})", shot.n, predicted.distance_m, predicted.time_s, path.path.len(), path.obstacles.len(), if path.water.is_empty() { "" } else { ", water" });
+                    let ours = path.scene.as_ref().map_or_else(String::new, |(_, meets)| {
+                        let stop = meets.stop.map_or_else(String::new, |s| format!("stops on {:?} at {:.0} m, ", s.name, s.x_m));
+                        format!(", our data: {stop}may hit {}", meets.may.len())
+                    });
+                    log::info!("Flight panel: card for shot {} ({:.0} m, {:.1} s, {} path points, {} obstacles{}{ours})", shot.n, predicted.distance_m, predicted.time_s, path.path.len(), path.obstacles.len(), if path.water.is_empty() { "" } else { ", water" });
+                    let (blocked, under_water) = path.scene.as_ref().map_or((false, false), |(scenery, meets)| {
+                        let target = fire.selected().map(|(_, s)| (s.distance_m, s.azimuth));
+                        (blocked(&path, meets, reading.1, target), under_water(scenery, &path))
+                    });
                     self.cards.retain(|c| !c.hidden);
                     let mut card = Card {
                         weapon: shot.weapon.clone(),
@@ -172,6 +199,8 @@ impl FlightBoard {
                         done_at: None,
                         hidden: false,
                         top: None,
+                        blocked,
+                        under_water,
                     };
                     card.top = self.top_view(fire, card.map, card.view_m());
                     self.cards.push(card);
@@ -237,10 +266,10 @@ impl FlightBoard {
             FlightView::Map => {
                 let map = fire.map()?;
                 if self.picture.as_ref().is_none_or(|(id, _)| *id != map.id) {
-                    let picture = mtc_maps::load_reference(map).map_err(|e| log::warn!("Flight panel: map picture of {} not read ({e})", map.id)).ok().map(Arc::new);
-                    self.picture = Some((map.id.clone(), picture));
+                    let loaded = mtc_maps::load_reference(map).map_err(|e| log::warn!("Flight panel: map picture of {} not read ({e})", map.id)).ok().map(Arc::new)?;
+                    self.picture = Some((map.id.clone(), loaded));
                 }
-                let picture = self.picture.as_ref().and_then(|(_, p)| p.clone())?;
+                let picture = self.picture.as_ref().map(|(_, p)| p.clone())?;
                 picture_view(&picture, centre, view_m, map.size_m(), TOP_SIDE)
             }
         };
@@ -252,7 +281,7 @@ impl FlightBoard {
     /// The panel under the minimap of the layout `placement` (screen offset `offset`), its cards
     /// folded or not; `None` without cards.
     pub fn state(&self, placement: &Placement, offset: (i32, i32), folded: bool) -> Option<FlightState> {
-        let cards: Vec<FlightCard> = self.cards.iter().filter(|c| !c.hidden).map(card_view).collect();
+        let cards: Vec<FlightCard> = self.cards.iter().filter(|c| !c.hidden).map(|c| card_view(c, !self.bare)).collect();
         if cards.is_empty() {
             return None;
         }
@@ -268,12 +297,14 @@ impl FlightBoard {
         })
     }
 
-    /// `state` when it differs from what was last sent (`Some(None)`: hide it).
+    /// `state` when it differs from what was last sent or the display language changed (`Some(None)`: hide it).
     pub fn changed(&mut self, state: Option<FlightState>) -> Option<Option<FlightState>> {
-        if state == self.sent {
+        let lang = mtc_overlay::lang::language();
+        if state == self.sent && self.sent_lang == Some(lang) {
             return None;
         }
         self.sent.clone_from(&state);
+        self.sent_lang = Some(lang);
         Some(state)
     }
 }
@@ -308,6 +339,13 @@ fn picture_view(picture: &mtc_maps::RgbaImage, centre: (f64, f64), view_m: f64, 
     out
 }
 
+/// A footprint (from the gun) as the view from above has it: metres east and south of the predicted
+/// landing `distance_m` out along the line of fire `azimuth`.
+fn from_landing(footprint: &mtc_ballistics::Footprint, distance_m: f64, azimuth: f64) -> Zone {
+    let (sin, cos) = azimuth.to_radians().sin_cos();
+    crate::fire::zone(footprint, |along, right| (((along - distance_m) * sin + right * cos) as f32, (-(along - distance_m) * cos + right * sin) as f32))
+}
+
 /// `at` (normalised map coordinates) from `from` along the line of fire `azimuth` (beyond positive)
 /// and across it (right positive), m.
 fn offset(from: (f64, f64), azimuth: f64, at: (f64, f64), size_m: f64) -> (f64, f64) {
@@ -331,7 +369,26 @@ fn landing(shot: &Shot, size_m: f64) -> Option<Landing> {
     Some(Landing::Seen { along_m: miss.along_m as f32, across_m: miss.across_m as f32, m_per_px: (size_m / impact.scale) as f32, far: shot.impact.is_none() })
 }
 
-fn card_view(c: &Card) -> FlightCard {
+/// A shot over our own map data stops short of what it was fired at: on something standing in
+/// the way, on ground it meets while still climbing, or well before the selected target on its
+/// line.
+fn blocked(path: &FlightPath, meets: &PathMeets, azimuth: f64, target: Option<(f64, f64)>) -> bool {
+    let Some(stop) = meets.stop else { return false };
+    let n = path.path.len();
+    let climbing = n >= 4 && path.path[n - 1].1 > path.path[n - 4].1;
+    let short = target.is_some_and(|(distance, towards)| {
+        let off = (azimuth - towards + 540.0) % 360.0 - 180.0;
+        off.abs() < SAME_LINE_DEG && f64::from(stop.x_m) < distance - SHORT_OF_M.max(SHORT_OF_SHARE * distance)
+    });
+    stop.name != ThingName::Ground || climbing || short
+}
+
+fn under_water(scenery: &Scenery, path: &FlightPath) -> bool {
+    let (x, y) = (path.distance_m as f32, path.landing_m as f32);
+    scenery.water.iter().any(|&(from, to, surface)| x >= from - 1.0 && x <= to + 1.0 && y < surface - 0.3)
+}
+
+fn card_view(c: &Card, scenery: bool) -> FlightCard {
     let pair = |(x, h): (f64, f64)| (x as f32, h as f32);
     FlightCard {
         distance_m: c.path.distance_m as f32,
@@ -359,8 +416,11 @@ fn card_view(c: &Card) -> FlightCard {
         path: c.path.path.iter().copied().map(pair).collect(),
         salvo: c.path.salvo,
         blast: c.path.blast.map(|(kill, reach)| (kill as f32, reach as f32)),
+        zone: c.path.footprint.as_ref().map(|f| Arc::new(from_landing(f, c.path.distance_m, c.azimuth))),
+        no_disperse: c.path.no_disperse,
         azimuth: c.azimuth as f32,
         top: c.top.clone(),
+        scene: c.path.scene.as_ref().map(|(line, meets)| CardScene { scenery: line.clone(), meets: meets.clone(), blocked: c.blocked, under_water: c.under_water, quiet: scenery }),
         shells: c.shells.iter().map(|e| FlightShell { fired_at: e.fired_at, time_s: e.time_s, landed: e.landed, offset_m: (e.offset_m.0 as f32, e.offset_m.1 as f32), window_s: e.window_s }).collect(),
     }
 }

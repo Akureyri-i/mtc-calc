@@ -450,7 +450,7 @@ mod tests {
     /// are found where they are.
     #[test]
     fn drag_sample_finds_the_diamond_and_the_dot() {
-        let path = mtc_dataset::datasets_dir().join("raw/20261117-160854/frames/000168962.png");
+        let path = mtc_dataset::raw_dir().join("20261117-160854/frames/000168962.png");
         let Ok(image) = mtc_dataset::image::RgbImage::load_png(&path) else { return };
         let (cx, cy) = (1097, 939);
         let side = 2 * DRAG_HALF;

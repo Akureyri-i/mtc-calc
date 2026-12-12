@@ -1,17 +1,17 @@
 //! Map configuration, reference images and heightmaps.
 //!
 //! `data/maps.json` is generated from the upstream calculator's `maps.ts`
-//! and embedded at build time. Reference images and heightmaps live in a local cache laid out like
-//! the official map service (`<cache>/<slug>/user.png`, `heightmap.png`); `download` fills it from
-//! the service.
+//! and embedded at build time. What the calculator knows of a map lives in a local cache, one folder
+//! a map. Maps we publish data for have their own clean map picture (`PICTURE_FILE`) and
+//! their ground and obstacles (`WORLD_FILE`, `world`), downloaded in blocks (`published`). The others
+//! have the official map service's reference image and heightmap (`REFERENCE_FILE`,
+//! `HEIGHTMAP_FILE`; `download`) and the layers made from them (`fetch_terrain`).
 //!
-//! Heights are sampled like the upstream calculator: the heightmap's red channel at the rounded
+//! A heightmap's heights are sampled like the upstream calculator: the heightmap's red channel at the rounded
 //! pixel of the full-resolution file (x and y scaled separately; some heightmaps are not square),
-//! 0–255 mapped linearly onto the map's range in studs. Averaging the largest files down 2×2 was
-//! tried and dropped: over 200k random points it is off by up to 5–47 m at walls and cliffs.
-//! The first load decodes the PNG row by row into a raw
-//! copy beside it (`heightmap.r8`, one byte a pixel: 64 MB for Fulvia Gap's 7993²), which is then
-//! mapped into memory: only the pages holding sampled points take memory.
+//! 0–255 mapped linearly onto the map's range in studs. The first load decodes the PNG row by row
+//! into a raw copy beside it (`heightmap.r8`, one byte a pixel: 64 MB for Fulvia Gap's 7993²),
+//! which is then mapped into memory: only the pages holding sampled points take memory.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,8 +21,16 @@ use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
 
+pub mod above;
+pub mod hits;
+pub mod line;
 mod net;
-pub use net::{DownloadSummary, Kind, download_summary, note_missing, system_proxy};
+mod published;
+pub mod world;
+pub use net::{DownloadSummary, Kind, Progress, download_summary, note_missing, progress, system_proxy};
+pub use above::{Above, TreeAbove};
+pub use published::Published;
+pub use world::{WORLD_FILE, World, fetch_world, load_world};
 
 use serde::Deserialize;
 
@@ -80,9 +88,8 @@ pub fn by_id(id: &str) -> Option<&'static MapInfo> {
 }
 
 /// The debug map (a private server's console switches to it): flat, no reference picture or
-/// heightmap on the map service (`debug/user.png` and `heightmap.png` answer 403). Its side was
-/// measured from the distance signs: the arrow moved 0.20885 map widths from the 1000 m sign to
-/// the 2000 m sign, 4788 m (ten test shots fit a range scale of 1.0005 with it).
+/// heightmap on the map service (`debug/user.png` and `heightmap.png` answer 403). Its square is
+/// 13 289 studs across (4 784.04 m).
 pub fn debug_map() -> &'static MapInfo {
     static DEBUG: OnceLock<MapInfo> = OnceLock::new();
     DEBUG.get_or_init(|| MapInfo {
@@ -90,11 +97,17 @@ pub fn debug_map() -> &'static MapInfo {
         key: "Debug".to_owned(),
         slug: "debug".to_owned(),
         name: "Debug map".to_owned(),
-        size_studs: 4788.0 / METRES_PER_STUD,
+        size_studs: 13_289.0,
         heightmap: None,
         in_rotation: false,
         grid_cell_m: None,
     })
+}
+
+/// The map service has the map's picture (and its heightmap, where `MapInfo::heightmap` says so);
+/// what is known of the debug map can only be what we publish.
+fn on_map_service(map: &MapInfo) -> bool {
+    by_id(&map.id).is_some()
 }
 
 /// A map by id, the debug map included ("debug").
@@ -139,8 +152,17 @@ pub fn cache_dir() -> PathBuf {
     PathBuf::from(base).join("MTC Calculator").join("maps")
 }
 
+/// The map's picture in the cache: the published clean picture when present, else the map service's.
 pub fn reference_path(map: &MapInfo) -> PathBuf {
-    cache_dir().join(&map.slug).join(REFERENCE_FILE)
+    let folder = cache_dir().join(&map.slug);
+    let own = folder.join(PICTURE_FILE);
+    if own.is_file() { own } else { folder.join(REFERENCE_FILE) }
+}
+
+/// The map's picture in the cache is the published clean picture (`PICTURE_FILE`): without the grid
+/// lines and letters the map service draws on its pictures, aligned with the in-game map view.
+pub fn has_game_picture(map: &MapInfo) -> bool {
+    cache_dir().join(&map.slug).join(PICTURE_FILE).is_file()
 }
 
 /// The map's identification thumbnail as the HUD saves it (made from the reference, next to it).
@@ -161,6 +183,8 @@ pub fn heightmap_path(map: &MapInfo) -> PathBuf {
 /// The official map service (the upstream calculator's image host) and its file names.
 const MAP_SERVICE: &str = "https://maps.artillery-calculator.com";
 pub const REFERENCE_FILE: &str = "user.png";
+/// Clean map picture on the map's square, transparent around it, as published on our data host.
+pub const PICTURE_FILE: &str = "picture.png";
 pub const HEIGHTMAP_FILE: &str = "heightmap.png";
 /// The heightmap's red channel, made from `HEIGHTMAP_FILE` on first load: `RAW_MAGIC`, width and
 /// height (u32, little-endian), padded to `RAW_HEADER`, then `TILE` x `TILE` tiles row by row, each
@@ -208,6 +232,15 @@ fn tiled_len(width: usize, height: usize) -> usize {
     RAW_HEADER + width.div_ceil(TILE) * height.div_ceil(TILE) * TILE_BYTES
 }
 
+/// Unique sibling path for atomic file writes so concurrent threads or processes never collide.
+pub(crate) fn part_path(path: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{n}.part", std::process::id()));
+    path.with_file_name(name)
+}
+
 /// Downloads `file` (`REFERENCE_FILE`, `HEIGHTMAP_FILE`) of `map` from the map service into the
 /// cache. The cached copy is replaced only once a whole file arrived. An urgent
 /// download (the map on screen) runs at once; one in the background starts while none runs.
@@ -223,7 +256,7 @@ pub fn download_as(map: &MapInfo, file: &str, urgent: bool) -> io::Result<PathBu
     net::note_file(kind, result.is_ok());
     let bytes = result?;
     std::fs::create_dir_all(path.parent().expect("cache folder"))?;
-    let partial = path.with_extension("part");
+    let partial = part_path(&path);
     std::fs::write(&partial, &bytes)?;
     std::fs::rename(&partial, &path)?;
     Ok(path)
@@ -277,12 +310,7 @@ impl Heightmap {
     /// system's file cache, so reading them again is a soft fault; the working set keeps only the
     /// tiles of the lines read since.
     pub fn release_pages(&self) {
-        #[cfg(windows)]
-        // Safety: the range is this mapping; unlocking pages that are not locked only takes them
-        // out of the working set (documented for `VirtualUnlock`), it fails with ERROR_NOT_LOCKED.
-        unsafe {
-            let _ = windows::Win32::System::Memory::VirtualUnlock(self.raw.as_ptr().cast(), self.raw.len());
-        }
+        release_pages(&self.raw);
     }
 
     /// The raw level (0-255) at normalised map position (`u`, `v`): a kinds layer's kind.
@@ -301,6 +329,15 @@ impl Heightmap {
     /// One step of the heightmap's 256 levels, in metres: how far off a height read from it can be.
     pub fn step_m(&self) -> f64 {
         (self.range.max - self.range.min) / 255.0 * METRES_PER_STUD
+    }
+}
+
+fn release_pages(raw: &Mmap) {
+    #[cfg(windows)]
+    // Safety: the range is this mapping; unlocking pages that are not locked only takes them out of
+    // the working set (documented for `VirtualUnlock`), it fails with ERROR_NOT_LOCKED.
+    unsafe {
+        let _ = windows::Win32::System::Memory::VirtualUnlock(raw.as_ptr().cast(), raw.len());
     }
 }
 
@@ -466,7 +503,7 @@ fn download_terrain_manifest(service: &str, path: &Path) -> io::Result<TerrainMa
     let bytes = net::fetch(&format!("{service}/manifest.json"), 1 << 20)?;
     let manifest = serde_json::from_slice::<TerrainManifest>(&bytes).map_err(io::Error::other)?;
     std::fs::create_dir_all(path.parent().expect("cache folder"))?;
-    let partial = path.with_extension("part");
+    let partial = part_path(path);
     std::fs::write(&partial, &bytes)?;
     std::fs::rename(&partial, path)?;
     Ok(manifest)
@@ -479,7 +516,7 @@ fn download_terrain(url: &str, sha256: &str, png: &Path) -> io::Result<()> {
     if sha256_hex(&bytes) != sha256 {
         return Err(io::Error::other(format!("{url}: not the published file")));
     }
-    let partial = png.with_extension("part");
+    let partial = part_path(png);
     std::fs::write(&partial, &bytes)?;
     std::fs::rename(&partial, png)
 }
@@ -532,6 +569,9 @@ fn open_raw(raw: &Path, png: &Path) -> io::Result<Option<(File, u32, u32)>> {
     }
     let word = |k: usize| u32::from_le_bytes([header[k], header[k + 1], header[k + 2], header[k + 3]]);
     let (width, height) = (word(4), word(8));
+    if width == 0 || height == 0 || width > MAX_HEIGHTMAP_SIDE || height > MAX_HEIGHTMAP_SIDE {
+        return Ok(None);
+    }
     Ok((meta.len() == tiled_len(width as usize, height as usize) as u64).then_some((file, width, height)))
 }
 
@@ -543,8 +583,11 @@ const MAX_HEIGHTMAP_SIDE: u32 = 32_768;
 /// the largest published is 4096 px.
 const MAX_PICTURE_SIDE: u32 = 8_192;
 
-/// Refuses a PNG whose header claims a side over `max` pixels.
+/// Refuses a PNG whose header claims a side over `max` pixels or zero.
 fn check_size(width: u32, height: u32, max: u32) -> io::Result<()> {
+    if width == 0 || height == 0 {
+        return Err(io::Error::other(format!("image has zero size: {width} x {height} px")));
+    }
     if width > max || height > max {
         return Err(io::Error::other(format!("image too large: {width} x {height} px (at most {max} a side)")));
     }
@@ -559,7 +602,7 @@ fn write_raw(png: &Path, raw: &Path) -> io::Result<(File, u32, u32)> {
     let (width, height) = (reader.info().width, reader.info().height);
     check_size(width, height, MAX_HEIGHTMAP_SIDE)?;
     let channels = reader.output_color_type().0.samples();
-    let part = raw.with_extension(format!("{}.part", std::process::id()));
+    let part = part_path(raw);
     let mut out = BufWriter::new(File::create(&part)?);
     let mut header = [0u8; RAW_HEADER];
     header[..4].copy_from_slice(RAW_MAGIC);
@@ -615,16 +658,41 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
-/// The reference image of `map` in the cache, downloaded from the map service first when the cache
-/// lacks it (urgent for the map on screen, `download_as`). `Ok(true)` when it was downloaded now.
+/// Makes the cache hold the map's picture: the one we publish, where we do, else the map service's
+/// (urgent for the map on screen, `download_as`). `Ok(true)` when it was downloaded now. While ours
+/// cannot be had the service's stands in.
 pub fn ensure_reference(map: &MapInfo, urgent: bool) -> io::Result<bool> {
+    let own = cache_dir().join(&map.slug).join(PICTURE_FILE);
+    match published::fetch(&map.slug, PICTURE_FILE, Kind::Picture, urgent) {
+        Published::Ready { new } => return Ok(new),
+        Published::Not => {
+            let _ = std::fs::remove_file(&own);
+        }
+        Published::Failed(e) if reference_path(map).is_file() => return Err(io::Error::other(e)),
+        Published::Failed(e) => log::info!("Map picture of {}: not from our data ({e}), asking the map service", map.id),
+    }
     if reference_path(map).is_file() {
         return Ok(false);
+    }
+    if !on_map_service(map) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("no picture of {} is published", map.id)));
     }
     download_as(map, REFERENCE_FILE, urgent).map(|_| true)
 }
 
-/// The cached reference image (`user.png`) of a map.
+/// The maps whose picture is to be downloaded (`ensure_reference`), those in rotation first: the
+/// cache has none, or not the one we publish; the debug map only when we publish one. Asks what is
+/// published, once a run.
+pub fn pictures_wanted() -> Vec<&'static MapInfo> {
+    let every = || all().iter().chain([debug_map()]);
+    let outdated = published::outdated(every().map(|m| m.slug.as_str()), PICTURE_FILE);
+    let lacking = |m: &MapInfo| on_map_service(m) && !reference_path(m).is_file();
+    let mut wanted: Vec<_> = every().filter(|m| lacking(m) || outdated.contains(&m.slug.as_str())).collect();
+    wanted.sort_by_key(|m| !m.in_rotation);
+    wanted
+}
+
+/// The cached picture of a map (`reference_path`).
 pub fn load_reference(map: &MapInfo) -> io::Result<RgbaImage> {
     decode_png(&reference_path(map))
 }
@@ -645,8 +713,12 @@ pub fn keep_game_references_in_memory() {
     GAME_REFERENCES.lock().expect("game references").get_or_insert_with(HashMap::new);
 }
 
-/// The game-made reference of `map`, if one was composited.
+/// The game-made reference of `map`, if one was composited and the map's picture is not the game's
+/// own (which needs none).
 pub fn load_game_reference(map: &MapInfo) -> Option<RgbaImage> {
+    if has_game_picture(map) {
+        return None;
+    }
     if let Some(kept) = GAME_REFERENCES.lock().expect("game references").as_ref().and_then(|m| m.get(&map.slug)) {
         return kept.clone();
     }

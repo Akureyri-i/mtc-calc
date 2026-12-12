@@ -4,7 +4,7 @@
 //! taken for the arrow shows as a clipped sighting far from the player.
 //!   cargo run --release -p mtc-vision --example arrow_edge_scan
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir, sessions};
+use mtc_dataset::{Session, raw_dir, sessions};
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::find_player_arrow;
 use mtc_vision::map::{CueReader, MapTransform, MapView};
@@ -14,7 +14,7 @@ fn main() {
     let (mut frames, mut whole, mut clipped) = (0, 0, 0);
     for info in sessions().expect("sessions") {
         let id = info.info.id.clone();
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut last_whole: Option<(f64, f64)> = None;
         for meta in &session.frames {
             let image = RgbImage::load_png(&session.frame_path(meta)).expect("frame");

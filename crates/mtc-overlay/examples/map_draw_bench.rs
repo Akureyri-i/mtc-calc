@@ -30,9 +30,11 @@ fn main() {
         small: false,
         marks: (0..6).map(|i| mark(i, i == 2)).collect(),
         coarse_m: 2.0,
-        blast: Some(Blast { reach_px: 60.0, kill_px: 25.0, reach_m: 49.7, spread: None }),
+        blast: Some(Blast { reach_px: 60.0, kill_px: 25.0, reach_m: 49.7 }),
+        zone: None,
         planning: None,
         follow: None,
+        zoom: None,
         pred: None,
         scale: 1.0,
     };
@@ -59,6 +61,7 @@ fn main() {
             fields: mtc_overlay::LabelFields { time: true, precision: true, ..Default::default() },
             hover: hover.then(|| Hover { label: "A2".into(), charge: Some(("Medium".into(), 1)), distance_m: 3467.0, low: Some((24.6, 14.2)), high: Some((66.9, 33.8)), high_chosen: false }),
             stopped: None,
+            stopped_maybe: false,
         });
         let t = mtc_overlay::benchmark_map_draw(&fonts, &planned, n).expect("draw");
         println!("V1 planning layer at {name}: {:.2} ms per drawing", t.as_secs_f64() * 1000.0);

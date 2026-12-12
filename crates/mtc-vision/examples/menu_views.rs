@@ -3,7 +3,7 @@
 //! frames with the menu under each view.
 //!   cargo run --release -p mtc-vision --example menu_views <session-id>...
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::loading::{MenuSeat, read_menu};
 use mtc_vision::map::{CueReader, MapView};
@@ -11,7 +11,7 @@ use mtc_vision::map::{CueReader, MapView};
 fn main() {
     let cues = CueReader::new();
     for id in std::env::args().skip(1) {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut frames: Vec<_> = session.frames.iter().collect();
         frames.sort_by_key(|m| m.t_ms);
         println!("== {id} ({} frames)", frames.len());

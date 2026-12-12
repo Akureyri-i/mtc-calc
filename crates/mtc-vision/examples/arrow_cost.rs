@@ -2,14 +2,14 @@
 //! clipped, how many clipped blobs, and the time of each clipped fit from the last pose and from
 //! scratch, to find where the fitting thread's time goes.
 //!   cargo run --release -p mtc-vision --example arrow_cost <session> <from-ms> <to-ms>
-use mtc_dataset::{Session, datasets_dir, image::RgbImage};
+use mtc_dataset::{Session, raw_dir, image::RgbImage};
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::{fit_clipped_blob, fit_clipped_blob_near, player_arrow_candidates};
 use mtc_vision::map::{MapTransform, MapView};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let session = Session::open(datasets_dir().join("raw").join(&args[1])).expect("session");
+    let session = Session::open(raw_dir().join(&args[1])).expect("session");
     let (from, to): (u64, u64) = (args[2].parse().expect("from"), args[3].parse().expect("to"));
     let mut last: Option<((f64, f64), f64)> = None;
     for meta in session.frames.iter().filter(|m| (from..=to).contains(&m.t_ms)) {

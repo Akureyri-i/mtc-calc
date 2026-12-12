@@ -37,8 +37,8 @@ fn main() {
             distance_m: 2069.4,
             height_m: 42.7,
             azimuth: 297.77,
-            low: Some(PanelArc { elevation: 12.98, time_of_flight: 9.1, active: true, beyond_reach: false }),
-            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: false, beyond_reach: false }),
+            low: Some(PanelArc { elevation: 12.98, time_of_flight: 9.1, active: true, beyond_reach: false, airburst_short: false }),
+            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: false, beyond_reach: false, airburst_short: false }),
         }),
         shell: Some("M107".into()),
         load: PanelLoad::Loaded,
@@ -56,6 +56,7 @@ fn main() {
         shell_kind: None,
         charge_menu: None,
         arc_auto: None,
+        no_disperse: false,
     };
     overlay.show_panel(Some(state.clone()));
     overlay.show_aim(Some(AimStrip {

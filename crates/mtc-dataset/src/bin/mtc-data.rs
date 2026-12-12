@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use mtc_capture::window::{Rect, WindowGeometry};
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{FrameMeta, SaveReason, Session, SessionInfo, datasets_dir, labels, sessions};
+use mtc_dataset::{FrameMeta, SaveReason, Session, SessionInfo, datasets_dir, raw_dir, labels, sessions};
 
 #[derive(Parser)]
 struct Cli {
@@ -113,7 +113,7 @@ fn list() -> std::io::Result<()> {
 }
 
 fn import(id: &str, files: &[PathBuf], client_offset: &[i32], dpi: u32) -> std::io::Result<()> {
-    let dir = datasets_dir().join("raw").join(id);
+    let dir = raw_dir().join(id);
     std::fs::create_dir_all(dir.join("frames"))?;
     let mut lines = String::new();
     let mut geometry = None;
@@ -174,7 +174,7 @@ fn sheet(
     columns: u32,
     out: &PathBuf,
 ) -> std::io::Result<()> {
-    let session = Session::open(datasets_dir().join("raw").join(id))?;
+    let session = Session::open(raw_dir().join(id))?;
     let [x, y, w, h] = [roi[0], roi[1], roi[2], roi[3]];
     let mut frames: Vec<_> = session
         .frames

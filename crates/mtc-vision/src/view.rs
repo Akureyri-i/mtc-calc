@@ -72,6 +72,19 @@ impl<'a> FrameView<'a> {
 }
 
 impl FrameView<'_> {
+    /// Gives `f` the RGB of `n` pixels of frame row `y` from column `x` on, each with its index: for
+    /// passes over a whole map container, a fraction of the time of as many `px`. The caller keeps
+    /// them inside the view.
+    #[inline]
+    pub fn row(&self, x: i32, y: i32, n: usize, mut f: impl FnMut(usize, [u8; 3])) {
+        let start = (y - self.origin.1) as usize * self.stride;
+        let bx = (x - self.origin.0) as usize;
+        match self.format {
+            PixelFormat::Rgb => self.data[start + bx * 3..][..n * 3].chunks_exact(3).enumerate().for_each(|(i, p)| f(i, [p[0], p[1], p[2]])),
+            PixelFormat::Bgra | PixelFormat::BgraPeak => self.data[start + bx * 4..][..n * 4].chunks_exact(4).enumerate().for_each(|(i, p)| f(i, [p[2], p[1], p[0]])),
+        }
+    }
+
     /// BT.601 luma at a frame coordinate, 0..255.
     #[inline]
     pub fn luma(&self, x: i32, y: i32) -> f32 {

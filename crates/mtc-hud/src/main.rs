@@ -9,7 +9,7 @@
 #![cfg_attr(feature = "gui", windows_subsystem = "windows")]
 
 mod bundle;
-mod card_fit;
+mod clicks;
 mod diag;
 mod failshots;
 mod flight;
@@ -33,11 +33,13 @@ mod readout_guard;
 mod readout_rows;
 mod readout_skip;
 mod retry;
+mod route;
 mod scrub;
 mod seats;
 mod shots;
 mod stats;
 mod status;
+mod top_view;
 mod tray;
 mod ui_text;
 mod worker;
@@ -60,6 +62,7 @@ use mtc_capture::windows_capture::window::Window;
 use mtc_vision::aim::{AimReader, AimReading, AimResult};
 use mtc_vision::layout::{Placement, UiLayout, picture_shift, shift_probes};
 use mtc_vision::map::CueReader;
+use mtc_vision::map::canvas::{DRAG_LOST_UI_PX, DRAG_START_UI_PX};
 use mtc_overlay::{
     AimRow, AimStrip, Axis, ChargeDot, ChargeMarks, DragMark, Overlay, PANEL_WIDTH, PanelAction, PanelArc, PanelLoad, PanelSolution, PanelState, PanelTarget,
     PlanState, hud_right, loader_panel_anchor, panel_anchor,
@@ -223,9 +226,9 @@ struct Flags {
     roblox_elevated: bool,
 }
 
-/// The V1 model log: one line per input event and per processed V1 frame, written unbuffered
-/// (the HUD is often stopped by killing it). Times are ms since the HUD started; positions are
-/// frame px.
+/// The V1 model log: one line per input event (`wheel`, and each mouse button's `left_down`,
+/// `right_up`, `middle_down`…) and per processed V1 frame, written unbuffered (the HUD is often
+/// stopped by killing it). Times are ms since the HUD started; positions are frame px.
 struct V1Log {
     file: std::fs::File,
     logged: Option<Instant>,
@@ -242,6 +245,20 @@ impl V1Log {
     fn line(&mut self, text: std::fmt::Arguments) {
         use std::io::Write;
         let _ = writeln!(self.file, "{text}");
+    }
+}
+
+/// A mouse button event's name in the V1 log, each button its own: a right click deletes or
+/// places a marker, the middle button does neither.
+fn v1_log_button(button: mtc_input::MouseButton, down: bool) -> &'static str {
+    use mtc_input::MouseButton::{Left, Middle, Right};
+    match (button, down) {
+        (Left, true) => "left_down",
+        (Left, false) => "left_up",
+        (Right, true) => "right_down",
+        (Right, false) => "right_up",
+        (Middle, true) => "middle_down",
+        (Middle, false) => "middle_up",
     }
 }
 
@@ -282,6 +299,9 @@ struct Hud {
     map_region: Region,
     loading_region: Region,
     seat_region: Region,
+    ring_region: Region,
+    /// The last F press (ms) whose gun ring is still to be read.
+    fire_pressed: Option<u64>,
     seats: seats::SeatWatch,
     aim: AimReader,
     /// The readout's scale and line offset found on screen when the rule reads it poorly.
@@ -291,9 +311,6 @@ struct Hud {
     /// Roblox's text size as the readout measures it (1 at its default): the loading UI's text and
     /// the view cues' letters and hint row follow it.
     text_factor: f32,
-    /// The loading cards' text size found on screen, when the configuration's table size does not
-    /// read them.
-    card_fit: card_fit::CardTextFit,
     cues: CueReader,
     maps: maps::MapPipeline,
     loading: loading::LoadingPipeline,
@@ -334,10 +351,15 @@ struct Hud {
     /// (ms): the game's frame interval.
     last_arrival: Option<f64>,
     game_intervals: std::collections::VecDeque<f64>,
+    /// Refresh rate (Hz) of the display holding the Roblox window.
+    display_hz: Option<u32>,
     /// The target under the pointer on V1's map, and on the plan panel's list: its row
     /// and its label light up together, the map shows its firing data.
     map_hover: Option<String>,
     panel_hover: Option<String>,
+    /// The place enlarged on the plan's line of fire after the player clicked another, and the arc
+    /// it is on (another arc goes back to its first).
+    spot: Option<(plan::SpotKey, usize)>,
     /// Each shot, its predicted landing and its X.
     shots: shots::ShotLog,
     flight: flight::FlightBoard,
@@ -347,6 +369,10 @@ struct Hud {
     last_right_click: Option<Instant>,
     /// The latest right click on V1 away from any marker (placing one) and where (frame px).
     last_place: Option<(Instant, (f64, f64))>,
+    /// The latest right click on V1 (where on V1's recognizers' frame), whatever it did.
+    last_right_v1: Option<(Instant, (f64, f64))>,
+    /// The latest left click on V1: when the button came up, where it went down and up.
+    last_left_v1: Option<(Instant, (f64, f64), (f64, f64))>,
     last_snapshot: Option<Instant>,
     snapshots_taken: u32,
     v1_log: Option<V1Log>,
@@ -429,9 +455,22 @@ impl GraphicsCaptureApiHandler for Hud {
             (file, None)
         });
         let keys: Vec<u16> = INPUT_KEYS.iter().copied().chain(ctx.flags.follow_tune.then_some([VK_OEM_4, VK_OEM_6]).into_iter().flatten()).collect();
-        // Events count only while this game window is in front, checked as each arrives.
+        // Events count only while this game window is in front, checked as each arrives. Wheel
+        // notches and left button state are also forwarded straight to the overlay so V1 zoom
+        // follows at the game's display pace without waiting for the next captured frame.
         let game = ctx.flags.window.as_raw_hwnd() as isize;
-        let input = mtc_input::Input::spawn(keys, move || foreground_handle() == game).map_err(|e| log::warn!("Input reading unavailable: {e}; shots are recorded from the screen only")).ok();
+        let overlay_input = ctx.flags.overlay.input_handle();
+        let input = mtc_input::Input::spawn_with_hook(
+            keys,
+            move || foreground_handle() == game,
+            move |event| match event {
+                mtc_input::InputEvent::Wheel { notches, pos, at } if !own_window_at(pos) => overlay_input.wheel(notches, pos, at),
+                mtc_input::InputEvent::Button { button: mtc_input::MouseButton::Left, down, pos, .. } if !down || !own_window_at(pos) => overlay_input.left_button(down),
+                _ => {}
+            },
+        )
+        .map_err(|e| log::warn!("Input reading unavailable: {e}; shots are recorded from the screen only"))
+        .ok();
         let mut loading = loading::LoadingPipeline::new();
         // With Roblox elevated, F may never come through: shots are timed from the screen until a
         // key or click shows that input does.
@@ -442,6 +481,7 @@ impl GraphicsCaptureApiHandler for Hud {
         if let Some(white) = ctx.flags.hdr_white {
             readback.set_white(white);
         }
+        let display_hz = mtc_capture::window::display_refresh_hz(windows::Win32::Foundation::HWND(ctx.flags.window.as_raw_hwnd()));
         Ok(Self {
             capture_thread_named: false,
             geometry: WindowGeometry::query(&ctx.flags.window).ok(),
@@ -464,13 +504,14 @@ impl GraphicsCaptureApiHandler for Hud {
             map_region: Region::default(),
             loading_region: Region::default(),
             seat_region: Region::default(),
+            ring_region: Region::default(),
+            fire_pressed: None,
             seats: seats::SeatWatch::new(),
             aim: AimReader::new(),
             readout_fit: readout_fit::ReadoutFitter::new(mtc_vision::aim::TextScale::REFERENCE),
             readout_skip: readout_skip::ReadoutSkip::default(),
             readout_guard: readout_guard::ReadoutGuard::default(),
             text_factor: 1.0,
-            card_fit: card_fit::CardTextFit::default(),
             cues: CueReader::new(),
             maps: {
                 let mut maps = forced_map(maps::MapPipeline::new(true));
@@ -485,7 +526,7 @@ impl GraphicsCaptureApiHandler for Hud {
                 maps
             },
             loading,
-            ui_text: ui_text::UiText::new(roblox_font_dir()),
+            ui_text: ui_text::UiText::new(),
             locator: locator::Locator::new(),
             bottom: bottom::BottomLocator::default(),
             readout_rows: readout_rows::ReadoutRows::default(),
@@ -504,13 +545,17 @@ impl GraphicsCaptureApiHandler for Hud {
             press: None,
             last_arrival: None,
             game_intervals: std::collections::VecDeque::new(),
+            display_hz,
             map_hover: None,
             panel_hover: None,
+            spot: None,
             shots: shots::ShotLog::default(),
             flight: flight::FlightBoard::default(),
             gun_updates: 0,
             last_right_click: None,
             last_place: None,
+            last_right_v1: None,
+            last_left_v1: None,
             last_snapshot: None,
             snapshots_taken: 0,
             v1_log,
@@ -584,6 +629,7 @@ impl GraphicsCaptureApiHandler for Hud {
             let gap = stamp.Duration as f64 / 1e4 - last;
             if gap > 0.0 && gap < 200.0 {
                 self.stats.game_intervals.push(gap);
+                self.shots.note_frame_interval(self.started.elapsed().as_millis() as u64, gap);
                 self.game_intervals.push_back(gap);
                 while self.game_intervals.len() > 120 {
                     self.game_intervals.pop_front();
@@ -632,7 +678,9 @@ impl GraphicsCaptureApiHandler for Hud {
                 if let mtc_input::InputEvent::Key { vk: VK_F, down: true, at } = event
                     && is_foreground(&self.flags.window)
                 {
-                    self.loading.fire_key(at.saturating_duration_since(self.started).as_millis() as u64);
+                    let key_ms = at.saturating_duration_since(self.started).as_millis() as u64;
+                    self.loading.fire_key(key_ms);
+                    self.fire_pressed = Some(key_ms);
                 }
                 if let mtc_input::InputEvent::Key { vk: VK_1..=VK_6, down: true, at } = event
                     && is_foreground(&self.flags.window)
@@ -647,14 +695,15 @@ impl GraphicsCaptureApiHandler for Hud {
                     self.shell_list = None;
                     self.charge_list_open = false;
                 }
-                // Seats change by clicking the seat menu: read it soon after.
-                if let mtc_input::InputEvent::Button { button: mtc_input::MouseButton::Left, down: true, pos, at } = event
-                    && is_foreground(&self.flags.window)
-                    && self.geometry.is_some()
-                {
-                    let (fx, fy) = (pos.0 - self.screen_offset.0, pos.1 - self.screen_offset.1);
-                    let at_menu = self.placement.frame_to_seats((f64::from(fx) + 0.5, f64::from(fy) + 0.5));
-                    self.seats.clicked(at_menu, at.saturating_duration_since(self.started).as_millis() as u64);
+                // Seats change by holding the mouse on the seat menu: read it soon after.
+                if let mtc_input::InputEvent::Button { button: mtc_input::MouseButton::Left, down, pos, at } = event {
+                    let at_ms = at.saturating_duration_since(self.started).as_millis() as u64;
+                    if !down {
+                        self.seats.released(at_ms);
+                    } else if through_game && is_foreground(&self.flags.window) && self.geometry.is_some() {
+                        let (fx, fy) = (pos.0 - self.screen_offset.0, pos.1 - self.screen_offset.1);
+                        self.seats.pressed((f64::from(fx) + 0.5, f64::from(fy) + 0.5), at_ms);
+                    }
                 }
                 if let mtc_input::InputEvent::Key { vk: vk @ (VK_M | VK_X), down: true, at } = event
                     && is_foreground(&self.flags.window)
@@ -664,7 +713,13 @@ impl GraphicsCaptureApiHandler for Hud {
                         l.lock().expect("latency lock").key = Some(at);
                     }
                 }
-                self.pending_input.push(event);
+                let forward_to_game = match event {
+                    mtc_input::InputEvent::Key { .. } | mtc_input::InputEvent::Button { down: false, .. } => true,
+                    mtc_input::InputEvent::Button { down: true, .. } | mtc_input::InputEvent::Wheel { .. } => through_game,
+                };
+                if forward_to_game {
+                    self.pending_input.push(event);
+                }
             }
         }
         if self.foreground_since.is_none() && is_foreground(&self.flags.window) {
@@ -678,7 +733,9 @@ impl GraphicsCaptureApiHandler for Hud {
             );
         }
         let looking = self.view_key.is_some_and(|(_, at)| at.elapsed() < VIEW_KEY_WINDOW);
-        let interval = if looking || self.maps.marker_dragging() {
+        let v1_input = self.last_view.is_some_and(|(v, _)| v == Some(mtc_vision::map::MapView::Full))
+            && self.pending_input.iter().any(|e| matches!(e, mtc_input::InputEvent::Wheel { .. } | mtc_input::InputEvent::Button { button: mtc_input::MouseButton::Left, .. }));
+        let interval = if looking || self.maps.marker_dragging() || v1_input {
             Duration::ZERO
         } else if self.maps.v1_moving() {
             PAN_PROCESS_INTERVAL
@@ -701,6 +758,7 @@ impl GraphicsCaptureApiHandler for Hud {
         let captured = frame_age.map(|age| Instant::now().checked_sub(Duration::from_secs_f64(age.max(0.0) / 1000.0)).unwrap_or_else(Instant::now));
         if self.geometry_checked.elapsed() > Duration::from_secs(1) {
             self.geometry = WindowGeometry::query(&self.flags.window).ok().or(self.geometry);
+            self.display_hz = mtc_capture::window::display_refresh_hz(windows::Win32::Foundation::HWND(self.flags.window.as_raw_hwnd())).or(self.display_hz);
             self.geometry_checked = Instant::now();
             self.shift_due = true;
         }
@@ -745,13 +803,6 @@ impl GraphicsCaptureApiHandler for Hud {
             self.ui_text.set_factor(1.0);
             self.text_factor = 1.0;
             self.start_from_remembered_fit();
-            let card = self.prefs.card_text_fit(&self.aim_layout).unwrap_or(1.0);
-            self.card_fit.reset(card);
-            self.ui_text.set_card_factor(card);
-            self.loading.compare_card_sizes(Some(Vec::new()), self.card_fit.deciding());
-            if (card - 1.0).abs() > 0.005 {
-                log::info!("Loading cards: templates from the size found before at this configuration, {card:.2} times its text size");
-            }
             self.cues = CueReader::for_placement(&placement);
             self.cues.set_text_factor(self.text_factor);
             self.hint_row.reset();
@@ -803,7 +854,7 @@ impl GraphicsCaptureApiHandler for Hud {
         // The band under the full map, while its hint row is looked for along it.
         let band_at = rects.len();
         let cue_ms = self.started.elapsed().as_millis() as u64;
-        if let Some((x, y, w, h)) = self.hint_row.due(cue_ms).then(|| self.cues.ping_band(origin)).flatten() {
+        if let Some((x, y, w, h)) = self.hint_row.due(cue_ms).then(|| self.cues.ping_band(origin)) {
             rects.push((x, y, w as u32, h as u32));
         }
         self.regions.resize_with(rects.len(), Region::default);
@@ -1016,10 +1067,7 @@ impl GraphicsCaptureApiHandler for Hud {
         let bytes = self.regions.iter().map(|r| r.data.len()).sum::<usize>() + area_bytes;
         self.stats.record(read_back, decoded, bytes, started.elapsed().as_secs_f64() * 1000.0, &result);
         if let (AimResult::Read(r), Some(weapon)) = (&result, self.loading.weapon()) {
-            self.elevation_seen = Some(match self.elevation_seen.take() {
-                Some((w, lo, hi)) if w == weapon => (w, lo.min(r.elevation), hi.max(r.elevation)),
-                _ => (weapon.to_owned(), r.elevation, r.elevation),
-            });
+            plan::see_elevation(&mut self.elevation_seen, weapon, r.elevation);
         }
         // The readout the landing prediction is made from: kept through an unreadable
         // frame (a muzzle flash over the digits).
@@ -1059,6 +1107,7 @@ impl GraphicsCaptureApiHandler for Hud {
             self.loading.back_on_v3(now_ms);
         }
         self.maps.see(&cues, now_ms);
+        self.maps.focus(is_foreground(&self.flags.window));
         let v1 = cues.shows(mtc_vision::map::MapView::Full);
         self.handle_input(&placement, cues.remove_hint(), v1);
         self.map_hover = if v1 { self.target_under_pointer(&placement) } else { None };
@@ -1140,7 +1189,10 @@ impl GraphicsCaptureApiHandler for Hud {
                 dragging: self.press.is_some(),
                 right_click: self.input.as_ref().map(|_| self.last_right_click.is_some_and(|t| t.elapsed() <= RIGHT_CLICK_WINDOW)),
                 placed: self.last_place.map(|(at, pos)| (at.saturating_duration_since(self.started).as_millis() as u64, pos)),
+                right_clicked: self.last_right_v1.map(|(at, pos)| (at.saturating_duration_since(self.started).as_millis() as u64, pos)),
+                left_clicked: self.last_left_v1.map(|(at, down, up)| (at.saturating_duration_since(self.started).as_millis() as u64, down, up)),
                 captured,
+                tracked: self.input.is_some() && (!self.flags.roblox_elevated || self.input_seen),
             };
             let remapped = (!placement.is_reference()).then(|| placement.map_remap(view, &region_view(&self.map_region), rect));
             let c = self.stats.part(stats::Part::Remap, c);
@@ -1156,21 +1208,14 @@ impl GraphicsCaptureApiHandler for Hud {
         }
         // Not with no game view on screen (lobby, menus): no loading UI or seat menu there. At
         // another configuration the region is read where the bottom group puts it and resampled
-        // to the reference geometry, once its text reader is in.
+        // to the reference geometry.
         if let Some(reader) = self.ui_text.poll(placement.layout) {
             self.loading.set_reader(reader, placement.layout);
         }
-        // Cards left unread: templates at the other text sizes to compare (`card_fit`).
-        if let Some(multiples) = self.card_fit.others_wanted() {
-            self.ui_text.draw_others(placement.layout, multiples);
-        }
-        let others = self.ui_text.take_others(placement.layout);
-        self.loading.compare_card_sizes((!others.is_empty()).then_some(others), self.card_fit.deciding());
         // The weapon box with its group read where it sits (`bottom`), apart from the readout.
         let bp = self.bottom.place(&placement);
         let box_origin = bp.bottom_origin();
         if !self.idle
-            && self.ui_text.ready_for(placement.layout)
             && let Some(rect) = self.loading.wanted(box_origin, now_ms)
         {
             let t = Instant::now();
@@ -1182,14 +1227,15 @@ impl GraphicsCaptureApiHandler for Hud {
             let c = self.stats.part(stats::Part::Remap, c);
             let view = remapped.as_ref().map_or_else(|| region_view(&self.loading_region), |r| r.view());
             // With the readout dropped out at the gunner seat, the bar is looked for where it last was.
-            let held_x = self.gunner_hold.borrow().as_ref().map(|h| h.reading.label_x);
+            let held_x = self.gunner_hold.borrow().as_ref().map(|h| h.reading.anchor_x);
             self.loading.watch_label(held_x.is_some());
-            self.loading.process(&view, box_origin, label_x(&result), held_x, cues.shows(mtc_vision::map::MapView::Full), now_ms);
+            self.loading.set_countdown_box(bp.countdown_box());
+            let screen = mtc_vision::layout::Screen { view: region_view(&self.loading_region), placement: bp };
+            self.loading.process(&view, &screen, box_origin, label_centre(&result), held_x, cues.shows(mtc_vision::map::MapView::Full), now_ms);
             // Measured only as at the gunner seat: the readout read on this frame, no map or sight
             // over the screen.
             let gunner_view = matches!(result, AimResult::Read(_)) && cues.primary() == Some(mtc_vision::map::MapView::Mini) && !cues.scoped();
             if let Some(rows) = self.bottom.observe(&view, box_origin, gunner_view, now_ms) {
-                self.loading.forget_places();
                 self.prefs.remember_rows_off(&placement.layout, true, rows);
                 self.prefs.save();
             }
@@ -1204,27 +1250,21 @@ impl GraphicsCaptureApiHandler for Hud {
             self.stats.add(stats::Part::LoadingDecide, decide);
             self.stats.loading.0 += 1;
             self.stats.loading.1 += t.elapsed();
-            self.fit_card_text();
+            if let Some((cards, read)) = self.loading.take_text_health() {
+                diag::note(diag::Event::Health(diag::Health::Cards(cards as u32, read as u32)));
+            }
         }
-        // The seat menu, with the seat this frame shows (as the panel decides it). Off the
-        // reference its region is read where the bottom-left group puts it and resampled to the
-        // reference geometry.
-        let c = geometry.client_in_frame();
-        let client = placement.seats_client((origin.0, origin.1, c.width as u32, c.height as u32));
+        // The seat menu, with the seat this frame shows (as the panel decides it): the column it was
+        // last in, then, when it left it, all of them.
         let seat = frame_seat(&result, &self.loading, now_ms);
-        if !self.idle
-            && let Some((rx, ry, rw, rh)) = self.seats.wanted(client, seat, now_ms)
+        while !self.idle
+            && let Some((x, y, w, h)) = self.seats.wanted(&placement, frame_size, seat, now_ms)
         {
             let t = Instant::now();
             let c = stats::cycles();
-            let rect = (rx, ry, rw as i32, rh as i32);
-            let (sx, sy, sw, sh) = placement.seats_source(rect, frame_size);
-            self.readback.read_region(frame, sx, sy, sw as u32, sh as u32, &mut self.seat_region)?;
+            self.readback.read_region(frame, x, y, w as u32, h as u32, &mut self.seat_region)?;
             let c = self.stats.part(stats::Part::SeatReadback, c);
-            let remapped = (!placement.is_reference()).then(|| placement.seats_remap(&region_view(&self.seat_region), rect));
-            let c = self.stats.part(stats::Part::Remap, c);
-            let seat_view = remapped.as_ref().map_or_else(|| region_view(&self.seat_region), |r| r.view());
-            self.seats.process(&seat_view, client, seat, now_ms);
+            self.seats.process(&region_view(&self.seat_region), &placement, seat, now_ms);
             self.stats.part(stats::Part::Seats, c);
             self.stats.seats.0 += 1;
             self.stats.seats.1 += t.elapsed();
@@ -1271,7 +1311,7 @@ impl GraphicsCaptureApiHandler for Hud {
                     }
                 },
                 PanelAction::UpdateGun => {
-                    self.fire.update_gun(&self.maps);
+                    self.fire.update_gun(&self.maps, self.seats.own_seat());
                     self.gun_updates += 1;
                     match (self.fire.gun(), self.fire.map()) {
                         (Some(g), Some(m)) => log::info!("Gun updated by the player: x {:.1} m  y {:.1} m", g.map.0 * m.size_m(), g.map.1 * m.size_m()),
@@ -1281,6 +1321,7 @@ impl GraphicsCaptureApiHandler for Hud {
                 PanelAction::Arc(high) => self.fire.choose_arc(high),
                 PanelAction::ArcAuto => self.fire.arc_auto(),
                 PanelAction::Hover(label) => self.panel_hover = label,
+                PanelAction::Spot(i) => self.spot = plan::spot_key(&self.fire).map(|key| (key, i)),
                 PanelAction::Terrain(open) => {
                     self.prefs.plan_terrain_open = open;
                     self.prefs.save();
@@ -1357,7 +1398,8 @@ impl GraphicsCaptureApiHandler for Hud {
         // zooms: solving takes 47–70 ms in the frame loop with nine targets, which stalled the
         // marks mid-drag, and nothing to solve for changes meanwhile.
         let c = self.stats.part(stats::Part::Actions, c);
-        let solved = if !self.maps.marker_dragging() && !self.maps.v1_moving() { self.fire.update(&self.maps, self.loading.shell()) } else { None };
+        self.fire.set_elevation_range(plan::gun_range(&self.loading, self.elevation_seen.as_ref()));
+        let solved = if !self.maps.marker_dragging() && !self.maps.v1_moving() { self.fire.update(&self.maps, self.loading.shell(), self.seats.own_seat()) } else { None };
         // A clicked marker of the member followed now, once it is among the targets.
         if let Some((label, at)) = &self.pending_select
             && (self.fire.select_listed(label) || at.elapsed() > PENDING_SELECT_MAX)
@@ -1371,7 +1413,36 @@ impl GraphicsCaptureApiHandler for Hud {
         let c = self.stats.part_n(stats::Part::Solve, c, u32::from(solved.is_some()));
         let (seat_changes, driver_entries) = self.seats.seat_changes();
         self.shots.note_counters(seat_changes, driver_entries, self.gun_updates);
-        self.shots.update(now_ms, self.reading, &mut self.loading, &mut self.maps, &self.fire);
+        // The barrel's health from the gun's ring beside the seat menu, as F goes down and for a
+        // shot just seen: read before updating shots so presses on this frame attach immediately.
+        let pressed = self.fire_pressed.take();
+        let mut ring_read: Option<Option<f32>> = None;
+        if let Some(key_ms) = pressed {
+            let (x, y, w, h) = mtc_vision::gun_ring::region(&placement, frame_size);
+            let mut ring = None;
+            if w > 0 && h > 0 {
+                self.readback.read_region(frame, x, y, w as u32, h as u32, &mut self.ring_region)?;
+                ring = mtc_vision::gun_ring::read(&region_view(&self.ring_region), &placement, self.text_factor).map(|r| r.health);
+            }
+            self.shots.barrel_at_press(key_ms, ring);
+            ring_read = Some(ring);
+        }
+        self.shots.update(now_ms, self.reading, &mut self.loading, &mut self.maps, &self.fire, self.seats.own_seat());
+        if self.shots.barrel_wanted() {
+            let ring = match ring_read {
+                Some(r) => r,
+                None => {
+                    let (x, y, w, h) = mtc_vision::gun_ring::region(&placement, frame_size);
+                    if w > 0 && h > 0 {
+                        self.readback.read_region(frame, x, y, w as u32, h as u32, &mut self.ring_region)?;
+                        mtc_vision::gun_ring::read(&region_view(&self.ring_region), &placement, self.text_factor).map(|r| r.health)
+                    } else {
+                        None
+                    }
+                }
+            };
+            self.shots.barrel_read(ring);
+        }
         // A shot's pictures for a problem report: the readout as it is fired, the map as it is due
         // to land; kept when the shot comes to no usable X, dropped otherwise.
         let now_s = self.started.elapsed().as_secs_f64();
@@ -1397,6 +1468,7 @@ impl GraphicsCaptureApiHandler for Hud {
         // The flight panel under the minimap, while it shows (not with a map opened, as V1's
         // plan panel and V2's map take the screen's right side).
         self.flight.set_view(self.prefs.flight_view, &self.fire);
+        self.flight.set_scenery(self.prefs.show_scenery);
         self.flight.update(&self.shots, &self.fire, now_ms, Instant::now());
         let minimap = cues.shows(mtc_vision::map::MapView::Mini) && !cues.shows(mtc_vision::map::MapView::Full) && !cues.shows(mtc_vision::map::MapView::Scope);
         let flight = (self.prefs.show_flight && minimap && is_foreground(&self.flags.window)).then(|| self.flight.state(&placement, self.screen_offset, self.prefs.flight_folded)).flatten();
@@ -1406,7 +1478,7 @@ impl GraphicsCaptureApiHandler for Hud {
         for record in self.shots.take_records() {
             self.diag.add_shot(record);
         }
-        self.diag.config((placement.layout.width, placement.layout.height), placement.layout.dpi, None);
+        self.diag.config((placement.layout.width, placement.layout.height), placement.layout.dpi, None, self.display_hz);
         self.diag.take_events();
         self.diag.maybe_send(|| self.prefs.diag_settings(), false);
         let c = self.stats.part(stats::Part::Shots, c);
@@ -1505,10 +1577,10 @@ impl GraphicsCaptureApiHandler for Hud {
 }
 
 /// Where the angle readout's label is, when it is on screen.
-fn label_x(result: &AimResult) -> Option<i32> {
+fn label_centre(result: &AimResult) -> Option<i32> {
     match result {
-        AimResult::Read(r) => Some(r.label_x),
-        AimResult::Unreadable { label_x, .. } => Some(*label_x),
+        AimResult::Read(r) => Some(r.anchor_x),
+        AimResult::Unreadable { anchor_x, .. } => Some(*anchor_x),
         AimResult::Absent => None,
     }
 }
@@ -1563,6 +1635,7 @@ fn coverage_line(placement: &Placement, frame: &FrameView, size: (u32, u32), cue
         let arrow = mtc_vision::map::arrow::find_player_arrow_at(&view, &t, k).map_or(0, |a| if a.clipped { 2 } else { 1 });
         if v == MapView::Mini {
             let reader = mtc_vision::map::ObjectiveReader::new();
+            let k = mtc_vision::map::objectives::objective_icon_scale(placement, v);
             let letters = if placement.is_reference() { reader.read_at(&view, &t, k) } else { reader.read_elsewhere(&view, &t, k) }.len();
             extra = format!(" obj={letters} arrow={arrow}");
         } else {
@@ -1660,10 +1733,13 @@ fn download_summary_line(s: &mtc_maps::DownloadSummary) -> Option<String> {
     }
     let speed = if s.seconds > 0.0 { format!(" ({:.0} KB/s)", s.bytes as f64 / 1024.0 / s.seconds) } else { String::new() };
     Some(format!(
-        "Map data downloads (pictures/heightmaps/terrain layers/profile layers): missing {:?}, arrived {:?}, failed {:?}; connections not made {}, stalled {}, other failures {}; {} stalls of 5 s or more; {:.1} MB whole in {:.0} s{speed}; {} through the Windows proxy, {} direct after it failed",
+        "Map data downloads (pictures/heightmaps/terrain layers/profile layers/ground and obstacles): missing {:?}, arrived {:?}, failed {:?}; blocks {} arrived, {} asked for again, {} from an earlier run; connections not made {}, stalled {}, other failures {}; {} stalls of 5 s or more; {:.1} MB whole in {:.0} s{speed}; {} through the Windows proxy, {} direct after it failed",
         s.missing,
         s.arrived,
         s.failed,
+        s.blocks,
+        s.blocks_again,
+        s.blocks_kept,
         s.not_connected,
         s.stalled,
         s.other,
@@ -1724,19 +1800,15 @@ impl Hud {
                 let rect = view.frame_rect(placement.bottom_origin());
                 shots.push(("map", placement.map_source(view, rect, frame_size), None));
             }
-            let c = self.geometry.as_ref().map(|g| g.client_in_frame());
-            if let Some(c) = c {
-                let client = placement.seats_client((placement.origin.0, placement.origin.1, c.width as u32, c.height as u32));
-                let (rx, ry, rw, rh) = mtc_vision::seats::SeatReader::region(client);
-                // The names start right of the seat circles (12 + 86 px at the HUD scale).
-                let names_from = (110.0 * placement.layout.hud_scale()).round() as u32;
-                shots.push(("seats", placement.seats_source((rx, ry, rw as i32, rh as i32), frame_size), Some(names_from)));
-            }
-            // Where the map views are told apart: the hint row under the full map (off the
-            // reference the whole band it is looked for along) and the minimap's M box. Taken
+            // Without the names: the picture ends where the leftmost column's start.
+            let (x, y, w, h) = mtc_vision::seats::SeatReader::region(placement, &mtc_vision::game_ui::SeatColumn::ALL, frame_size);
+            let names_from = mtc_vision::seats::SeatReader::names_from(placement) as i32 + placement.origin.0 - x;
+            shots.push(("seats", (x, y, w, h), Some(names_from.max(0) as u32)));
+            // Where the map views are told apart: the hint row under the full map (the whole band it
+            // is looked for along) and the minimap's M box. Taken
             // whether or not a view is recognised, so a view the cues miss shows why.
-            let [hints, m_key, probe, scope_row] = self.cues.regions(placement.origin);
-            shots.push(("map-hints", self.cues.ping_band(placement.origin).unwrap_or(hints), None));
+            let [_, m_key, probe, scope_row] = self.cues.regions(placement.origin);
+            shots.push(("map-hints", self.cues.ping_band(placement.origin), None));
             shots.push(("m-key", m_key, None));
             shots.push(("scope-probe", probe, None));
             shots.push(("scope-row", scope_row, None));
@@ -1835,12 +1907,7 @@ impl Hud {
                     }
                     mtc_input::InputEvent::Button { button, down, pos, at } => {
                         let (x, y) = to_frame(pos);
-                        let kind = match (button, down) {
-                            (mtc_input::MouseButton::Left, true) => "left_down",
-                            (mtc_input::MouseButton::Left, false) => "left_up",
-                            (_, true) => "other_down",
-                            (_, false) => "other_up",
-                        };
+                        let kind = v1_log_button(button, down);
                         log.line(format_args!("{kind},{:.1},{x:.1},{y:.1},,,,,,,,,,,,,,,", ms(at)));
                     }
                     _ => {}
@@ -1851,6 +1918,11 @@ impl Hud {
             }
             if let mtc_input::InputEvent::Button { button: mtc_input::MouseButton::Right, down: true, at, pos } = event {
                 self.last_right_click = Some(at);
+                // The game decides at the press what it does (deletes the player's marker under
+                // the cursor, places one): the target book applies it.
+                if v1 {
+                    self.last_right_v1 = Some((at, to_frame(pos)));
+                }
                 // Away from any marker the game adds one there ("Add marker"): it tells the
                 // player's letter.
                 if v1 && !hovering_marker {
@@ -1897,6 +1969,10 @@ impl Hud {
             self.maps.end_pan();
             self.maps.release_marker_drag(pos);
             let Some((start, pressed)) = self.press.take() else { continue };
+            // Pressed and released on "Clear all" empties the map (the target book checks where).
+            if v1 {
+                self.last_left_v1 = Some((at, to_frame(start), to_frame(pos)));
+            }
             let still = (pos.0 - start.0).abs() <= CLICK_MAX_MOVE && (pos.1 - start.1).abs() <= CLICK_MAX_MOVE;
             if !still || at.duration_since(pressed) > CLICK_MAX_TIME {
                 continue;
@@ -1978,7 +2054,9 @@ impl Hud {
         if let Some(m) = marks.as_mut().filter(|m| m.planning.is_some() && self.press.is_some()) {
             m.follow = self.maps.pan_follow().map(|(at, limits, (press, pressed_at))| {
                 let l = |v: f32| length(f64::from(v)) as f32;
-                mtc_overlay::PanFollow { at, limits: (l(limits.0), l(limits.1), l(limits.2), l(limits.3)), press: to_screen(press), pressed_at }
+                let ui_px = f64::from(placement.layout.dpi) / 96.0;
+                let (start_px, lost_px) = (DRAG_START_UI_PX * ui_px, DRAG_LOST_UI_PX * ui_px);
+                mtc_overlay::PanFollow { at, limits: (l(limits.0), l(limits.1), l(limits.2), l(limits.3)), press: to_screen(press), pressed_at, start_px, lost_px }
             });
         }
         // A dragged marker leaves the map drawing for the overlay's drag window, which keeps it at
@@ -1989,6 +2067,7 @@ impl Hud {
             let mark = marks.marks.remove(i);
             if mark.selected {
                 marks.blast = None;
+                marks.zone = None;
             }
             // `grab` is from the cursor's pixel centre; the drag window counts from the pixel.
             let snap = self.maps.drag_snap().map(|(a, step)| (to_screen(a), length(step)));
@@ -2173,23 +2252,6 @@ impl Hud {
         overlay.show_aim(self.aim_strip(geometry, placement, r).map(|s| AimStrip { lost: lost && !grey, stale: grey, ..s }));
     }
 
-    /// The cards read since the last call against the weapon's shells: templates at another size
-    /// when the table's does not read them (`card_fit`), and the size settled on remembered.
-    fn fit_card_text(&mut self) {
-        let Some(health) = self.loading.take_text_health() else { return };
-        diag::note(diag::Event::Health(diag::Health::Cards(health.cards as u32, health.read as u32)));
-        let deciding = self.card_fit.deciding();
-        if let Some(factor) = self.card_fit.note(&health) {
-            log::info!("Loading cards: {}; templates drawn at {factor:.2} times the configuration's text size from now on (remembered for it)", health.describe());
-            self.ui_text.set_card_factor(factor);
-            diag::note(diag::Event::CardText(factor));
-            self.prefs.remember_card_text_fit(&self.aim_layout, factor);
-            self.prefs.save();
-        } else if deciding && !self.card_fit.deciding() && health.read < health.cards {
-            log::info!("Loading cards: {}; no other text size read more, the size in use is kept", health.describe());
-        }
-    }
-
     /// The readout fit remembered for this configuration put in use (the reader's scale and line
     /// offset, the loading UI's and the cues' text size), when there is one.
     fn start_from_remembered_fit(&mut self) {
@@ -2269,7 +2331,7 @@ impl Hud {
             item(t("checklist.gun_position"), t("check.unknown").to_owned(), CheckStatus::Waiting, Some(t("fix.open_map")))
         };
         let shell = match self.loading.shell() {
-            Some(p) => item(t("checklist.shell"), p.shell.base_name(), CheckStatus::Ok, None),
+            Some(p) => item(t("checklist.shell"), p.display_name(), CheckStatus::Ok, None),
             None => item(t("checklist.shell"), t("check.not_recognised").to_owned(), CheckStatus::Waiting, Some(t("fix.load_shell"))),
         };
         let target = match self.fire.selected_label() {
@@ -2438,7 +2500,8 @@ impl Hud {
     /// window's text margin; a row per target with the charge to fire it with.
     fn plan_state(&self, placement: &Placement) -> PlanState {
         let (at, scale) = plan_place(placement, self.screen_offset);
-        let sources = plan::PlanSources { maps: &self.maps, fire: &self.fire, loading: &self.loading, elevation_seen: self.elevation_seen.as_ref(), hover: self.hovered(), terrain_open: self.prefs.plan_terrain_open };
+        let spot = self.spot.as_ref().filter(|s| Some(&s.0) == plan::spot_key(&self.fire).as_ref()).map_or(0, |s| s.1);
+        let sources = plan::PlanSources { maps: &self.maps, fire: &self.fire, loading: &self.loading, elevation_seen: self.elevation_seen.as_ref(), hover: self.hovered(), terrain_open: self.prefs.plan_terrain_open, spot, scenery: self.prefs.show_scenery };
         let state = plan::plan_state(at, &sources);
         // What is missing for solutions first (it passes); input not coming through after it.
         let notice = state.notice.clone().or_else(|| self.input_blocked().then(|| mtc_overlay::lang::t("notice.admin_line").to_owned()));
@@ -2471,15 +2534,16 @@ impl Hud {
         let shell = fire.shell();
         let aim = fire.aim();
         let selected = fire.selected();
-        let arc = |a: Option<mtc_ballistics::Arc>| {
+        let arc = |a: Option<mtc_ballistics::Arc>, airburst_short: bool| {
             a.map(|a| PanelArc {
                 elevation: a.elevation,
                 time_of_flight: a.time_of_flight,
                 active: aim.is_some_and(|(e, _)| e == a.elevation),
                 beyond_reach: self.beyond_reach(a.elevation),
+                airburst_short,
             })
         };
-        let solution = selected.map(|(_, s)| PanelSolution { distance_m: s.distance_m, height_m: s.height_m, azimuth: s.azimuth, low: arc(s.low), high: arc(s.high) });
+        let solution = selected.map(|(_, s)| PanelSolution { distance_m: s.distance_m, height_m: s.height_m, azimuth: s.azimuth, low: arc(s.low, s.low_airburst), high: arc(s.high, s.high_airburst) });
         let targets = fire
             .aimpoints()
             .iter()
@@ -2510,7 +2574,7 @@ impl Hud {
             targets,
             selected: fire.selected_label().map(str::to_owned),
             solution,
-            shell: shell.map(|p| p.shell.base_name()),
+            shell: shell.map(loading::ShellPick::display_name),
             load: if self.loading.is_loading() {
                 PanelLoad::Loading
             } else if self.loading.is_loaded() {
@@ -2535,9 +2599,10 @@ impl Hud {
             settings_open: self.settings_open,
             scale: self.overlay_scales.1,
             menu: self.shell_menu(),
-            shell_kind: shell.map(|p| p.shell.kind.clone()),
+            shell_kind: shell.and_then(|p| p.known_kind().map(str::to_owned)),
             charge_menu: self.loading.charge_list(self.charge_list_open),
             arc_auto: selected.and(fire.arc_is_auto()),
+            no_disperse: fire.aim_no_disperse(),
         }
     }
 }
@@ -2871,7 +2936,7 @@ fn replay(id: &str) {
     let select = arg_value("--select");
     let font_dir = roblox_font_dir();
     let mut last_render: Option<u64> = None;
-    let session = mtc_dataset::Session::open(mtc_dataset::datasets_dir().join("raw").join(id)).expect("session");
+    let session = mtc_dataset::Session::open(mtc_dataset::raw_dir().join(id)).expect("session");
     let mut cues = CueReader::new();
     let mut hint_row = hint_row::HintRowSearch::default();
     let mut picture_offset = (0, 0);
@@ -2910,6 +2975,25 @@ fn replay(id: &str) {
     if std::env::args().any(|a| a == "--under-all") {
         pipeline.look_under_every_icon();
     }
+    // `--canvas tracked|untracked` (development): before every full-map frame the canvas is put
+    // where the whole registration finds V1, as the wheel and drags (not in a recording) keep it
+    // live, and the pipeline is told that it follows them or not. The map work by step is printed
+    // at the end. `--canvas-save FILE` writes those views (frame time, zoom, origin), and
+    // `--canvas-from FILE` takes them from such a file instead of registering again: to measure the
+    // program's own time with the canvas known.
+    let canvas_mode = arg_value("--canvas").map(|v| v == "tracked");
+    let mut whole: Option<(String, mtc_vision::map::zoom::V1Registrar)> = None;
+    let mut canvas_save = arg_value("--canvas-save").map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("--canvas-save file")));
+    let canvas_from: std::collections::HashMap<u64, (f64, (f64, f64))> = arg_value("--canvas-from").map_or_else(Default::default, |p| {
+        std::fs::read_to_string(p)
+            .expect("--canvas-from file")
+            .lines()
+            .filter_map(|l| {
+                let v: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                (v.len() == 4).then(|| (v[0] as u64, (v[1], (v[2], v[3]))))
+            })
+            .collect()
+    });
     let mut aim = AimReader::new();
     // Off the reference the readout is read on its area resampled to the reference geometry.
     let aim_area = AimReader::new().wanted_region(Placement::VIRTUAL_ORIGIN);
@@ -2948,9 +3032,12 @@ fn replay(id: &str) {
     let mut work = Duration::ZERO;
     let mut processed = 0u32;
     let mut reading: Option<(f64, f64)> = None;
+    // The lowest and highest elevation read for the weapon, as live.
+    let mut elevation_seen: Option<(String, f64, f64)> = None;
     let mut last_prediction: Option<String> = None;
     let mut last_kinds: Option<String> = None;
     let mut shot_log = shots::ShotLog::default();
+    let mut fire_pressed: Option<u64> = None;
     // F presses logged by the recorder, fed as they would arrive live.
     if session.dir.join("keys.jsonl").exists() {
         loading.keys_live();
@@ -2968,19 +3055,30 @@ fn replay(id: &str) {
         })
         .map(|(t, k)| (t, k.vk))
         .peekable();
+    // Right clicks logged by the recorder, fed as they would arrive live.
+    let mut right_clicks = clicks::RightClicks::of(&session);
+    // The wheel and the left button, fed to the full map's canvas as live.
+    let mut mouse_feed = clicks::MouseFeed::of(&session);
+    // Where the left button went down, and the latest left click on V1 (up, down and up).
+    let mut left_down: Option<(i32, i32)> = None;
+    let mut left_clicked: Option<mtc_vision::map::targets::LeftClick> = None;
+    // What the frame before showed: V1 up, and "Remove marker" (the cursor on a marker).
+    let mut before_click = (false, false);
     let mut last_view: Option<mtc_vision::map::MapView> = None;
     // The configuration the loading pipeline's text reader is for.
     let mut text_layout: Option<(UiLayout, u32)> = None;
     // Roblox's text size multiple from the readout's fit (1: the default), as live.
     let mut text_factor = 1.0f32;
-    let mut card_fit = card_fit::CardTextFit::default();
-    card_fit.reset(1.0);
-    // The configuration and text size the readers at the other card text sizes were drawn for.
-    let mut others_for: Option<(UiLayout, u32)> = None;
     let mut memory_at: Option<u64> = None;
     let mut pages_released_at = 0u64;
+    let mut last_frame_ms: Option<u64> = None;
     let mut decoded = decode_ahead(frames.iter().map(|m| session.frame_path(m)).collect(), REPLAY_DECODERS);
     for meta in frames {
+        if let Some(prev) = last_frame_ms.replace(meta.t_ms)
+            && meta.t_ms > prev
+        {
+            shot_log.note_frame_interval(meta.t_ms, (meta.t_ms - prev) as f64);
+        }
         // Memory as the session goes (what the program's own heap holds, against the working set).
         if memory_at.is_none_or(|t| meta.t_ms.saturating_sub(t) >= 60_000) {
             memory_at = Some(meta.t_ms);
@@ -3002,6 +3100,7 @@ fn replay(id: &str) {
         while let Some((t, vk)) = fire_keys.next_if(|&(t, _)| t <= meta.t_ms) {
             if vk == VK_F {
                 loading.fire_key(t);
+                fire_pressed = Some(t);
             } else {
                 loading.load_key(t);
             }
@@ -3061,18 +3160,78 @@ fn replay(id: &str) {
                 last_view = now;
             }
         }
+        let to_map = |(x, y): (i32, i32)| placement.frame_to_map(mtc_vision::map::MapView::Full, (f64::from(x) + 0.5, f64::from(y) + 0.5));
+        for click in right_clicks.take(meta.t_ms, before_click.0, before_click.1, to_map) {
+            log::info!("Right click at {:.2} s, frame ({}, {}): {}", click.t_ms as f64 / 1000.0, click.pos.0, click.pos.1, click.note());
+        }
+        let (v1_before, on_marker_before) = before_click;
+        before_click = (c.shows(mtc_vision::map::MapView::Full), c.remove_hint());
         let map_origin = placement.bottom_origin();
+        pipeline.focus(meta.roblox_foreground);
+        pipeline.see(&c, meta.t_ms);
+        let at = |t: u64| replay_start + Duration::from_millis(t);
+        for input in mouse_feed.take(meta.t_ms, on_marker_before) {
+            match input {
+                clicks::CanvasInput::Wheel { t_ms, notches, pos } => pipeline.wheel(notches, to_map(pos), at(t_ms)),
+                clicks::CanvasInput::Press { t_ms, pos, on_marker } => {
+                    left_down = Some(pos);
+                    if !on_marker {
+                        pipeline.begin_pan(to_map(pos), at(t_ms));
+                    }
+                }
+                clicks::CanvasInput::Release { t_ms, pos } => {
+                    pipeline.pan_to(to_map(pos));
+                    pipeline.end_pan();
+                    if let Some(down) = left_down.take().filter(|_| v1_before) {
+                        left_clicked = Some((t_ms, to_map(down), to_map(pos)));
+                    }
+                }
+            }
+        }
+        let map_input = maps::MapInput {
+            tracked: mouse_feed.logged,
+            dragging: mouse_feed.held(),
+            left_clicked,
+            ..right_clicks.input(meta.t_ms, RIGHT_CLICK_WINDOW.as_millis() as u64)
+        };
+        if mouse_feed.held()
+            && let Some((x, y)) = meta.cursor
+        {
+            pipeline.pan_to(to_map((x, y)));
+        }
         if let Some((map_view, rect)) = pipeline.wanted(&c, map_origin, meta.t_ms) {
             let cursor = meta.cursor.map(|(x, y)| placement.frame_to_map(map_view, (f64::from(x) + 0.5, f64::from(y) + 0.5)));
             log::info!("-- {:.1}s", meta.t_ms as f64 / 1000.0);
-            if placement.is_reference() {
-                pipeline.process(&view, map_view, &c, origin, cursor, maps::MapInput::default(), meta.t_ms);
-            } else {
+            let remapped = (!placement.is_reference()).then(|| {
                 // From the frame rectangle the HUD reads back, as live.
                 let (x, y, w, h) = placement.map_source(map_view, rect, (image.width, image.height));
-                let remapped = placement.map_remap(map_view, &view.sub(x, y, w as u32, h as u32), rect);
-                pipeline.process(&remapped.view(), map_view, &c, map_origin, cursor, maps::MapInput::default(), meta.t_ms);
+                placement.map_remap(map_view, &view.sub(x, y, w as u32, h as u32), rect)
+            });
+            let (map_frame, map_at) = remapped.as_ref().map_or((view, origin), |r| (r.view(), map_origin));
+            let map_input = maps::MapInput { tracked: canvas_mode == Some(true), ..map_input };
+            if canvas_mode.is_some() && map_view == mtc_vision::map::MapView::Full && !canvas_from.is_empty() {
+                if let Some(&(zoom, origin)) = canvas_from.get(&meta.t_ms) {
+                    pipeline.place_canvas(mtc_vision::map::MapTransform::zoomed(map_view, map_at, zoom, origin));
+                }
+            } else if canvas_mode.is_some()
+                && map_view == mtc_vision::map::MapView::Full
+                && let Some(map) = pipeline.map()
+            {
+                if whole.as_ref().is_none_or(|(id, _)| *id != map.id) {
+                    whole = mtc_maps::load_reference(map).ok().map(|img| {
+                        let reference = mtc_vision::map::MapReference::from_rgba(&map.id, map.size_m(), img.width, img.height, &img.data);
+                        (map.id.clone(), mtc_vision::map::zoom::V1Registrar::new(&reference, map.grid_cell_m))
+                    });
+                }
+                if let Some(r) = whole.as_mut().and_then(|(_, w)| w.register(&map_frame, map_at, cursor)) {
+                    pipeline.place_canvas(r.transform);
+                    if let Some(out) = canvas_save.as_mut() {
+                        use std::io::Write as _;
+                        writeln!(out, "{} {} {} {}", meta.t_ms, r.transform.zoom, r.transform.origin.0, r.transform.origin.1).expect("--canvas-save write");
+                    }
+                }
             }
+            pipeline.process(&map_frame, map_view, &c, map_at, cursor, map_input, meta.t_ms);
             processed += 1;
         }
         work += started.elapsed();
@@ -3084,8 +3243,6 @@ fn replay(id: &str) {
             aim.set_line_offset(0);
             readout_fit.reset(aim_layout.readout_text());
             text_factor = 1.0;
-            card_fit.reset(1.0);
-            loading.compare_card_sizes(Some(Vec::new()), card_fit.deciding());
         }
         // The readout at its own rows (`readout_rows`), as live.
         let rp = placement.bottom_moved(readout_rows.shift());
@@ -3206,25 +3363,11 @@ fn replay(id: &str) {
                 shown.crop(x0, y0, w, h).save_png(&dir.join(format!("{}-{}x{}_{:07}.png", key.0, key.1, key.2, meta.t_ms))).expect("save");
             }
         }
-        let factor = text_factor * card_fit.factor();
-        let text_key = (placement.layout, (factor * 1000.0).round() as u32);
+        let text_key = (placement.layout, (text_factor * 1000.0).round() as u32);
         if text_layout != Some(text_key) {
             text_layout = Some(text_key);
-            let reader = if placement.is_reference() && text_key.1 == 1000 { mtc_vision::text::TextReader::new() } else { ui_text::reader_for(&font_dir, placement.layout, factor).expect("UI glyph templates") };
-            loading.set_reader(reader, placement.layout);
+            loading.set_reader(mtc_vision::text::TextReader::for_layout(&placement.layout, f64::from(text_factor)), placement.layout);
         }
-        // As live: templates at the other card text sizes once cards are left unread.
-        let others_key = (placement.layout, (text_factor * 1000.0).round() as u32);
-        let others = match card_fit.others_wanted() {
-            Some(multiples) if others_for != Some(others_key) => {
-                others_for = Some(others_key);
-                let readers: Vec<_> = multiples.into_iter().filter_map(|m| ui_text::reader_for(&font_dir, placement.layout, text_factor * m).ok().map(|r| (m, r))).collect();
-                log::info!("Loading cards ({:.1} s): templates at {} other text sizes ready to compare", meta.t_ms as f64 / 1000.0, readers.len());
-                Some(readers)
-            }
-            _ => None,
-        };
-        loading.compare_card_sizes(others, card_fit.deciding());
         // The weapon box with its group where it sits (`bottom`), as live.
         let bp = bottom_locator.place(&placement);
         let bottom = bp.bottom_origin();
@@ -3238,25 +3381,18 @@ fn replay(id: &str) {
             loading_remap += started.elapsed();
             let loading_view = remapped.as_ref().map_or(view, |r| r.view());
             let drop = drop_period.is_some_and(|p| meta.t_ms % p < p / 2) && matches!(result, AimResult::Read(_));
-            let at = if drop { None } else { label_x(&result) };
+            let at = if drop { None } else { label_centre(&result) };
             loading.watch_label(hold.is_some());
-            loading.process(&loading_view, bottom, at, hold.as_ref().map(|h| h.1), c.shows(mtc_vision::map::MapView::Full), meta.t_ms);
-            if let Some(health) = loading.take_text_health() {
-                diag::note(diag::Event::Health(diag::Health::Cards(health.cards as u32, health.read as u32)));
-                let deciding = card_fit.deciding();
-                if let Some(f) = card_fit.note(&health) {
-                    log::info!("Loading cards ({:.1} s): {}; templates drawn at {f:.2} times the configuration's text size from now on", meta.t_ms as f64 / 1000.0, health.describe());
-                } else if deciding && !card_fit.deciding() && health.read < health.cards {
-                    log::info!("Loading cards ({:.1} s): {}; no other text size read more, the size in use is kept", meta.t_ms as f64 / 1000.0, health.describe());
-                }
+            loading.set_countdown_box(bp.countdown_box());
+            loading.process(&loading_view, &mtc_vision::layout::Screen { view, placement: bp }, bottom, at, hold.as_ref().map(|h| h.1), c.shows(mtc_vision::map::MapView::Full), meta.t_ms);
+            if let Some((cards, read)) = loading.take_text_health() {
+                diag::note(diag::Event::Health(diag::Health::Cards(cards as u32, read as u32)));
             }
             if log_cards && let Some(line) = loading.menu_line(meta.t_ms) {
                 log::info!("[cards] {}x{}@{} {line}", placement.layout.width, placement.layout.height, placement.layout.dpi);
             }
             let gunner_view = matches!(result, AimResult::Read(_)) && c.primary() == Some(mtc_vision::map::MapView::Mini) && !c.scoped();
-            if bottom_locator.observe(&loading_view, bottom, gunner_view, meta.t_ms).is_some() {
-                loading.forget_places();
-            }
+            bottom_locator.observe(&loading_view, bottom, gunner_view, meta.t_ms);
             loading_work += started.elapsed();
             loading_reads += 1;
             // What each card of the menu can be (the charge marks' shells), when it changes.
@@ -3277,24 +3413,16 @@ fn replay(id: &str) {
                 }
             }
         }
-        let client = placement.seats_client((origin.0, origin.1, o.width as u32, o.height as u32));
         let seat = frame_seat(&result, &loading, meta.t_ms);
-        if let Some((rx, ry, rw, rh)) = seat_watch.wanted(client, seat, meta.t_ms) {
-            if placement.is_reference() {
-                seat_watch.process(&view, client, seat, meta.t_ms);
-            } else {
-                let rect = (rx, ry, rw as i32, rh as i32);
-                let (x, y, w, h) = placement.seats_source(rect, (image.width, image.height));
-                let remapped = placement.seats_remap(&view.sub(x, y, w as u32, h as u32), rect);
-                seat_watch.process(&remapped.view(), client, seat, meta.t_ms);
-            }
+        while let Some((x, y, w, h)) = seat_watch.wanted(&placement, (image.width, image.height), seat, meta.t_ms) {
+            seat_watch.process(&view.sub(x, y, w as u32, h as u32), &placement, seat, meta.t_ms);
         }
         let gunner = seat_watch.gunner_now() && !c.shows(mtc_vision::map::MapView::Full);
         let readout_scale = aim.scale().label.1 / aim_layout.readout_text().label.1;
         watch_missing(&mut missing_watch, &bottom_locator, readout_rows.shift().1, gunner, (loading.is_artillery(), !matches!(result, AimResult::Absent)), readout_scale, meta.t_ms);
         status_watch.update(status::Seen { admin: false, readout_missing: missing_watch.missing_long(meta.t_ms), map_data_failed: false, map_unknown: pipeline.unrecognised(), readout_read: matches!(result, AimResult::Read(_)) });
         if let Some(d) = stats_record.as_mut() {
-            d.config((placement.layout.width, placement.layout.height), placement.layout.dpi, None);
+            d.config((placement.layout.width, placement.layout.height), placement.layout.dpi, None, None);
             d.take_events();
         }
         if coverage {
@@ -3312,7 +3440,7 @@ fn replay(id: &str) {
                 AimResult::Read(r) if !drop => {
                     seen_ms = Some(meta.t_ms);
                     *read_by_weapon.entry((format!("{} bar {}", loading.weapon().unwrap_or("none"), loading.gunner_seen(meta.t_ms)), loading.is_artillery())).or_default() += 1;
-                    hold = loading.weapon().filter(|_| loading.is_artillery()).map(|w| (w.to_owned(), r.label_x));
+                    hold = loading.weapon().filter(|_| loading.is_artillery()).map(|w| (w.to_owned(), r.anchor_x));
                     if let Some(a) = kept_since.take() {
                         kept_stretches.push((a, meta.t_ms));
                     }
@@ -3347,9 +3475,13 @@ fn replay(id: &str) {
             }
         }
         if let Some(label) = &select {
-            fire.select(label);
+            fire.select_listed(label);
         }
-        fire.update(&pipeline, loading.shell());
+        if let (AimResult::Read(r), Some(weapon)) = (&result, loading.weapon()) {
+            plan::see_elevation(&mut elevation_seen, weapon, r.elevation);
+        }
+        fire.set_elevation_range(plan::gun_range(&loading, elevation_seen.as_ref()));
+        fire.update(&pipeline, loading.shell(), seat_watch.own_seat());
         reading = match &result {
             AimResult::Read(r) => Some((r.elevation, r.azimuth)),
             AimResult::Unreadable { .. } => reading,
@@ -3358,7 +3490,18 @@ fn replay(id: &str) {
         fire.predict(reading);
         let (seat_changes, driver_entries) = seat_watch.seat_changes();
         shot_log.note_counters(seat_changes, driver_entries, 0);
-        shot_log.update(meta.t_ms, reading, &mut loading, &mut pipeline, &fire);
+        let pressed = fire_pressed.take();
+        let mut ring_read: Option<Option<f32>> = None;
+        if let Some(key_ms) = pressed {
+            let health = mtc_vision::gun_ring::read(&view, &placement, text_factor).map(|r| r.health);
+            shot_log.barrel_at_press(key_ms, health);
+            ring_read = Some(health);
+        }
+        shot_log.update(meta.t_ms, reading, &mut loading, &mut pipeline, &fire, seat_watch.own_seat());
+        if shot_log.barrel_wanted() {
+            let health = ring_read.unwrap_or_else(|| mtc_vision::gun_ring::read(&view, &placement, text_factor).map(|r| r.health));
+            shot_log.barrel_read(health);
+        }
         for settled in shot_log.take_settled().into_iter().filter(shots::Settled::worth_pictures) {
             log::info!("{}", settled.describe());
         }
@@ -3399,7 +3542,7 @@ fn replay(id: &str) {
             let mut right = 0;
             if marks.planning.is_some() {
                 let (at, scale) = plan_place(&placement, (0, 0));
-                let sources = plan::PlanSources { maps: &pipeline, fire: &fire, loading: &loading, elevation_seen: None, hover: None, terrain_open: true };
+                let sources = plan::PlanSources { maps: &pipeline, fire: &fire, loading: &loading, elevation_seen: elevation_seen.as_ref(), hover: None, terrain_open: true, spot: 0, scenery: true };
                 let layer = mtc_overlay::render_plan(&font_dir, &PlanState { scale, ..plan::plan_state(at, &sources) }).expect("render plan");
                 right = layer.x + layer.width as i32 + 16;
                 layers.push(layer);
@@ -3435,6 +3578,11 @@ fn replay(id: &str) {
     }
     shot_log.flush();
     log::info!("Replay done: {processed} map views processed, {:.1} ms on average", work.as_secs_f64() * 1000.0 / f64::from(processed.max(1)));
+    if canvas_mode.is_some() {
+        for (view, step, ms, n) in pipeline.take_laps() {
+            log::info!("[map work] {view} {step}: {n} times, {:.2} ms each, {:.0} ms in all", ms / f64::from(n.max(1)), ms);
+        }
+    }
     if let Some(mut d) = stats_record {
         d.take_events();
         for c in d.run_record(std::collections::BTreeMap::new()).configs {
@@ -3902,6 +4050,18 @@ mod report_tests {
         assert!(summary.contains("No Roblox window found") && summary.contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(&bytes[..4], b"PK\x03\x04");
         assert!(bytes.windows(10).any(|w| w == b"report.txt"));
+    }
+}
+
+#[cfg(test)]
+mod v1_log_tests {
+    use mtc_input::MouseButton::{Left, Middle, Right};
+
+    /// The right and the middle button are told apart in the V1 log.
+    #[test]
+    fn each_button_has_its_own_name() {
+        let names: Vec<&str> = [Left, Right, Middle].into_iter().flat_map(|b| [super::v1_log_button(b, true), super::v1_log_button(b, false)]).collect();
+        assert_eq!(names, ["left_down", "left_up", "right_down", "right_up", "middle_down", "middle_up"]);
     }
 }
 

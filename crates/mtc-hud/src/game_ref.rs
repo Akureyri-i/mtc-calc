@@ -5,7 +5,8 @@
 //! from `OPENINGS` openings their per-pixel median drops what moves (vehicles, teammates, markers,
 //! X) and keeps what stays (the objectives and the spawn boxes, which are part of the map); it is
 //! saved next to the downloaded reference and used from then on. Should the game redraw the map,
-//! the 1× check fails on `RECHECK_MISSES` openings in a row and it is made again.
+//! the 1× check fails on `RECHECK_MISSES` openings in a row and it is made again. None is made or
+//! used for a map whose picture is the game's own already (`mtc_maps::has_game_picture`).
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,8 @@ pub struct GameReference {
     frames: Vec<Vec<u8>>,
     openings: Vec<u32>,
     last_take: Option<Instant>,
+    /// The map's picture is not the game's own, so one is worth making.
+    wanted: bool,
     /// A game-made reference exists and the registrar uses it.
     pub in_use: bool,
     misses: u32,
@@ -40,13 +43,14 @@ pub struct GameReference {
 
 impl GameReference {
     pub fn for_map(info: &MapInfo) -> Self {
-        Self { frames: Vec::new(), openings: Vec::new(), last_take: None, in_use: mtc_maps::game_reference_path(info).exists(), misses: 0, checked: None }
+        let wanted = !mtc_maps::has_game_picture(info);
+        Self { frames: Vec::new(), openings: Vec::new(), last_take: None, wanted, in_use: wanted && mtc_maps::game_reference_path(info).exists(), misses: 0, checked: None }
     }
 
     /// A V1 frame the canvas puts at 1× (`base`: the fixed 1× transform), from opening `opening`.
     /// Kept when due; when enough are kept, the reference is made and saved: its path.
     pub fn offer(&mut self, info: &MapInfo, frame: &FrameView, base: &MapTransform, opening: u32, now: Instant) -> Option<std::path::PathBuf> {
-        if self.in_use || self.openings.contains(&opening) || self.last_take.is_some_and(|t| now.duration_since(t) < APART) {
+        if !self.wanted || self.in_use || self.openings.contains(&opening) || self.last_take.is_some_and(|t| now.duration_since(t) < APART) {
             return None;
         }
         self.frames.push(crop(frame, base)?);

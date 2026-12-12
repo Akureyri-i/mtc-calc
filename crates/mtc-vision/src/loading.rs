@@ -13,7 +13,8 @@
 //! then reported as hidden.
 
 use crate::bar::BarLayout;
-use crate::text::{TextReader, TextStyle};
+use crate::layout::Screen;
+use crate::text::{Edge, TextReader, TextStyle};
 use crate::view::FrameView;
 
 /// Card midline of a single card (frame x; cards are centred on screen) and card pitch.
@@ -64,26 +65,104 @@ const COUNTDOWN_BLACK_MAX: u8 = 12;
 pub struct CountdownBox {
     pub interior: (i32, i32, i32, i32),
     pub edges: [(i32, i32); 2],
+    /// The key cap left of the bar (left, top, right, bottom), where one shows.
+    pub key: (i32, i32, i32, i32),
+}
+
+impl CountdownBox {
+    /// The same box `dx`, `dy` px over.
+    pub fn moved(&self, (dx, dy): (i32, i32)) -> Self {
+        let (x0, y0, x1, y1) = self.interior;
+        let (k0, k1, k2, k3) = self.key;
+        Self { interior: (x0 + dx, y0 + dy, x1 + dx, y1 + dy), edges: self.edges.map(|(i, o)| (i + dx, o + dx)), key: (k0 + dx, k1 + dy, k2 + dx, k3 + dy) }
+    }
 }
 
 /// Where the countdown bar is at the reference configuration.
-pub const COUNTDOWN_BOX: CountdownBox = CountdownBox { interior: COUNTDOWN, edges: COUNTDOWN_EDGES };
+pub const COUNTDOWN_BOX: CountdownBox = CountdownBox { interior: COUNTDOWN, edges: COUNTDOWN_EDGES, key: COUNTDOWN_KEY };
+/// The key cap at the reference: 45 px square, its right edge 15 px left of the bar's box, centred
+/// on its rows.
+const COUNTDOWN_KEY: (i32, i32, i32, i32) = (995, 985, 1040, 1030);
 
-/// Off the reference configuration the countdown bar does not follow the bottom group's rule: at
-/// 100 % 1920x1080 it was 300 px wide (296 logical px at the reference, 300 there) with its top
-/// at client y 805, which mapped to the reference geometry is 419 px wide and 47 px higher than at
-/// the reference. So it is found where it shows (`find_countdown`):
-/// centred on the client as at the reference, in these rows (client y, reference geometry), as
-/// wide and as tall as this (px), its rows' runs of bar pixels through the middle agreeing on both
-/// ends.
-const COUNTDOWN_SEARCH_Y: (i32, i32) = (840, 1110);
-const COUNTDOWN_SEARCH_WIDTH: (i32, i32) = (300, 640);
-const COUNTDOWN_SEARCH_HEIGHT: (i32, i32) = (14, 44);
-/// Pixels off the bar's colours a run may cross: the loader's quick-reload mark (9 px wide mapped
-/// from 100 % 1920x1080), the green line at the fill's end and the seconds' edges.
-const COUNTDOWN_SEARCH_GAP: i32 = 14;
-/// Bar pixels in a row that end a gap.
-const COUNTDOWN_SEARCH_SOLID: i32 = 3;
+/// The key shown left of the countdown's bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountdownKey {
+    /// X: ammo moved between racks. Its bar looks like a loading's but is none.
+    Move,
+    /// E: the quick-reload window on the loader's seat.
+    QuickReload,
+}
+
+/// Key cap templates at the reference scale (`tools/vision/make_key_caps.py`): luma over black
+/// and opacity, X then E.
+const KEY_CAPS: &[u8] = include_bytes!("../assets/key_caps.gray");
+const KEY_CAP_SIDE: usize = 45;
+/// A cap has to correlate this well with its template, and better than with the other's by this.
+const KEY_MIN_SCORE: f32 = 0.7;
+const KEY_LEAD: f32 = 0.05;
+/// Px the cap is looked for round its place.
+const KEY_REACH: i32 = 2;
+
+/// The key cap left of the countdown bar at `bar`, if one shows.
+pub fn countdown_key(view: &FrameView, client_origin: (i32, i32), bar: &CountdownBox) -> Option<CountdownKey> {
+    let (l, t, r, _) = bar.key;
+    let side = (r - l).max(4);
+    let (x0, y0) = (l + client_origin.0 - KEY_REACH, t + client_origin.1 - KEY_REACH);
+    let span = side + 2 * KEY_REACH;
+    if !view.covers(x0, y0, span, span) {
+        return None;
+    }
+    // Each template resampled to the cap's size, over the black a cap's corners show.
+    let template = |k: usize| -> Vec<f32> {
+        let plane = |i: usize| &KEY_CAPS[(2 * k + i) * KEY_CAP_SIDE * KEY_CAP_SIDE..][..KEY_CAP_SIDE * KEY_CAP_SIDE];
+        let luma = plane(0);
+        let at = |x: usize, y: usize| f32::from(luma[y * KEY_CAP_SIDE + x]);
+        let scale = KEY_CAP_SIDE as f32 / side as f32;
+        (0..side * side)
+            .map(|i| {
+                let (sx, sy) = ((((i as i32 % side) as f32 + 0.5) * scale - 0.5).clamp(0.0, 44.0), (((i as i32 / side) as f32 + 0.5) * scale - 0.5).clamp(0.0, 44.0));
+                let (x, y) = (sx.floor() as usize, sy.floor() as usize);
+                let (fx, fy) = (sx - x as f32, sy - y as f32);
+                let (x1, y1) = ((x + 1).min(44), (y + 1).min(44));
+                at(x, y) * (1.0 - fx) * (1.0 - fy) + at(x1, y) * fx * (1.0 - fy) + at(x, y1) * (1.0 - fx) * fy + at(x1, y1) * fx * fy
+            })
+            .collect()
+    };
+    let luma: Vec<f32> = (0..span * span).map(|i| view.luma(x0 + i % span, y0 + i / span)).collect();
+    let score = |t: &[f32]| {
+        let n = t.len() as f32;
+        let (ts, ts2) = t.iter().fold((0.0f32, 0.0f32), |(a, b), &v| (a + v, b + v * v));
+        let tvar = ts2 - ts * ts / n;
+        let mut best = f32::MIN;
+        for dy in 0..=2 * KEY_REACH {
+            for dx in 0..=2 * KEY_REACH {
+                let (mut s, mut s2, mut st) = (0.0f32, 0.0f32, 0.0f32);
+                for y in 0..side {
+                    for x in 0..side {
+                        let v = luma[((dy + y) * span + dx + x) as usize];
+                        s += v;
+                        s2 += v * v;
+                        st += v * t[(y * side + x) as usize];
+                    }
+                }
+                let var = s2 - s * s / n;
+                if var > 0.0 && tvar > 0.0 {
+                    best = best.max((st - s * ts / n) / (var * tvar).sqrt());
+                }
+            }
+        }
+        best
+    };
+    let (x, e) = (score(&template(0)), score(&template(1)));
+    if x >= KEY_MIN_SCORE && x >= e + KEY_LEAD {
+        Some(CountdownKey::Move)
+    } else if e >= KEY_MIN_SCORE && e >= x + KEY_LEAD {
+        Some(CountdownKey::QuickReload)
+    } else {
+        None
+    }
+}
+
 /// Hover detail box: about 381 px wide, centred on the hovered card, bottom just above the
 /// number row; dark and nearly neutral, about (12, 16, 20). Checked band above the number row.
 const DETAIL_HALF_WIDTH: f64 = 191.0;
@@ -523,7 +602,10 @@ fn read_charge(view: &FrameView, centre_x: f64, top_y: i32) -> CardCharge {
     let filled = |k: usize| {
         let y0 = top_y + (CHARGE_TOP + CHARGE_ROW * k as f64) as i32 + 4;
         let y1 = top_y + (CHARGE_TOP + CHARGE_ROW * (k + 1) as f64) as i32 - 4;
-        let total = ((x1 - x0) * (y1 - y0)).max(1);
+        if x1 <= x0 || y1 <= y0 || !view.covers(x0, y0, x1 - x0, y1 - y0) {
+            return 0.0;
+        }
+        let total = (x1 - x0) * (y1 - y0);
         let yellow = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| is_selected_fill(view.px(x, y))).count();
         yellow as f64 / f64::from(total)
     };
@@ -583,8 +665,7 @@ pub fn gunner_strip_highlight(view: &FrameView, client_origin: (i32, i32), layou
     Some(lit)
 }
 
-/// Shell type icons of the gunner's bar, from the game's icon library (whose file names are the
-/// shell data's types). In a loaded cell the icon fills a
+/// Shell type icons of the gunner's bar (keyed by shell data type). In a loaded cell the icon fills a
 /// square `ICON_SIDE` px wide, `ICON_LEFT` px in from the left end of the yellow header, top at
 /// client y `ICON_TOP` (fitted on a crew-loading recording: HE 0.96, proximity fuze 0.87, time
 /// fuze 0.77, smoke 0.96 against at most 0.65 for any other icon). The loaded slot's icon and its
@@ -602,6 +683,12 @@ const ICON_LEFT: i32 = 3;
 /// the icon, below the capsule.
 const ICON_BACKGROUND_ROWS: (i32, i32) = (1240, 1250);
 const ICON_BACKGROUND_COLUMNS: (i32, i32) = (3, 10);
+/// Top of a loading card's shell icon (client y, gunner seat; shifts with the menu's seat).
+const CARD_ICON_TOP: i32 = 901;
+/// Where a loading card's background is sampled relative to the icon's top-left corner: inside the
+/// card's left margin, below the charge capsule and clear of the icon and card border.
+const CARD_ICON_BACKGROUND_ROWS: (i32, i32) = (25, 45);
+const CARD_ICON_BACKGROUND_COLUMNS: (i32, i32) = (-14, -4);
 /// A match needs this correlation and this lead over the next icon.
 const ICON_MIN_SCORE: f32 = 0.6;
 const ICON_MIN_MARGIN: f32 = 0.1;
@@ -666,6 +753,16 @@ impl ShellIcons {
         Self { side, icons }
     }
 
+    /// Width and height of each icon in the library (reference px).
+    pub fn side(&self) -> usize {
+        self.side
+    }
+
+    /// Premultiplied luma (0–255) and opacity (0–1) of icon `name` in the library.
+    pub fn icon_layer(&self, name: &str) -> Option<(&[f32], &[f32])> {
+        self.icons.iter().find(|(n, _, _)| n == name).map(|(_, p, a)| (p.as_slice(), a.as_slice()))
+    }
+
     /// The icon on slot `slot` of the gunner's bar, when the slot is the loaded (highlighted) one.
     pub fn read(&self, view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> Option<IconMatch> {
         self.read_among(view, client_origin, layout, slot, None)
@@ -677,8 +774,24 @@ impl ShellIcons {
     /// the library, such as a rocket's own).
     pub fn read_among(&self, view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize, kinds: Option<&[&str]>) -> Option<IconMatch> {
         let scores = self.scores(view, client_origin, layout, slot)?;
+        Self::pick_among(&scores, kinds)
+    }
+
+    /// The icon on card `card_index` of the loading menu (`MenuSeat::Gunner`, `Loader` or
+    /// `Dismounted`).
+    pub fn read_card(&self, view: &FrameView, client_origin: (i32, i32), menu: &Menu, card_index: usize) -> Option<IconMatch> {
+        self.read_card_among(view, client_origin, menu, card_index, None)
+    }
+
+    /// `read_card` among the icons of the shell types in `kinds`.
+    pub fn read_card_among(&self, view: &FrameView, client_origin: (i32, i32), menu: &Menu, card_index: usize, kinds: Option<&[&str]>) -> Option<IconMatch> {
+        let scores = self.card_scores(view, client_origin, menu, card_index)?;
+        Self::pick_among(&scores, kinds)
+    }
+
+    fn pick_among(scores: &[(f32, String)], kinds: Option<&[&str]>) -> Option<IconMatch> {
         let allowed = |name: &str| kinds.is_none_or(|k| k.contains(&icon_kind(name)));
-        let overall = scores[0].0;
+        let overall = scores.first()?.0;
         let mut among = scores.iter().filter(|(_, n)| allowed(n));
         let &(best, ref name) = among.next()?;
         let margin = best - among.next().map_or(0.0, |s| s.0);
@@ -696,20 +809,50 @@ impl ShellIcons {
         if !view.covers(left, top, n, n) {
             return None;
         }
-        let luma = |x: i32, y: i32| {
-            let [r, g, b] = view.px(x, y);
-            0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
-        };
         let mut background: Vec<f32> = (ICON_BACKGROUND_ROWS.0..ICON_BACKGROUND_ROWS.1)
             .flat_map(|y| (ICON_BACKGROUND_COLUMNS.0..ICON_BACKGROUND_COLUMNS.1).map(move |dx| (x0 + dx, client_origin.1 + y)))
             .filter(|&(x, y)| view.covers(x, y, 1, 1))
-            .map(|(x, y)| luma(x, y))
+            .map(|(x, y)| Self::luma(view, x, y))
             .collect();
         background.sort_by(f32::total_cmp);
         let bg = *background.get(background.len() / 2)?;
+        Some(self.score_box(view, left, top, bg))
+    }
+
+    /// Correlation of loading card `card_index`'s icon with every icon of the library, best first.
+    pub fn card_scores(&self, view: &FrameView, client_origin: (i32, i32), menu: &Menu, card_index: usize) -> Option<Vec<(f32, String)>> {
+        let card = menu.cards.get(card_index)?;
+        let shift = match menu.seat {
+            MenuSeat::Gunner => 0,
+            MenuSeat::Loader => LOADER_SHIFT,
+            MenuSeat::Dismounted => DISMOUNTED_SHIFT,
+        };
+        let n = self.side as i32;
+        let left = card.centre_x.round() as i32 - n / 2;
+        let top = client_origin.1 + shift + CARD_ICON_TOP;
+        if !view.covers(left, top, n, n) {
+            return None;
+        }
+        let mut background: Vec<f32> = (CARD_ICON_BACKGROUND_ROWS.0..CARD_ICON_BACKGROUND_ROWS.1)
+            .flat_map(|dy| (CARD_ICON_BACKGROUND_COLUMNS.0..CARD_ICON_BACKGROUND_COLUMNS.1).map(move |dx| (left + dx, top + dy)))
+            .filter(|&(x, y)| view.covers(x, y, 1, 1))
+            .map(|(x, y)| Self::luma(view, x, y))
+            .collect();
+        background.sort_by(f32::total_cmp);
+        let bg = *background.get(background.len() / 2)?;
+        Some(self.score_box(view, left, top, bg))
+    }
+
+    fn luma(view: &FrameView, x: i32, y: i32) -> f32 {
+        let [r, g, b] = view.px(x, y);
+        0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
+    }
+
+    fn score_box(&self, view: &FrameView, left: i32, top: i32, bg: f32) -> Vec<(f32, String)> {
+        let n = self.side as i32;
         // The middle three fifths of the rows: the charge capsule sits above, the count below.
         let rows = self.side / 5..self.side * 4 / 5;
-        let cell_values: Vec<f32> = rows.clone().flat_map(|y| (0..n).map(move |x| (x, y))).map(|(x, y)| luma(left + x, top + y as i32)).collect();
+        let cell_values: Vec<f32> = rows.clone().flat_map(|y| (0..n).map(move |x| (x, y))).map(|(x, y)| Self::luma(view, left + x, top + y as i32)).collect();
         let mut scores: Vec<(f32, String)> = self
             .icons
             .iter()
@@ -719,7 +862,7 @@ impl ShellIcons {
             })
             .collect();
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Some(scores)
+        scores
     }
 }
 
@@ -787,14 +930,35 @@ pub struct CardText {
     pub matched: Option<(f32, f32)>,
 }
 
+/// A weapon label drawn as the engine draws it (`TextReader::match_drawn`) needs this correlation
+/// and lead over the runner-up.
+const DRAWN_WEAPON: (f32, f32) = (0.72, 0.06);
 /// A card name matched against whole strings needs this mean glyph score (measured on the
 /// labelled menus, `examples/card_texts.rs`).
 const MATCH_MIN_SCORE: f32 = 0.5;
+/// Card text on the screen (bottom group px from the card's midline, client rows, gunner seat):
+/// the name's left edge and its line's middle, the field it is compared over; the velocity's
+/// right edge, middle and field.
+const NAME_AT: (f64, f64) = (-59.0, 1024.0);
+const NAME_SPAN: (f64, f64) = (-62.0, 66.0);
+/// The name's label is 76 units of the gunner HUD wide (121 px at the reference).
+const NAME_WIDTH: f64 = 76.0 * 1.595_556;
+const VALUE_AT: (f64, f64) = (59.0, 1078.0);
+const VALUE_SPAN: (f64, f64) = (-20.0, 65.0);
+/// A name drawn as the engine draws it correlating this well with the screen is the card's (the
+/// right one 0.84-0.96 on 6 374 recorded cards).
+const DRAWN_NAME_MIN: f32 = 0.7;
+/// A velocity: its correlation, and its lead over the next value when the free reading does not
+/// agree ("684" and "864" are close).
+const DRAWN_VALUE: (f32, f32) = (0.6, 0.05);
 /// A VEL value read as a number the shells do not fly at is replaced by the best of theirs only
 /// when that scores this (a true value scores about 0.9; one wrong digit of three costs about a
 /// third) and leads the next by this much.
 const VELOCITY_MATCH_MIN_SCORE: f32 = 0.8;
 const VELOCITY_MATCH_MIN_LEAD: f32 = 0.05;
+/// The same for the whole value with its unit, whose thin slash and small letters score less: on a
+/// card where the digits ran into the unit the right one scored 0.66 and no other fitted.
+const VELOCITY_LINE: (f32, f32) = (0.6, 0.1);
 
 fn menu_shift(seat: MenuSeat) -> i32 {
     match seat {
@@ -819,10 +983,13 @@ pub fn read_card_texts(view: &FrameView, client_origin: (i32, i32), menu: &Menu,
         .collect()
 }
 
-/// As `read_card_texts`, against the data: the VEL value, when the number read is not one the
+/// As `read_card_texts`, against the data, each line first compared whole on `screen` with the
+/// strings it can show drawn as the engine draws them (`TextReader::match_drawn`): the velocities
+/// the weapons' shells fly at, then the names a card can show at that velocity and its width.
+/// Where that does not decide, as before: the VEL value, when the number read is not one the
 /// weapons' shells fly at, compared with those (`velocities`, e.g. `mtc_ammo::AmmoData::
 /// card_velocities`) and taken when one scores `VELOCITY_MATCH_MIN_SCORE` and leads the next by
-/// `VELOCITY_MATCH_MIN_LEAD` ("259" read "239" on the Centurion AVRE's card); the name compared with
+/// `VELOCITY_MATCH_MIN_LEAD` ("259" read "239" on the Centurion AVRE's card), else unread; the name compared with
 /// the whole strings a card can show at that velocity (`candidates`, e.g. `mtc_ammo::AmmoData::
 /// card_texts`), the best when it scores `MATCH_MIN_SCORE` or more, else read glyph by glyph.
 pub fn read_card_texts_among(
@@ -832,30 +999,69 @@ pub fn read_card_texts_among(
     reader: &TextReader,
     velocities: &dyn Fn() -> Vec<u32>,
     candidates: &dyn Fn(Option<u32>) -> Vec<String>,
+    screen: &Screen,
 ) -> Vec<CardText> {
     let top = client_origin.1 + menu_shift(menu.seat);
     let text_box = |c: f64, (l, r, y0, y1): (f64, f64, i32, i32)| ((c + l) as i32, top + y0, (c + r) as i32, top + y1);
     let known = velocities();
+    // On the screen: an edge, the line's middle row and the field's span.
+    let field = |c: f64, (edge, middle): (f64, f64), (l, r): (f64, f64)| {
+        let at = |x: f64| screen.at((c + x, f64::from(top) + middle));
+        (at(edge), (at(l).0, at(r).0))
+    };
+    let lead = |scored: &[(usize, f32)], (min, lead): (f32, f32)| scored.first().filter(|&&(_, s)| s >= min && scored.get(1).is_none_or(|n| s - n.1 >= lead)).map(|&(i, _)| i);
     menu.cards
         .iter()
         .map(|card| {
             let value_box = text_box(card.centre_x, VALUE_BOX);
             let mut velocity = reader.read_number(view, TextStyle::Value, value_box, TEXT_MIN_INK);
+            // Compared whole when the free reading is none of the shells' values.
             if !known.is_empty() && velocity.is_none_or(|v| !known.contains(&v)) {
-                let words: Vec<String> = known.iter().map(u32::to_string).collect();
-                let scored = reader.match_leading(view, TextStyle::Value, value_box, TEXT_MIN_INK, &words);
-                if let Some(&(i, score)) = scored.first()
-                    && score >= VELOCITY_MATCH_MIN_SCORE
-                    && scored.get(1).is_none_or(|next| score - next.1 >= VELOCITY_MATCH_MIN_LEAD)
+                let lines: Vec<String> = known.iter().map(|v| format!("{v} m/s")).collect();
+                let ((x, y), span) = field(card.centre_x, VALUE_AT, VALUE_SPAN);
+                let scored = reader.match_drawn(&screen.view, TextStyle::Value, Edge::Right(x), y, span, &lines);
+                // A value the free reading agrees with, or one well ahead of the rest.
+                if let Some(&(i, _)) = scored.first().filter(|&&(_, s)| s >= DRAWN_VALUE.0)
+                    && (velocity == Some(known[i]) || lead(&scored, DRAWN_VALUE).is_some())
                 {
                     velocity = Some(known[i]);
                 }
             }
-            let names = candidates(velocity);
-            let scored = reader.match_line(view, TextStyle::Name, text_box(card.centre_x, NAME_BOX), TEXT_MIN_INK, &names);
+            if !known.is_empty() && velocity.is_none_or(|v| !known.contains(&v)) {
+                let best = |scored: Vec<(usize, f32)>, (min, lead): (f32, f32)| {
+                    let &(i, score) = scored.first()?;
+                    (score >= min && scored.get(1).is_none_or(|next| score - next.1 >= lead)).then(|| known[i])
+                };
+                let words: Vec<String> = known.iter().map(u32::to_string).collect();
+                let lines: Vec<String> = known.iter().map(|v| format!("{v} m/s")).collect();
+                // A number the data does not have is none: better unread than misread.
+                velocity = best(reader.match_leading(view, TextStyle::Value, value_box, TEXT_MIN_INK, &words), (VELOCITY_MATCH_MIN_SCORE, VELOCITY_MATCH_MIN_LEAD))
+                    // Its unit drawn close up to it.
+                    .or_else(|| best(reader.match_line(view, TextStyle::Value, value_box, TEXT_MIN_INK, &lines), VELOCITY_LINE));
+            }
+            let all = candidates(velocity);
+            let ((x, y), span) = field(card.centre_x, NAME_AT, NAME_SPAN);
+            // The card shows a name whole when it fits its label, else cut short with "..." where
+            // the next character would not fit: a trailing space is dropped, and the game's
+            // kerning/advances can lay text out slightly wider than font advances alone.
+            let label = screen.at((card.centre_x + NAME_AT.0 + NAME_WIDTH, 0.0)).0 - x;
+            let em = reader.drawn_width(TextStyle::Name, "W");
+            let shown: Vec<String> = all
+                .iter()
+                .filter(|n| {
+                    let w = reader.drawn_width(TextStyle::Name, n);
+                    w <= label + 1.0 && (!n.ends_with("...") || w >= label - 2.0 * em)
+                })
+                .cloned()
+                .collect();
+            let drawn = reader.match_drawn(&screen.view, TextStyle::Name, Edge::Left(x), y, span, &shown);
+            if let Some(&(i, score)) = drawn.first().filter(|&&(_, s)| s >= DRAWN_NAME_MIN) {
+                return CardText { name: Some(shown[i].clone()), velocity, matched: Some((score, drawn.get(1).map_or(f32::NAN, |s| s.1))) };
+            }
+            let scored = reader.match_line(view, TextStyle::Name, text_box(card.centre_x, NAME_BOX), TEXT_MIN_INK, &all);
             match scored.first() {
                 Some(&(i, score)) if score >= MATCH_MIN_SCORE => {
-                    CardText { name: Some(names[i].clone()), velocity, matched: Some((score, scored.get(1).map_or(f32::NAN, |s| s.1))) }
+                    CardText { name: Some(all[i].clone()), velocity, matched: Some((score, scored.get(1).map_or(f32::NAN, |s| s.1))) }
                 }
                 _ => CardText { name: reader.read(view, TextStyle::Name, text_box(card.centre_x, NAME_BOX), TEXT_MIN_INK), velocity, matched: None },
             }
@@ -966,41 +1172,126 @@ pub fn label_by_normalised<'a>(text: &str, candidates: &'a [String]) -> Option<&
     found.next().is_none().then_some(first)
 }
 
+/// Horizontal ink span (left, right, exclusive; screen px) of the light text inside the box
+/// `(sx0..sx1, sy0..sy1)` on `view`, using the same adaptive floor as the text reader.
+fn screen_ink_span(view: &FrameView, sx0: f64, sy0: f64, sx1: f64, sy1: f64) -> Option<(f64, f64)> {
+    let x0 = (sx0 + 1.0).ceil() as i32;
+    let x1 = (sx1 - 1.0).floor() as i32;
+    let y0 = (sy0 + 1.0).ceil() as i32;
+    let y1 = (sy1 - 1.0).floor() as i32;
+    if x1 <= x0 || y1 <= y0 || !view.covers(x0, y0, x1 - x0, y1 - y0) {
+        return None;
+    }
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut grey = Vec::with_capacity(w * h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = view.px(x, y);
+            grey.push(p[0].min(p[1]).min(p[2]));
+        }
+    }
+    let mut sorted = grey.clone();
+    sorted.sort_unstable();
+    let bg = f32::from(sorted[sorted.len() / 2]);
+    let hi = f32::from(sorted[sorted.len() * 98 / 100]);
+    let floor = f32::from(TEXT_MIN_INK).max(bg + 0.45 * (hi - bg));
+    let inked = |col: usize| (0..h).any(|row| f32::from(grey[row * w + col]) >= floor);
+    let first = (0..w).find(|&c| inked(c))?;
+    let last = (0..w).rfind(|&c| inked(c))?;
+    Some((f64::from(x0) + first as f64, f64::from(x0) + (last + 1) as f64))
+}
+
+/// Matches the gunner's weapon box `rect` (in reference geometry) whole against width-compatible
+/// `candidates` directly on raw `screen` pixels with `TextReader::match_drawn`.
+fn match_weapon_box_drawn(rect: (i32, i32, i32, i32), screen: &Screen, reader: &TextReader, candidates: &[String]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let (sx0, sy0) = screen.at((f64::from(rect.0), f64::from(rect.1)));
+    let (sx1, sy1) = screen.at((f64::from(rect.2), f64::from(rect.3)));
+    if sx1 - sx0 <= 8.0 || sy1 - sy0 <= 4.0 {
+        return None;
+    }
+    let (ink_l, ink_r) = screen_ink_span(&screen.view, sx0, sy0, sx1, sy1)?;
+    let ink_w = ink_r - ink_l;
+    let s = screen.placement.layout.hud_scale();
+    let slack = (6.0 * s).max(ink_w * 0.12);
+    let shown: Vec<String> = candidates
+        .iter()
+        .filter(|c| (reader.drawn_width(TextStyle::Weapon, c) - ink_w).abs() <= slack)
+        .cloned()
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    let sy = (sy0 + sy1) / 2.0;
+    let cx = (ink_l + ink_r) / 2.0;
+    let scored = reader.match_drawn(&screen.view, TextStyle::Weapon, Edge::Centre(cx), sy, (sx0, sx1), &shown);
+    scored
+        .first()
+        .filter(|&&(_, score)| score >= DRAWN_WEAPON.0 && scored.get(1).is_none_or(|next| score - next.1 >= DRAWN_WEAPON.1))
+        .map(|&(i, _)| shown[i].clone())
+}
+
 /// As `read_weapon_label`, the gunner's box first compared whole with the labels the data's weapons
 /// show (`candidates`, `mtc_ammo::AmmoData::label_texts`): the best when it scores
 /// `WEAPON_MATCH_MIN_SCORE` and leads the next by `WEAPON_MATCH_MIN_LEAD`, else read glyph by
-/// glyph. Small text drawn soft (125 %, under 900 px high: the same pixels at five window sizes
-/// read "155 mrnM284", "156 mnnFJ284", "l? mmM284" glyph by glyph as the resampling moved) has
-/// only the data's names to choose from; a label the data lacks or one a game notice covers fits
-/// none and is read glyph by glyph. The loader's strip likewise.
+/// glyph. Small text drawn soft has only the data's names to choose from; a label the data lacks
+/// or one a game notice covers fits none and is read glyph by glyph. The loader's strip likewise.
 pub fn read_weapon_label_among(view: &FrameView, client_origin: (i32, i32), reader: &TextReader, candidates: &[String]) -> Option<String> {
+    read_weapon_label_among_on_screen(view, None, client_origin, reader, candidates)
+}
+
+/// As `read_weapon_label_among`, first matching the gunner's weapon box whole on raw `screen`
+/// pixels with the engine font (`TextReader::match_drawn`) when `screen` is given.
+pub fn read_weapon_label_among_on_screen(
+    view: &FrameView,
+    screen: Option<&Screen>,
+    client_origin: (i32, i32),
+    reader: &TextReader,
+    candidates: &[String],
+) -> Option<String> {
     let (ox, oy) = client_origin;
-    if let Some(label) = read_weapon_box_among(view, client_origin, reader, candidates) {
+    if let Some(label) = read_weapon_box_among_on_screen(view, screen, client_origin, reader, candidates) {
         return Some(label);
     }
+    // Only the loader's seat has the strip: loading on foot shows none.
     let (x0, y0, x1, y1) = LOADER_LABEL;
-    [0, DISMOUNTED_SHIFT - LOADER_SHIFT].iter().find_map(|&dy| {
-        let rect = (x0 + ox, y0 + oy + dy, x1 + ox, y1 + oy + dy);
-        // The loader's strip as the gunner's box: whole first (at 100 %, 1280 x 720 glyph by glyph
-        // read ")?.? mm I.I2?4", taken by the HUD for another weapon).
-        if !candidates.is_empty() {
-            let scored = reader.match_label(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK, candidates);
-            if let Some(&(i, score)) = scored.first()
-                && score >= WEAPON_MATCH_MIN_SCORE
-                && scored.get(1).is_none_or(|next| score - next.1 >= WEAPON_MATCH_MIN_LEAD)
-            {
-                return Some(candidates[i].clone());
-            }
+    let rect = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
+    if !candidates.is_empty() {
+        let scored = reader.match_label(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK, candidates);
+        if let Some(&(i, score)) = scored.first()
+            && score >= WEAPON_MATCH_MIN_SCORE
+            && scored.get(1).is_none_or(|next| score - next.1 >= WEAPON_MATCH_MIN_LEAD)
+        {
+            return Some(candidates[i].clone());
         }
-        let text = reader.read_centred(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK)?;
-        text.contains("mm").then(|| digit_calibre(text, || reader.read_number_centred(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK)))
-    })
+    }
+    let text = reader.read_centred(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK)?;
+    text.contains("mm").then(|| digit_calibre(text, || reader.read_number_centred(view, TextStyle::Weapon, rect, LOADER_LABEL_MIN_INK)))
 }
 
 /// The gunner's weapon box alone (`read_weapon_label_among` without the loader's strip): under the
 /// full map, read with the origin `FULL_MAP_WEAPON_SHIFT` lower.
 pub fn read_weapon_box_among(view: &FrameView, client_origin: (i32, i32), reader: &TextReader, candidates: &[String]) -> Option<String> {
+    read_weapon_box_among_on_screen(view, None, client_origin, reader, candidates)
+}
+
+/// As `read_weapon_box_among`, matching whole candidates on raw `screen` pixels first when
+/// `screen` is given.
+pub fn read_weapon_box_among_on_screen(
+    view: &FrameView,
+    screen: Option<&Screen>,
+    client_origin: (i32, i32),
+    reader: &TextReader,
+    candidates: &[String],
+) -> Option<String> {
     let rect = weapon_box(view, client_origin)?;
+    if let Some(screen) = screen
+        && let Some(label) = match_weapon_box_drawn(rect, screen, reader, candidates)
+    {
+        return Some(label);
+    }
     if !candidates.is_empty() {
         let scored = reader.match_label(view, TextStyle::Weapon, rect, TEXT_MIN_INK, candidates);
         if let Some(&(i, score)) = scored.first()
@@ -1026,7 +1317,7 @@ pub fn countdown_progress(view: &FrameView, client_origin: (i32, i32)) -> Option
 pub fn countdown_progress_in(view: &FrameView, client_origin: (i32, i32), bar: &CountdownBox) -> Option<f64> {
     let (x0, y0, x1, y1) = bar.interior;
     let (x0, x1, y0, y1) = (x0 + client_origin.0, x1 + client_origin.0, y0 + client_origin.1, y1 + client_origin.1);
-    if !view.covers(x0, y0, x1 - x0, y1 - y0) {
+    if x1 <= x0 || y1 <= y0 || !view.covers(x0, y0, x1 - x0, y1 - y0) {
         return None;
     }
     let filled = (x0..x1)
@@ -1041,60 +1332,6 @@ pub fn countdown_progress_in(view: &FrameView, client_origin: (i32, i32), bar: &
 /// Whether the loading countdown bar is shown.
 pub fn countdown_shown(view: &FrameView, client_origin: (i32, i32)) -> bool {
     countdown_shown_in(view, client_origin, &COUNTDOWN_BOX)
-}
-
-/// The countdown bar where it shows on this view, searched for (`COUNTDOWN_SEARCH_Y`) and checked
-/// as `countdown_shown_in` checks it; `None` when no bar shows.
-pub fn find_countdown(view: &FrameView, client_origin: (i32, i32)) -> Option<CountdownBox> {
-    let (ox, oy) = client_origin;
-    let centre = (COUNTDOWN_EDGES[0].0 + COUNTDOWN_EDGES[1].0) / 2 + ox;
-    let reach = COUNTDOWN_SEARCH_WIDTH.1 / 2 + COUNTDOWN_SEARCH_GAP;
-    if !view.covers(centre - reach - 1, COUNTDOWN_SEARCH_Y.0 + oy, 2 * reach + 3, COUNTDOWN_SEARCH_Y.1 - COUNTDOWN_SEARCH_Y.0) {
-        return None;
-    }
-    // The run of bar pixels through the middle of row `y` (frame px, both ends in): it crosses a
-    // gap only where `COUNTDOWN_SEARCH_SOLID` bar pixels in a row follow (stray neutral pixels of
-    // dark ground beside the bar do not extend it).
-    let run = |y: i32| -> Option<(i32, i32)> {
-        let start = [0, -4, 4, -8, 8].into_iter().map(|d| centre + d).find(|&x| bar_pixel(view.px(x, y)))?;
-        let walk = |step: i32| {
-            let (mut x, mut end, mut gap, mut solid) = (start, start, 0, 0);
-            while (x + step - centre).abs() <= reach {
-                x += step;
-                let bar = bar_pixel(view.px(x, y));
-                solid = if bar { solid + 1 } else { 0 };
-                if bar && (gap == 0 || solid >= COUNTDOWN_SEARCH_SOLID) {
-                    end = x;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap > COUNTDOWN_SEARCH_GAP {
-                        break;
-                    }
-                }
-            }
-            end
-        };
-        let (l, r) = (walk(-1), walk(1));
-        ((COUNTDOWN_SEARCH_WIDTH.0..=COUNTDOWN_SEARCH_WIDTH.1).contains(&(r - l + 1)) && (l + r - 2 * centre).abs() <= 4).then_some((l, r))
-    };
-    let rows: Vec<(i32, i32, i32)> = (COUNTDOWN_SEARCH_Y.0 + oy..COUNTDOWN_SEARCH_Y.1 + oy).filter_map(|y| run(y).map(|(l, r)| (y, l, r))).collect();
-    // The ends most rows agree on, and the rows that have them.
-    let agree = |a: &(i32, i32, i32), b: &(i32, i32, i32)| (a.1 - b.1).abs() <= 2 && (a.2 - b.2).abs() <= 2;
-    let mode = rows.iter().max_by_key(|a| rows.iter().filter(|b| agree(a, b)).count())?;
-    let mut matching: Vec<&(i32, i32, i32)> = rows.iter().filter(|b| agree(mode, b)).collect();
-    let (y0, y1) = (matching.first()?.0, matching.last()?.0);
-    let (count, span) = (matching.len() as i32, y1 - y0 + 1);
-    if count < COUNTDOWN_SEARCH_HEIGHT.0 || span > COUNTDOWN_SEARCH_HEIGHT.1 || (count as f64) < MIN_BAR_COLUMN_SHARE * f64::from(span) {
-        return None;
-    }
-    matching.sort_by_key(|m| m.1);
-    let l = matching[matching.len() / 2].1;
-    matching.sort_by_key(|m| m.2);
-    let r = matching[matching.len() / 2].2;
-    let (l, r, y0, y1) = (l - ox, r - ox, y0 - oy, y1 - oy);
-    let bar = CountdownBox { interior: (l + 1, y0 + 1, r, y1), edges: [(l, l - 5), (r, r + 6)] };
-    countdown_shown_in(view, client_origin, &bar).then_some(bar)
 }
 
 /// As `countdown_shown`, for the bar at `bar`.
@@ -1139,5 +1376,120 @@ mod label_tests {
         assert_eq!(label_by_normalised("12.7mm QJC88A", &labels).map(String::as_str), Some("12.7 mm QJC88A"));
         assert_eq!(label_by_normalised("155 roroM185", &labels), None);
         assert_eq!(label_by_normalised("5 onnn2A4CM-1", &labels), None);
+    }
+
+    #[test]
+    fn weapon_box_reads_whole_on_100pct_screen() {
+        use crate::game_font::{GameFont, Weight};
+        use crate::layout::{Placement, Screen, UiLayout};
+        use crate::text::TextReader;
+        use crate::view::FrameView;
+        use super::{WEAPON_BOX_HEIGHT, WEAPON_BOX_TOP, read_weapon_box_among_on_screen};
+
+        let layout = UiLayout { width: 1920, height: 1080, dpi: 96 };
+        let placement = Placement::new((0, 0), layout);
+        let reader = TextReader::for_layout(&layout, 1.0);
+        let line = layout.text_line_px(12.0) as i32;
+        let font = GameFont::get();
+        let candidates: Vec<String> = [
+            "155 mm M185",
+            "155 mm M284",
+            "152.4 mm 2A64",
+            "152 mm 2A33",
+            "227mm M269",
+            "M8 Rocket Launcher",
+            "420mm Rocket Launcher",
+        ]
+        .map(String::from)
+        .to_vec();
+
+        for target in ["155 mm M185", "M8 Rocket Launcher", "420mm Rocket Launcher"] {
+            let mut img = vec![24u8; (layout.width * layout.height * 3) as usize];
+            let drawn = font.text(Weight::Regular, target, line, 0).expect("label in font");
+            let s = layout.hud_scale();
+            let (ox, oy) = placement.bottom_origin();
+            let box_w_ref = (f64::from(drawn.width as i32) / s + 28.0).round() as i32;
+            let (l_ref, t_ref) = (ox + 1002, oy + WEAPON_BOX_TOP);
+            let (r_ref, b_ref) = (l_ref + box_w_ref, t_ref + WEAPON_BOX_HEIGHT);
+            let (fl, ft) = placement.bottom_to_frame((f64::from(l_ref), f64::from(t_ref)));
+            let (fr, fb) = placement.bottom_to_frame((f64::from(r_ref), f64::from(b_ref)));
+            let (x0, y0, x1, y1) = (fl.round() as i32, ft.round() as i32, fr.round() as i32, fb.round() as i32);
+            let mut put = |x: i32, y: i32, rgb: [u8; 3]| {
+                if x >= 0 && y >= 0 && x < layout.width as i32 && y < layout.height as i32 {
+                    let i = (y as usize * layout.width as usize + x as usize) * 3;
+                    img[i..i + 3].copy_from_slice(&rgb);
+                }
+            };
+            // Yellow frame top/bottom/sides.
+            for x in x0..=x1 {
+                put(x, y0, [226, 174, 70]);
+                put(x, y1, [226, 174, 70]);
+            }
+            for y in y0..=y1 {
+                put(x0, y, [226, 174, 70]);
+                put(x1, y, [226, 174, 70]);
+            }
+            // Centred white text inside the box.
+            let tx0 = (x0 + x1 - drawn.width as i32) / 2;
+            let mid_y = f64::from(y0 + y1) / 2.0;
+            let base_y = (mid_y + GameFont::baseline_below_middle(line)).round() as i32;
+            let ty0 = base_y + drawn.top;
+            for r in 0..drawn.height {
+                for c in 0..drawn.width {
+                    let a = drawn.ink[r * drawn.width + c];
+                    let v = (24.0 * (1.0 - a) + 245.0 * a).round() as u8;
+                    put(tx0 + c as i32, ty0 + r as i32, [v, v, v]);
+                }
+            }
+            let raw = FrameView::rgb(&img, layout.width, layout.height);
+            let remapped = placement.bottom_remap(&raw, (ox + 850, oy + WEAPON_BOX_TOP - 10, 880, WEAPON_BOX_HEIGHT + 20));
+            let screen = Screen { view: raw, placement };
+            let got = read_weapon_box_among_on_screen(&remapped.view(), Some(&screen), (ox, oy), &reader, &candidates);
+            assert_eq!(got.as_deref(), Some(target), "target {target}");
+        }
+    }
+
+    #[test]
+    fn card_icons_distinguish_vt_he_pf_and_smoke() {
+        use super::{CARD_ICON_TOP, Card, CardCharge, Charge, DISMOUNTED_SHIFT, LOADER_SHIFT, Menu, MenuSeat, ShellIcons, card_centre};
+        use crate::view::FrameView;
+
+        let icons = ShellIcons::new();
+        let side = icons.side();
+        let slots = [
+            ("time-fuze", "TIME FUZE"),
+            ("he", "HE"),
+            ("proximity-fuze", "PROXIMITY FUZE"),
+            ("smoke-shell", "SMOKE"),
+        ];
+        let kinds = ["TIME FUZE", "HE", "PROXIMITY FUZE", "SMOKE"];
+        let (w, h) = (2560usize, 1368usize);
+        let origin = (0i32, 34i32);
+
+        for (seat, shift) in [(MenuSeat::Gunner, 0), (MenuSeat::Loader, LOADER_SHIFT), (MenuSeat::Dismounted, DISMOUNTED_SHIFT)] {
+            let mut img = vec![42u8; w * h * 3];
+            let cards: Vec<Card> = (0..slots.len())
+                .map(|i| Card { centre_x: card_centre(i, slots.len()), charge: CardCharge::Selected(Charge::High), bags: 3 })
+                .collect();
+            let menu = Menu { seat, cards };
+            for (i, (icon_name, _)) in slots.iter().enumerate() {
+                let (premul, alpha) = icons.icon_layer(icon_name).expect("icon in library");
+                let left = menu.cards[i].centre_x.round() as i32 - (side / 2) as i32;
+                let top = origin.1 + shift + CARD_ICON_TOP;
+                for y in 0..side {
+                    for x in 0..side {
+                        let idx = y * side + x;
+                        let v = (premul[idx] + 42.0 * (1.0 - alpha[idx])).clamp(0.0, 255.0).round() as u8;
+                        let px = ((top + y as i32) as usize * w + (left + x as i32) as usize) * 3;
+                        img[px..px + 3].copy_from_slice(&[v, v, v]);
+                    }
+                }
+            }
+            let view = FrameView::rgb(&img, w as u32, h as u32);
+            for (i, (_, want_kind)) in slots.iter().enumerate() {
+                let matched = icons.read_card_among(&view, origin, &menu, i, Some(&kinds)).expect("card icon read");
+                assert_eq!(matched.kind, *want_kind, "seat {seat:?} slot {}", i + 1);
+            }
+        }
     }
 }

@@ -15,6 +15,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -29,8 +30,10 @@ use crate::map_marks::{CHARGE_COLORS, UNCHARGED_COLOR};
 use crate::panel::{PanelAction, inside, palette, rect};
 use crate::plan::{HeightScale, ObstacleKind};
 use crate::render::{CapMetrics, Graphics, Kept, Surface, rgba};
+use crate::scenery::{self, Chart, PathMeets, Scenery, Shown, ThingName, colour};
 use crate::settings::Setting;
 use crate::window;
+use crate::zone::{self, Zone};
 
 /// Card width at scale 1: the profile, and the view from above at its right; the stack's right edge
 /// lines up with the minimap's.
@@ -69,6 +72,18 @@ const FRAME_SLOW: Duration = Duration::from_millis(100);
 const STEP_PX: f32 = 0.5;
 /// The view from above's reach each way (m) for a shell without blast data and no ground drawn.
 const TOP_VIEW_PLAIN_M: f32 = 50.0;
+/// The profile over our own map data: room above it for the shell, and a line of words under it
+/// when something is in the way (px).
+const SCENE_HEAD: f32 = 27.0;
+const SCENE_FOOT: f32 = 8.0;
+const SCENE_SAYS: f32 = 20.0;
+/// A struck building is drawn from the hit point on: the profile ends far enough past it to hold
+/// it, at most this many times the distance (the ground under it has to reach that far).
+pub const SCENE_ROOM: f32 = 1.6;
+/// Heights are linear while the arc's top stays within this many times the ground's relief (at
+/// least `SCENE_RELIEF_M`) of the lowest ground: beyond that a house would be a few px.
+const SCENE_LINEAR: f32 = 6.0;
+const SCENE_RELIEF_M: f32 = 25.0;
 /// The game's yellow X.
 const X_COLOUR: (u8, u8, u8) = (226, 194, 22);
 /// The view from above's rings: kill radius red, the blast's reach amber; neither near the X's
@@ -81,10 +96,6 @@ const TOP_CORNER: f32 = 5.0;
 /// and is fully drawn from this far in.
 const TRACK_FROM: f32 = 110.0;
 const TRACK_FULL: f32 = 49.5;
-/// A cluster shell's lateral reach: a rail each side this many times the half-width long each way
-/// along the line of fire (at least `SPREAD_RAIL_MIN_PX`).
-const SPREAD_RAIL_SHARE: f32 = 1.25;
-const SPREAD_RAIL_MIN_PX: f32 = 16.0;
 /// The rings' names in the view's bottom corners: their middle this far above its bottom, this far
 /// in from its sides, a mark's width with the space after it, and the least space between the two
 /// (px).
@@ -129,14 +140,56 @@ pub struct FlightCard {
     /// Fired from a pod or belt loaded at once (rockets, grenade launchers): the rounds in flight
     /// behind the lead one show as dots.
     pub salvo: bool,
-    /// The shell's kill radius and blast reach (m), when known.
+    /// The shell's kill radius and blast reach (m), when known; none for a cluster shell whose
+    /// bomblets spread.
     pub blast: Option<(f32, f32)>,
+    /// A cluster shell's: where its bomblets come down, in metres east and south of the predicted
+    /// landing.
+    pub zone: Option<std::sync::Arc<Zone>>,
+    /// A cluster shell that hits before it can disperse (no footprint is drawn).
+    pub no_disperse: bool,
     /// The line of fire (degrees clockwise from north): the view from above shows the shell
     /// coming in from the gun's side.
     pub azimuth: f32,
     /// The ground around the predicted landing from above, north up.
     pub top: Option<TopView>,
     pub shells: Vec<FlightShell>,
+    /// On a map of our own data: what stands on the line, drawn in place of `ground`,
+    /// `obstacles` and `hit_m`.
+    pub scene: Option<CardScene>,
+}
+
+/// A shot's line over our own map data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardScene {
+    pub scenery: Arc<Scenery>,
+    pub meets: PathMeets,
+    /// It stops short of what it was fired at (something on the line, or the ground in the way):
+    /// the bottom line says so.
+    pub blocked: bool,
+    /// It comes down under water.
+    pub under_water: bool,
+    /// The things the path passes by are drawn too (the setting).
+    pub quiet: bool,
+}
+
+impl CardScene {
+    /// There is a bottom line.
+    fn has_words(&self) -> bool {
+        (self.blocked && self.meets.stop.is_some()) || !self.meets.may.is_empty() || self.under_water
+    }
+
+    /// The bottom line's words and colour.
+    fn says(&self) -> Option<(String, D2D1_COLOR_F)> {
+        let at = |x: f32| crate::plan::thousands(f64::from(x));
+        if let Some(stop) = self.meets.stop.filter(|_| self.blocked) {
+            return Some((tf("terrain.hits_thing", &[&scenery::words(stop.name).1, &at(stop.x_m)]), colour(scenery::BLOCK, 1.0)));
+        }
+        if let Some(t) = self.meets.may.first().and_then(|&i| self.scenery.things.get(i)) {
+            return Some((tf("terrain.may_hit_thing", &[&scenery::words(t.name).1, &at(t.along_m)]), colour(scenery::MAY, 1.0)));
+        }
+        self.under_water.then(|| (t("flight.under_water").to_owned(), rgba(140, 199, 250, 1.0)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,15 +245,10 @@ impl FlightCard {
         self.shells.iter().filter(|s| s.landed == Landing::Flying)
     }
 
-    /// A cluster shell's: how far to either side of the line of fire its bomblets come down (m).
-    fn cluster_half_m(&self) -> Option<f32> {
-        self.blast.filter(|(kill, _)| *kill <= 0.0).map(|(_, half)| half)
-    }
-
-    /// A cluster shell (blast data without a kill radius): its bomblets spread, so a group's mean
-    /// and spread mean something; rockets and shells come down together.
+    /// A cluster shell: its bomblets spread, so a group's mean and spread mean something;
+    /// rockets and shells come down together.
     fn cluster(&self) -> bool {
-        self.blast.is_some_and(|(kill, _)| kill <= 0.0)
+        self.zone.is_some()
     }
 
     /// A group of several with some of it down has its results row.
@@ -300,6 +348,7 @@ struct Fonts {
     footer: Font,
     legend: Font,
     legend_small: Font,
+    says: Font,
 }
 
 pub struct FlightWindow {
@@ -317,6 +366,8 @@ pub struct FlightWindow {
     kept: RefCell<Vec<(StillKey, Kept)>>,
     /// The flying shells' pictures on this surface's device, by name.
     pictures: RefCell<Vec<(&'static str, Kept)>>,
+    /// The trees' drawings on it.
+    trees: scenery::Cache,
     /// The pointer over the window (window px) and the fold button under it.
     hover: Option<(i32, i32)>,
     hovered: Option<usize>,
@@ -505,6 +556,7 @@ impl FlightWindow {
             footer: font(13.0, med, l)?,
             legend: font(10.5, med, l)?,
             legend_small: font(9.0, med, l)?,
+            says: font(13.0, med, l)?,
         };
         Ok(Self {
             hwnd,
@@ -518,6 +570,7 @@ impl FlightWindow {
             draws: (0, Duration::ZERO),
             kept: RefCell::new(Vec::new()),
             pictures: RefCell::new(Vec::new()),
+            trees: scenery::Cache::default(),
             hover: None,
             hovered: None,
             press: None,
@@ -533,6 +586,7 @@ impl FlightWindow {
         self.surface.rebuild()?;
         self.kept.borrow_mut().clear();
         self.pictures.borrow_mut().clear();
+        self.trees.clear();
         match self.shown.take() {
             Some(shown) => self.show(Some(&shown)),
             None => Ok(()),
@@ -581,6 +635,11 @@ impl FlightWindow {
     /// The button went down at `at` (window px).
     pub fn press(&mut self, at: (i32, i32)) {
         self.press = self.button_at(Some(at)).map(|_| (at.0 as f32, at.1 as f32));
+    }
+
+    /// Capture was lost or cancelled: drop any pending click.
+    pub fn cancel(&mut self) {
+        self.press = None;
     }
 
     /// The button came up: a press on a fold button folds or unfolds the stack.
@@ -686,15 +745,16 @@ impl FlightWindow {
                 }
             }
         }
-        s.begin();
-        let kept = self.kept.borrow();
-        for (i, card) in cards.iter().enumerate() {
-            let top = tops[i];
-            s.draw_kept(&kept[i].1, (0.0, top));
-            self.moving(card, top, now, state.folded, state.view)?;
-            self.button(i, top, state.folded, state.view);
-        }
-        s.end()
+        s.started(|| {
+            let kept = self.kept.borrow();
+            for (i, card) in cards.iter().enumerate() {
+                let top = tops[i];
+                s.draw_kept(&kept[i].1, (0.0, top));
+                self.moving(card, top, now, state.folded, state.view)?;
+                self.button(i, top, state.folded, state.view);
+            }
+            Ok(())
+        })
     }
 
     /// Card `i`'s fold button: a square key like the plan panel's TERRAIN toggle, its chevron
@@ -791,58 +851,67 @@ impl FlightWindow {
         }
 
         let g = Frame::of(c, 0.0);
-        s.push_clip(rect(g.left - 6.0, g.top - 6.0, g.right + 6.0, g.bottom + 1.0));
-        let mut outline: Vec<(f32, f32)> = vec![(g.x(0.0), g.bottom)];
-        outline.extend(c.ground.iter().map(|&(x, h)| (g.x(x), g.y(h))));
-        outline.push((g.x(g.ground_end), g.bottom));
-        s.polygon(&outline, Some(rgba(206, 210, 203, 0.14)), None)?;
-        let ridge: Vec<(f32, f32)> = c.ground.iter().map(|&(x, h)| (g.x(x), g.y(h))).collect();
-        if ridge.len() >= 2 {
-            s.polyline(&ridge, rgba(235, 238, 228, 0.62), 1.5)?;
-        }
-        // The water; houses and other things to scale as on the plan panel (they stop a shell: it
-        // may come down on a roof); trees as small icons, the stand the path may meet amber over it.
-        let (sx, sy) = (|m: f32| g.x(m), |h: f32| g.y(h));
-        let slack = 3.0 * g.end / (g.right - g.left);
-        let hit = c.hit_m.and_then(|m| c.obstacles.iter().position(|o| o.kind == ObstacleKind::Tree && m >= o.from_m - slack && m <= o.to_m + slack));
-        crate::plan::draw_water(s, &c.ground, &c.obstacles, &sx, &sy, g.bottom)?;
-        let blocks: Vec<crate::plan::ProfileObstacle> = c.obstacles.iter().filter(|o| matches!(o.kind, ObstacleKind::House | ObstacleKind::Other)).cloned().collect();
-        crate::plan::draw_obstacles(s, &c.ground, &blocks, &sx, &sy, g.top - 2.0, &[], false, 1.0)?;
-        crate::plan::draw_trees_compact(s, &c.ground, &c.obstacles, &sx, &sy, &|i| Some(i) != hit, false)?;
-        // The path: dashed and faint while a shell is still on it (the flown part is drawn solid
-        // over it as it goes); once all are down, solid and a little dimmer.
-        let all: Vec<(f32, f32)> = g.points(c).iter().map(|&(_, q)| q).collect();
-        if all.len() >= 2 {
-            if c.flying().next().is_some() {
-                s.dashed_polyline(&all, D2D1_COLOR_F { a: 0.5, ..colour }, 1.5, (6.0, 5.0))?;
-            } else {
-                s.polyline(&all, D2D1_COLOR_F { a: 0.7, ..colour }, 2.0)?;
+        let ink = rgba(INK.0, INK.1, INK.2, 0.9);
+        let yellow = rgba(X_COLOUR.0, X_COLOUR.1, X_COLOUR.2, 1.0);
+        if let Some(scene) = &c.scene {
+            self.scene_profile(c, scene, &g)?;
+        } else {
+            s.clipped(rect(g.left - 6.0, g.top - 6.0, g.right + 6.0, g.bottom + 1.0), || {
+                let mut outline: Vec<(f32, f32)> = vec![(g.x(0.0), g.bottom)];
+                outline.extend(c.ground.iter().map(|&(x, h)| (g.x(x), g.y(h))));
+                outline.push((g.x(g.ground_end), g.bottom));
+                s.polygon(&outline, Some(rgba(206, 210, 203, 0.14)), None)?;
+                let ridge: Vec<(f32, f32)> = c.ground.iter().map(|&(x, h)| (g.x(x), g.y(h))).collect();
+                if ridge.len() >= 2 {
+                    s.polyline(&ridge, rgba(235, 238, 228, 0.62), 1.5)?;
+                }
+                // The water; houses and other things to scale as on the plan panel (they stop a shell: it
+                // may come down on a roof); trees as small icons, the stand the path may meet amber over it.
+                let (sx, sy) = (|m: f32| g.x(m), |h: f32| g.y(h));
+                let slack = 3.0 * g.end / (g.right - g.left);
+                let hit = c.hit_m.and_then(|m| c.obstacles.iter().position(|o| o.kind == ObstacleKind::Tree && m >= o.from_m - slack && m <= o.to_m + slack));
+                crate::plan::draw_water(s, &c.ground, &c.obstacles, &sx, &sy, g.bottom)?;
+                let blocks: Vec<crate::plan::ProfileObstacle> = c.obstacles.iter().filter(|o| matches!(o.kind, ObstacleKind::House | ObstacleKind::Other)).cloned().collect();
+                crate::plan::draw_obstacles(s, &c.ground, &blocks, &sx, &sy, g.top - 2.0, &[], false, 1.0)?;
+                crate::plan::draw_trees_compact(s, &c.ground, &c.obstacles, &sx, &sy, &|i| Some(i) != hit, false)?;
+                // The path: dashed and faint while a shell is still on it (the flown part is drawn solid
+                // over it as it goes); once all are down, solid and a little dimmer.
+                let all: Vec<(f32, f32)> = g.points(c).iter().map(|&(_, q)| q).collect();
+                if all.len() >= 2 {
+                    if c.flying().next().is_some() {
+                        s.dashed_polyline(&all, D2D1_COLOR_F { a: 0.5, ..colour }, 1.5, (6.0, 5.0))?;
+                    } else {
+                        s.polyline(&all, D2D1_COLOR_F { a: 0.7, ..colour }, 2.0)?;
+                    }
+                }
+                crate::plan::draw_trees_compact(s, &c.ground, &c.obstacles, &sx, &sy, &|i| Some(i) == hit, true)?;
+                Ok(())
+            })?;
+            // The gun, and the predicted landing as the map's white sight.
+            s.circle(g.x(0.0), g.y(0.0), 3.5, p.white);
+            self.landing_sight(g.x(c.distance_m), g.y(c.landing_m), None);
+            if c.no_disperse {
+                self.txt(t("flight.no_disperse"), &self.fonts.says, PAD + 8.0, PROFILE_RIGHT, HEADER_H + BODY_H - 13.0, p.amber);
             }
         }
-        crate::plan::draw_trees_compact(s, &c.ground, &c.obstacles, &sx, &sy, &|i| Some(i) == hit, true)?;
-        s.pop_clip();
-        // The gun, and the predicted landing as the map's white sight.
-        s.circle(g.x(0.0), g.y(0.0), 3.5, p.white);
-        let (lx, ly) = (g.x(c.distance_m), g.y(c.landing_m));
-        let ink = rgba(INK.0, INK.1, INK.2, 0.9);
-        s.ring(lx, ly, 6.0, ink, 3.5);
-        s.ring(lx, ly, 6.0, p.white, 1.5);
-        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            s.line((lx + dx * 8.0, ly + dy * 8.0), (lx + dx * 11.0, ly + dy * 11.0), p.white, 1.5);
-        }
         // The Xs where the game drew them along the line, in its yellow; past the frame an arrow.
-        let yellow = rgba(X_COLOUR.0, X_COLOUR.1, X_COLOUR.2, 1.0);
+        // One on a point where something stops the shell for certain is marked by the cross there.
+        let ground = c.scene.as_ref().map_or(&c.ground, |scene| &scene.scenery.ground);
+        let struck = c.scene.as_ref().and_then(|scene| scene.meets.stop).filter(|stop| stop.name != ThingName::Ground);
         for sh in &c.shells {
-            let Landing::Seen { along_m, .. } = sh.landed else { continue };
+            let Landing::Seen { along_m, across_m, m_per_px, .. } = sh.landed else { continue };
             let at_m = c.distance_m + sh.offset_m.0 + along_m;
+            if struck.is_some() && rounded(sh.offset_m.0 + along_m, m_per_px) == 0 && rounded(sh.offset_m.1 + across_m, m_per_px) == 0 {
+                continue;
+            }
             if at_m > g.end {
-                let gy = g.y(height_at(&c.ground, g.ground_end)) - 8.0;
+                let gy = g.y(height_at(ground, g.ground_end)) - 8.0;
                 let tip = g.right + 8.0;
                 s.triangle([(tip - 11.0, gy - 8.0), (tip + 1.5, gy), (tip - 11.0, gy + 8.0)], ink)?;
                 s.triangle([(tip - 9.0, gy - 5.5), (tip, gy), (tip - 9.0, gy + 5.5)], yellow)?;
                 continue;
             }
-            let (cx, cy) = (g.x(at_m), g.y(height_at(&c.ground, at_m)));
+            let (cx, cy) = (g.x(at_m), g.y(height_at(ground, at_m)));
             let arm = 5.5;
             for (dx, dy) in [(1.0, 1.0), (1.0, -1.0)] {
                 s.line((cx - arm * dx, cy - arm * dy), (cx + arm * dx, cy + arm * dy), ink, 5.0);
@@ -859,17 +928,115 @@ impl FlightWindow {
             let y = HEADER_H + BODY_H;
             s.fill_rect(rect(PAD, y - 2.0, w - PAD, y - 1.0), rgba(235, 238, 228, 0.16));
             let cy = y + FOOTER_H / 2.0 - 2.0;
+            let right = w - PAD;
             let mut x = PAD;
             for (i, (text, bright)) in results(c).iter().enumerate() {
+                if x >= right {
+                    break;
+                }
                 if i > 0 {
                     // Measured widths leave out spaces at the ends: the gaps are fixed instead.
                     x += 8.0;
-                    self.txt("·", &f.footer, x, w, cy, p.dim);
+                    if x >= right {
+                        break;
+                    }
+                    self.txt("·", &f.footer, x, right, cy, p.dim);
                     x += self.width("·", &f.footer)? + 8.0;
+                    if x >= right {
+                        break;
+                    }
                 }
-                self.txt(text, &f.footer, x, w, cy, if *bright { p.white } else { p.grey });
+                self.txt(text, &f.footer, x, right, cy, if *bright { p.white } else { p.grey });
                 x += self.width(text, &f.footer)?;
             }
+        }
+        Ok(())
+    }
+
+    /// The predicted landing as the map's white sight; `fill`: its middle covers what is behind.
+    fn landing_sight(&self, lx: f32, ly: f32, fill: Option<D2D1_COLOR_F>) {
+        let p = palette();
+        let s = &self.surface;
+        let ink = rgba(INK.0, INK.1, INK.2, 0.9);
+        s.ring(lx, ly, 6.0, ink, 3.5);
+        if let Some(fill) = fill {
+            s.circle(lx, ly, 5.5, fill);
+        }
+        s.ring(lx, ly, 6.0, p.white, 1.5);
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            s.line((lx + dx * 8.0, ly + dy * 8.0), (lx + dx * 11.0, ly + dy * 11.0), p.white, 1.5);
+        }
+    }
+
+    /// The profile over our own map data: the ground, what stands on the line as the line cuts it,
+    /// the path to where it ends (a red cross where something surely stops it), a ring on the path
+    /// at the first thing that may, and the words for it underneath.
+    fn scene_profile(&self, c: &FlightCard, scene: &CardScene, g: &Frame) -> windows::core::Result<()> {
+        let p = palette();
+        let s = &self.surface;
+        let ink = rgba(INK.0, INK.1, INK.2, 0.9);
+        let (x, y) = (|m: f32| g.x(m), |h: f32| g.y(h));
+        let chart = Chart { x: &x, y: &y, ky: g.heights.near_ground() };
+        let colour_of = charge_colour(c);
+        let screen: Vec<(f32, f32)> = g.points(c).iter().map(|&(_, q)| q).collect();
+        let upto = screen.last().map_or(g.x(c.distance_m), |q| q.0);
+        let path_at = |px: f32| -> Option<f32> {
+            (px <= upto).then(|| height_at(&screen, px.max(screen.first().map_or(px, |q| q.0))))
+        };
+        let ceiling = g.top - SCENE_HEAD;
+        s.clipped(rect(g.left - 6.0, ceiling, g.right + 6.0, g.bottom + 1.0), || {
+            let line = chart.ground_line(&scene.scenery.ground, 0.0, g.ground_end);
+            let mut outline: Vec<(f32, f32)> = vec![(g.x(0.0), g.bottom)];
+            outline.extend(line.iter().copied());
+            outline.push((g.x(g.ground_end), g.bottom));
+            s.polygon(&outline, Some(rgba(206, 210, 203, 0.14)), None)?;
+            scenery::draw_water(s, &scene.scenery, &chart, g.ground_end)?;
+            let shown = Shown { meets: &scene.meets, quiet: scene.quiet, path: &path_at, from_m: 0.0, to_m: g.end };
+            scenery::draw_silhouettes(s, &self.trees, &scene.scenery, &chart, &shown, ceiling)?;
+            s.polyline(&line, rgba(235, 238, 228, 0.62), 1.5)?;
+            // Dark under the path where it crosses what stands there.
+            if screen.len() >= 2 {
+                s.polyline(&screen, rgba(INK.0, INK.1, INK.2, 0.6), 4.0)?;
+                if c.flying().next().is_some() {
+                    s.dashed_polyline(&screen, D2D1_COLOR_F { a: 0.55, ..colour_of }, 1.5, (6.0, 5.0))?;
+                } else {
+                    s.polyline(&screen, D2D1_COLOR_F { a: 0.8, ..colour_of }, 2.0)?;
+                }
+            }
+            if let Some(t) = scene.meets.may.first().and_then(|&i| scene.scenery.things.get(i)) {
+                let (rx, ry) = (g.x(t.along_m), g.y(height_at(&c.path, t.along_m)));
+                s.circle(rx, ry, 3.5, ink);
+                s.ring(rx, ry, 3.5, colour(scenery::MAY, 1.0), 1.6);
+            }
+            s.circle(g.x(0.0), g.y(0.0), 3.5, p.white);
+            let (lx, ly) = (g.x(c.distance_m), g.y(c.landing_m));
+            self.landing_sight(lx, ly, Some(ink));
+            // What is in the way stands nearer than where the shell comes down.
+            scenery::draw_in_way(s, &self.trees, &scene.scenery, &chart, &scene.meets, rect(lx - 12.0, ly - 12.0, lx + 12.0, ly + 12.0))?;
+            if let Some(stop) = scene.meets.stop.filter(|stop| scene.blocked || stop.name != ThingName::Ground) {
+                let (cx, cy) = (g.x(stop.x_m), g.y(stop.y_m));
+                let arm = 5.0;
+                for (w, colour) in [(4.4, ink), (2.4, colour(scenery::BLOCK, 1.0))] {
+                    for (dx, dy) in [(1.0, 1.0), (1.0, -1.0)] {
+                        s.line((cx - arm * dx, cy - arm * dy), (cx + arm * dx, cy + arm * dy), colour, w);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let says_y = HEADER_H + BODY_H - 13.0;
+        match (scene.says(), c.no_disperse) {
+            (Some((text, colour)), false) => self.txt(&text, &self.fonts.says, PAD + 8.0, PROFILE_RIGHT, says_y, colour),
+            (Some((text, colour)), true) => {
+                let mut x = PAD + 8.0;
+                self.txt(&text, &self.fonts.says, x, PROFILE_RIGHT, says_y, colour);
+                x += self.width(&text, &self.fonts.says)? + 6.0;
+                self.txt("·", &self.fonts.says, x, PROFILE_RIGHT, says_y, p.dim);
+                x += self.width("·", &self.fonts.says)? + 6.0;
+                self.txt(t("flight.no_disperse"), &self.fonts.says, x, PROFILE_RIGHT, says_y, p.amber);
+            }
+            (None, true) => self.txt(t("flight.no_disperse"), &self.fonts.says, PAD + 8.0, PROFILE_RIGHT, says_y, p.amber),
+            (None, false) => {}
         }
         Ok(())
     }
@@ -890,10 +1057,10 @@ impl FlightWindow {
             }
             None => {
                 s.rounded(frame, TOP_CORNER, Some(rgba(58, 64, 56, 1.0)), None);
-                match c.blast {
-                    Some((kill, half)) if kill <= 0.0 => (half * 2.0).max(TOP_VIEW_PLAIN_M),
-                    Some((_, reach)) => reach * 1.3,
-                    None => TOP_VIEW_PLAIN_M,
+                match (c.zone.as_ref().and_then(|z| z.bounds()), c.blast) {
+                    (Some(b), _) => (b.0.abs().max(b.1.abs()).max(b.2.abs()).max(b.3.abs()) * 1.1).max(TOP_VIEW_PLAIN_M),
+                    (None, Some((_, reach))) => (reach * 1.3).max(1.0),
+                    (None, None) => TOP_VIEW_PLAIN_M,
                 }
             }
         };
@@ -910,129 +1077,123 @@ impl FlightWindow {
         let (rx, ry) = (-fy, fx);
         let at = |along: f32, across: f32| ((along * fx + across * rx) * k, (along * fy + across * ry) * k);
         let rings = rings(c.blast);
-        s.push_clip(frame);
-        for &(ring, radius_m) in &rings {
-            let (r, colour) = (radius_m * k, ring.colour());
-            let (width, dash) = match ring {
-                Ring::Kill => {
-                    s.circle(cx, cy, r, D2D1_COLOR_F { a: 0.12, ..colour });
-                    (1.6, None)
-                }
-                Ring::Blast => (1.3, Some((4.0, 3.0))),
-            };
-            for (grow, dark) in halo {
-                s.styled_ring(cx, cy, r, dark, width + grow, dash)?;
+        s.clipped(frame, || {
+            // A cluster shell: where its bomblets come down, under the track and the marks.
+            if let Some(z) = &c.zone {
+                zone::draw(s, &z.through(|(e, south)| (cx + e * k, cy + south * k)))?;
             }
-            s.styled_ring(cx, cy, r, colour, width, dash)?;
-        }
-        // A cluster shell: its bomblets' lateral reach, a rail each side of the line of fire
-        // fading out along it (how far along they go is not known).
-        let width_colour = rgba(BLAST_COLOUR.0, BLAST_COLOUR.1, BLAST_COLOUR.2, 1.0);
-        if let Some(half) = c.cluster_half_m() {
-            let (r, len) = (half * k, (half * k * SPREAD_RAIL_SHARE).max(SPREAD_RAIL_MIN_PX));
-            for side in [-1.0f32, 1.0] {
-                let (mx, my) = (cx + side * rx * r, cy + side * ry * r);
-                s.rail((mx - fx * len, my - fy * len), (mx + fx * len, my + fy * len), width_colour, 1.5, rgba(6, 8, 10, 0.4))?;
-            }
-        }
-        // The shell's track over the ground, fading in from the gun's side to an arrowhead at the
-        // kill ring (the ground inside it left to the Xs).
-        let colour = charge_colour(c);
-        let kill_px = rings.iter().find(|r| r.0 == Ring::Kill).map_or(0.0, |r| r.1 * k);
-        let stop = (kill_px + 3.0).max(12.0);
-        let from = (cx - fx * TRACK_FROM, cy - fy * TRACK_FROM);
-        let tip = (cx - fx * stop, cy - fy * stop);
-        let full = (TRACK_FROM - TRACK_FULL) / (TRACK_FROM - stop);
-        for (grow, dark) in halo {
-            s.faded_line(from, tip, dark, 2.2 + grow, full)?;
-        }
-        s.faded_line(from, tip, colour, 2.2, full)?;
-        let (bx, by, nx, ny) = (tip.0 - fx * 6.0, tip.1 - fy * 6.0, -fy, fx);
-        let head = |grow: f32| [(tip.0 + fx * grow, tip.1 + fy * grow), (bx - fx * grow + nx * (3.6 + grow), by - fy * grow + ny * (3.6 + grow)), (bx - fx * grow - nx * (3.6 + grow), by - fy * grow - ny * (3.6 + grow))];
-        s.triangle(head(1.2), rgba(6, 8, 10, 0.45))?;
-        s.triangle(head(0.0), colour)?;
-        // The sight, as at the profile's end.
-        let ticks = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
-        for (grow, dark) in halo.iter().copied().chain([(0.0, p.white)]) {
-            s.ring(cx, cy, 5.5, dark, 1.5 + grow);
-            for (dx, dy) in ticks {
-                s.line((cx + dx * 7.5, cy + dy * 7.5), (cx + dx * 10.5, cy + dy * 10.5), dark, 1.5 + grow);
-            }
-        }
-        // An X off the view sits at its edge as an arrow pointing out.
-        let yellow = rgba(X_COLOUR.0, X_COLOUR.1, X_COLOUR.2, 1.0);
-        let half = TOP_SIZE / 2.0 - 6.0;
-        let inside = |dx: f32, dy: f32| half / dx.abs().max(dy.abs()).max(f32::EPSILON);
-        let xs = c.xs();
-        for &((along, across), _) in &xs {
-            let (dx, dy) = at(along, across);
-            let t = inside(dx, dy);
-            if t < 1.0 {
-                let (tx, ty) = (cx + dx * t, cy + dy * t);
-                let len = dx.hypot(dy);
-                let (fx, fy, nx, ny) = (dx / len, dy / len, -dy / len, dx / len);
-                s.triangle([(tx + fx * 4.0, ty + fy * 4.0), (tx - fx * 3.0 + nx * 4.0, ty - fy * 3.0 + ny * 4.0), (tx - fx * 3.0 - nx * 4.0, ty - fy * 3.0 - ny * 4.0)], yellow)?;
-                continue;
-            }
-            let (x, y, arm) = (cx + dx, cy + dy, 3.0);
-            for (w, colour) in [(3.6, ink), (1.6, yellow)] {
-                for (ax, ay) in [(1.0, 1.0), (1.0, -1.0)] {
-                    s.line((x - arm * ax, y - arm * ay), (x + arm * ax, y + arm * ay), colour, w);
-                }
-            }
-        }
-        // A cluster shell's group: the mean of its Xs (the others land together).
-        let joined = c.joined_xs();
-        if c.cluster() && joined.len() >= 2 {
-            let n = joined.len() as f32;
-            let (dx, dy) = at(joined.iter().map(|x| x.0.0).sum::<f32>() / n, joined.iter().map(|x| x.0.1).sum::<f32>() / n);
-            let t = inside(dx, dy).min(1.0);
-            let (x, y) = (cx + dx * t, cy + dy * t);
-            s.circle(x, y, 3.2, ink);
-            s.circle(x, y, 2.2, p.white);
-        }
-        // A cluster shell's width in the bottom left corner, a mark of the rails before it.
-        if let Some(half) = c.cluster_half_m() {
-            let text = tf("flight.width", &[&format!("{:.0}", half * 2.0)]);
-            let font = if self.width(&text, &self.fonts.legend)? + LEGEND_MARK + 2.0 * LEGEND_INSET <= TOP_SIZE { &self.fonts.legend } else { &self.fonts.legend_small };
-            let (x, ly) = (x0 + LEGEND_INSET, y0 + TOP_SIZE - LEGEND_BOTTOM);
-            let outline = rgba(8, 10, 12, 0.5);
-            for (w, colour) in [(3.4, outline), (1.4, width_colour)] {
-                for dx in [1.5, 6.5] {
-                    s.line((x + dx, ly - 4.0), (x + dx, ly + 4.0), colour, w);
-                }
-            }
-            s.outlined_on_caps(&text, &font.format, &font.metrics, x + LEGEND_MARK, x0 + TOP_SIZE, ly, width_colour, outline);
-        }
-        // Each ring's name and radius in a bottom corner, in its colour, a mark of it before: the
-        // kill radius at the left, the reach at the right; smaller type when they would not fit.
-        if !rings.is_empty() {
-            let texts: Vec<String> = rings.iter().map(|&(ring, m)| ring.label(m)).collect();
-            let fits = |font: &Font| -> windows::core::Result<bool> {
-                let used = texts.iter().map(|t| self.width(t, font)).sum::<windows::core::Result<f32>>()?;
-                Ok(used + texts.len() as f32 * LEGEND_MARK + 2.0 * LEGEND_INSET + LEGEND_GAP <= TOP_SIZE)
-            };
-            let font = if fits(&self.fonts.legend)? { &self.fonts.legend } else { &self.fonts.legend_small };
-            let ly = y0 + TOP_SIZE - LEGEND_BOTTOM;
-            let outline = rgba(8, 10, 12, 0.5);
-            for (i, (&(ring, _), text)) in rings.iter().zip(&texts).enumerate() {
-                let colour = ring.colour();
-                let w = self.width(text, font)?;
-                let x = if i == 0 { x0 + LEGEND_INSET } else { x0 + TOP_SIZE - LEGEND_INSET - w - LEGEND_MARK };
-                let (mx, r) = (x + 4.0, 3.6);
-                s.ring(mx, ly, r, outline, 3.4);
-                match ring {
+            for &(ring, radius_m) in &rings {
+                let (r, colour) = (radius_m * k, ring.colour());
+                let (width, dash) = match ring {
                     Ring::Kill => {
-                        s.circle(mx, ly, r, D2D1_COLOR_F { a: 0.35, ..colour });
-                        s.ring(mx, ly, r, colour, 1.4);
+                        s.circle(cx, cy, r, D2D1_COLOR_F { a: 0.12, ..colour });
+                        (1.6, None)
                     }
-                    Ring::Blast => s.styled_ring(mx, ly, r, colour, 1.4, Some((2.2, 1.6)))?,
+                    Ring::Blast => (1.3, Some((4.0, 3.0))),
+                };
+                for (grow, dark) in halo {
+                    s.styled_ring(cx, cy, r, dark, width + grow, dash)?;
                 }
-                s.outlined_on_caps(text, &font.format, &font.metrics, x + LEGEND_MARK, x0 + TOP_SIZE, ly, colour, outline);
+                s.styled_ring(cx, cy, r, colour, width, dash)?;
             }
-        }
-        s.pop_clip();
-        Ok(())
+            // The shell's track over the ground, fading in from the gun's side to an arrowhead at the
+            // kill ring (the ground inside it left to the Xs).
+            let colour = charge_colour(c);
+            let kill_px = rings.iter().find(|r| r.0 == Ring::Kill).map_or(0.0, |r| r.1 * k);
+            let stop = (kill_px + 3.0).clamp(12.0, TRACK_FROM - 8.0);
+            let from = (cx - fx * TRACK_FROM, cy - fy * TRACK_FROM);
+            let tip = (cx - fx * stop, cy - fy * stop);
+            let full = ((TRACK_FROM - TRACK_FULL) / (TRACK_FROM - stop)).clamp(0.0, 1.0);
+            for (grow, dark) in halo {
+                s.faded_line(from, tip, dark, 2.2 + grow, full)?;
+            }
+            s.faded_line(from, tip, colour, 2.2, full)?;
+            let (bx, by, nx, ny) = (tip.0 - fx * 6.0, tip.1 - fy * 6.0, -fy, fx);
+            let head = |grow: f32| [(tip.0 + fx * grow, tip.1 + fy * grow), (bx - fx * grow + nx * (3.6 + grow), by - fy * grow + ny * (3.6 + grow)), (bx - fx * grow - nx * (3.6 + grow), by - fy * grow - ny * (3.6 + grow))];
+            s.triangle(head(1.2), rgba(6, 8, 10, 0.45))?;
+            s.triangle(head(0.0), colour)?;
+            // The sight, as at the profile's end.
+            let ticks = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+            for (grow, dark) in halo.iter().copied().chain([(0.0, p.white)]) {
+                s.ring(cx, cy, 5.5, dark, 1.5 + grow);
+                for (dx, dy) in ticks {
+                    s.line((cx + dx * 7.5, cy + dy * 7.5), (cx + dx * 10.5, cy + dy * 10.5), dark, 1.5 + grow);
+                }
+            }
+            // An X off the view sits at its edge as an arrow pointing out.
+            let yellow = rgba(X_COLOUR.0, X_COLOUR.1, X_COLOUR.2, 1.0);
+            let half = TOP_SIZE / 2.0 - 6.0;
+            let inside = |dx: f32, dy: f32| half / dx.abs().max(dy.abs()).max(f32::EPSILON);
+            let xs = c.xs();
+            for &((along, across), _) in &xs {
+                let (dx, dy) = at(along, across);
+                let t = inside(dx, dy);
+                if t < 1.0 {
+                    let (tx, ty) = (cx + dx * t, cy + dy * t);
+                    let len = dx.hypot(dy);
+                    let (fx, fy, nx, ny) = (dx / len, dy / len, -dy / len, dx / len);
+                    s.triangle([(tx + fx * 4.0, ty + fy * 4.0), (tx - fx * 3.0 + nx * 4.0, ty - fy * 3.0 + ny * 4.0), (tx - fx * 3.0 - nx * 4.0, ty - fy * 3.0 - ny * 4.0)], yellow)?;
+                    continue;
+                }
+                let (x, y, arm) = (cx + dx, cy + dy, 3.0);
+                for (w, colour) in [(3.6, ink), (1.6, yellow)] {
+                    for (ax, ay) in [(1.0, 1.0), (1.0, -1.0)] {
+                        s.line((x - arm * ax, y - arm * ay), (x + arm * ax, y + arm * ay), colour, w);
+                    }
+                }
+            }
+            // A cluster shell's group: the mean of its Xs (the others land together).
+            let joined = c.joined_xs();
+            if c.cluster() && joined.len() >= 2 {
+                let n = joined.len() as f32;
+                let (dx, dy) = at(joined.iter().map(|x| x.0.0).sum::<f32>() / n, joined.iter().map(|x| x.0.1).sum::<f32>() / n);
+                let t = inside(dx, dy).min(1.0);
+                let (x, y) = (cx + dx * t, cy + dy * t);
+                s.circle(x, y, 3.2, ink);
+                s.circle(x, y, 2.2, p.white);
+            }
+            // A cluster shell's: the outer outline's size in the bottom left corner, a mark of it
+            // before.
+            if let Some(z) = &c.zone {
+                let amber = rgba(zone::AMBER.0, zone::AMBER.1, zone::AMBER.2, 1.0);
+                let text = tf("flight.zone", &[&format!("{:.0}", z.length_m), &format!("{:.0}", z.width_m)]);
+                let font = if self.width(&text, &self.fonts.legend)? + LEGEND_MARK + 2.0 * LEGEND_INSET <= TOP_SIZE { &self.fonts.legend } else { &self.fonts.legend_small };
+                let (x, ly) = (x0 + LEGEND_INSET, y0 + TOP_SIZE - LEGEND_BOTTOM);
+                let outline = rgba(8, 10, 12, 0.5);
+                let mark = rect(x + 0.5, ly - 3.5, x + 7.5, ly + 3.5);
+                s.rounded(mark, 2.0, None, Some((outline, 3.2)));
+                s.rounded(mark, 2.0, Some(D2D1_COLOR_F { a: 0.25, ..amber }), Some((amber, 1.4)));
+                s.outlined_on_caps(&text, &font.format, &font.metrics, x + LEGEND_MARK, x0 + TOP_SIZE, ly, amber, outline);
+            }
+            // Each ring's name and radius in a bottom corner, in its colour, a mark of it before: the
+            // kill radius at the left, the reach at the right; smaller type when they would not fit.
+            if !rings.is_empty() {
+                let texts: Vec<String> = rings.iter().map(|&(ring, m)| ring.label(m)).collect();
+                let fits = |font: &Font| -> windows::core::Result<bool> {
+                    let used = texts.iter().map(|t| self.width(t, font)).sum::<windows::core::Result<f32>>()?;
+                    Ok(used + texts.len() as f32 * LEGEND_MARK + 2.0 * LEGEND_INSET + LEGEND_GAP <= TOP_SIZE)
+                };
+                let font = if fits(&self.fonts.legend)? { &self.fonts.legend } else { &self.fonts.legend_small };
+                let ly = y0 + TOP_SIZE - LEGEND_BOTTOM;
+                let outline = rgba(8, 10, 12, 0.5);
+                for (i, (&(ring, _), text)) in rings.iter().zip(&texts).enumerate() {
+                    let colour = ring.colour();
+                    let w = self.width(text, font)?;
+                    let x = if i == 0 { x0 + LEGEND_INSET } else { x0 + TOP_SIZE - LEGEND_INSET - w - LEGEND_MARK };
+                    let (mx, r) = (x + 4.0, 3.6);
+                    s.ring(mx, ly, r, outline, 3.4);
+                    match ring {
+                        Ring::Kill => {
+                            s.circle(mx, ly, r, D2D1_COLOR_F { a: 0.35, ..colour });
+                            s.ring(mx, ly, r, colour, 1.4);
+                        }
+                        Ring::Blast => s.styled_ring(mx, ly, r, colour, 1.4, Some((2.2, 1.6)))?,
+                    }
+                    s.outlined_on_caps(text, &font.format, &font.metrics, x + LEGEND_MARK, x0 + TOP_SIZE, ly, colour, outline);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// What moves, over the kept card at `top`: the seconds left (to the first and the last landing
@@ -1066,49 +1227,47 @@ impl FlightWindow {
         let (hx, hy) = along_path(&c.path, lead);
         flown.push((g.x(hx), g.y(hy)));
         if flown.len() >= 2 {
-            s.push_clip(rect(g.left - 6.0, g.top - 6.0, g.right + 6.0, g.bottom + 1.0));
-            s.polyline(&flown, colour, 2.5)?;
-            s.pop_clip();
+            s.clipped(rect(g.left - 6.0, g.top - 6.0, g.right + 6.0, g.bottom + 1.0), || s.polyline(&flown, colour, 2.5))?;
         }
         // The shells: their type's icon turned along the path (a white dot for types without
         // one); one past its time waits at the landing. A pod's rounds behind the lead one are
         // dots, each where it is: how far apart they are is how fast they were fired.
         let sprite = c.kind.as_deref().and_then(crate::flight_shells::for_kind);
         let ink = rgba(INK.0, INK.1, INK.2, 0.9);
-        s.push_clip(rect(0.0, top + HEADER_H, TOP_X - 4.0, top + HEADER_H + BODY_H));
-        let timed: Vec<&FlightShell> = c.flying().filter(|sh| sh.window_s <= 0.0).collect();
-        let lead_index = timed.iter().enumerate().max_by(|a, b| a.1.elapsed(now).total_cmp(&b.1.elapsed(now))).map(|(i, _)| i);
-        let dot = |i: usize| c.salvo && Some(i) != lead_index;
-        for (_, sh) in timed.iter().enumerate().filter(|&(i, _)| dot(i)) {
-            let (x, h) = along_path(&c.path, sh.elapsed(now));
-            let (px, py) = (g.x(x), g.y(h));
-            s.circle(px, py, 3.4, ink);
-            s.circle(px, py, 2.6, p.white);
-        }
-        for (_, sh) in timed.iter().enumerate().filter(|&(i, _)| !dot(i)) {
-            let e = sh.elapsed(now);
-            let (x, h) = along_path(&c.path, e);
-            let (px, py) = (g.x(x), g.y(h));
-            match sprite {
-                Some(sp) => {
-                    // The direction on screen: towards where it is a moment later (or from a
-                    // moment before, once it waits at the end of its path).
-                    let last = c.path.len().saturating_sub(1) as f32 / PATH_HZ;
-                    let (e0, e1) = if e + 0.05 < last { (e, e + 0.05) } else { ((last - 0.05).max(0.0), last) };
-                    let (a, b) = (along_path(&c.path, e0), along_path(&c.path, e1));
-                    let degrees = (g.y(b.1) - g.y(a.1)).atan2(g.x(b.0) - g.x(a.0)).to_degrees();
-                    let picture = self.picture(sp)?;
-                    s.draw_turned(&picture, sp.anchor, (px, py), 1.0 / crate::flight_shells::store(), degrees);
-                }
-                None => {
-                    s.circle(px, py, 8.0, rgba(255, 255, 255, 0.16));
-                    s.circle(px, py, 5.0, ink);
-                    s.circle(px, py, 3.5, p.white);
+        s.clipped(rect(0.0, top + HEADER_H, TOP_X - 4.0, top + HEADER_H + BODY_H), || {
+            let timed: Vec<&FlightShell> = c.flying().filter(|sh| sh.window_s <= 0.0).collect();
+            let lead_index = timed.iter().enumerate().max_by(|a, b| a.1.elapsed(now).total_cmp(&b.1.elapsed(now))).map(|(i, _)| i);
+            let dot = |i: usize| c.salvo && Some(i) != lead_index;
+            for (_, sh) in timed.iter().enumerate().filter(|&(i, _)| dot(i)) {
+                let (x, h) = along_path(&c.path, sh.elapsed(now));
+                let (px, py) = (g.x(x), g.y(h));
+                s.circle(px, py, 3.4, ink);
+                s.circle(px, py, 2.6, p.white);
+            }
+            for (_, sh) in timed.iter().enumerate().filter(|&(i, _)| !dot(i)) {
+                let e = sh.elapsed(now);
+                let (x, h) = along_path(&c.path, e);
+                let (px, py) = (g.x(x), g.y(h));
+                match sprite {
+                    Some(sp) => {
+                        // The direction on screen: towards where it is a moment later (or from a
+                        // moment before, once it waits at the end of its path).
+                        let last = c.path.len().saturating_sub(1) as f32 / PATH_HZ;
+                        let (e0, e1) = if e + 0.05 < last { (e, e + 0.05) } else { ((last - 0.05).max(0.0), last) };
+                        let (a, b) = (along_path(&c.path, e0), along_path(&c.path, e1));
+                        let degrees = (g.y(b.1) - g.y(a.1)).atan2(g.x(b.0) - g.x(a.0)).to_degrees();
+                        let picture = self.picture(sp)?;
+                        s.draw_turned(&picture, sp.anchor, (px, py), 1.0 / crate::flight_shells::store(), degrees);
+                    }
+                    None => {
+                        s.circle(px, py, 8.0, rgba(255, 255, 255, 0.16));
+                        s.circle(px, py, 5.0, ink);
+                        s.circle(px, py, 3.5, p.white);
+                    }
                 }
             }
-        }
-        s.pop_clip();
-        Ok(())
+            Ok(())
+        })
     }
 
     /// A flying shell's picture on this surface's device, made once.
@@ -1142,8 +1301,11 @@ struct StillKey {
     kind: Option<String>,
     salvo: bool,
     blast: Option<(f32, f32)>,
+    zone: Option<std::sync::Arc<Zone>>,
+    no_disperse: bool,
     azimuth: f32,
     top: Option<TopView>,
+    scene: Option<CardScene>,
     scale: f32,
     folded: bool,
     view: bool,
@@ -1165,8 +1327,11 @@ impl StillKey {
             kind: c.kind.clone(),
             salvo: c.salvo,
             blast: c.blast,
+            zone: c.zone.clone(),
+            no_disperse: c.no_disperse,
             azimuth: c.azimuth,
             top: c.top.clone(),
+            scene: c.scene.clone(),
             scale,
             folded,
             view,
@@ -1188,13 +1353,55 @@ struct Frame {
 
 impl Frame {
     fn of(c: &FlightCard, card_top: f32) -> Self {
+        if let Some(scene) = &c.scene {
+            return Self::of_scene(c, scene, card_top);
+        }
         let (left, right) = (PAD + 4.0, PROFILE_RIGHT);
-        let (top, bottom) = (card_top + HEADER_H + BODY_INSET, card_top + HEADER_H + BODY_INSET + TOP_SIZE);
+        let (top, bottom) = (card_top + HEADER_H + BODY_INSET, card_top + HEADER_H + BODY_INSET + TOP_SIZE - if c.no_disperse { SCENE_SAYS } else { 0.0 });
         let ground_end = c.ground.last().map_or(c.distance_m, |g| g.0);
         let end = ground_end.max(c.distance_m * 1.04).max(1.0);
         let (gmin, gmax) = c.ground.iter().map(|g| g.1).chain([0.0, c.landing_m]).fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)));
         let apex = c.path.iter().map(|q| q.1).fold(f32::MIN, f32::max);
         Self { left, right, top, bottom, end, ground_end, heights: HeightScale::new(gmin, gmax, apex, c.distance_m, bottom - top) }
+    }
+
+    /// Over our own map data: the heights take in what is in the way, and the profile ends far
+    /// enough past a struck building to hold it.
+    fn of_scene(c: &FlightCard, scene: &CardScene, card_top: f32) -> Self {
+        let (left, right) = (PAD + 4.0, PROFILE_RIGHT);
+        let top = card_top + HEADER_H + SCENE_HEAD;
+        let bottom = card_top + HEADER_H + BODY_H - SCENE_FOOT - if scene.has_words() || c.no_disperse { SCENE_SAYS } else { 0.0 };
+        let ground = &scene.scenery.ground;
+        let ground_last = ground.last().map_or(c.distance_m, |g| g.0);
+        let mut end = (c.distance_m * 1.04).max(1.0);
+        let apex = c.path.iter().map(|q| q.1).fold(f32::MIN, f32::max);
+        let mut tallest = apex.max(c.landing_m);
+        let struck = scene.meets.stop.and_then(|stop| Some((scene.scenery.sections.get(stop.section?)?, stop)));
+        if let Some((section, _)) = struck {
+            tallest = section.tops.iter().map(|t| t.1).fold(tallest, f32::max);
+        }
+        for t in scene.meets.may.iter().filter_map(|&i| scene.scenery.things.get(i)) {
+            tallest = tallest.max(if t.name == ThingName::Tree { t.crown_top_m } else { t.top_m });
+        }
+        let range = |end: f32| {
+            ground.iter().take_while(|g| g.0 <= end).map(|g| g.1).chain([0.0, c.landing_m]).fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)))
+        };
+        let scale = |end: f32| {
+            let (gmin, gmax) = range(end);
+            if tallest - gmin > SCENE_LINEAR * (gmax - gmin).max(SCENE_RELIEF_M) {
+                return HeightScale::new(gmin, gmax, tallest, c.distance_m, bottom - top);
+            }
+            let span = (tallest.max(gmax) - gmin).max(12.0);
+            HeightScale::linear(gmin - 0.10 * span - 0.5, tallest.max(gmax).max(gmin + span) + 0.06 * span + 0.5, bottom - top)
+        };
+        if let Some((section, stop)) = struck
+            && let Some(last) = section.tops.last()
+        {
+            let need = (last.0 + 0.5 - stop.x_m) * scale(end).near_ground() + 8.0;
+            end = end.max((c.distance_m / (1.0 - need / (right - left)).max(1.0 / SCENE_ROOM)).min(c.distance_m * SCENE_ROOM));
+        }
+        let heights = scale(end);
+        Self { left, right, top, bottom, end, ground_end: end.min(ground_last), heights }
     }
 
     fn x(&self, m: f32) -> f32 {
@@ -1254,8 +1461,11 @@ mod tests {
             path: vec![(0.0, 0.0), (1000.0, 0.0)],
             salvo: false,
             blast: Some((20.0, 50.0)),
+            zone: None,
+            no_disperse: false,
             azimuth: 30.0,
             top: None,
+            scene: None,
             shells: landed.iter().map(|&landed| FlightShell { fired_at: now, time_s: 5.0, landed, offset_m: (0.0, 0.0), window_s: 0.0 }).collect(),
         }
     }
@@ -1283,7 +1493,8 @@ mod tests {
         let x = |along_m: f32, across_m: f32| Landing::Seen { along_m, across_m, m_per_px: 1.0, far: false };
         // An X far off taken for want of a nearer one stays out of the mean and spread.
         let landed = [x(-20.0, 4.0), x(-30.0, -2.0), x(-10.0, 1.0), Landing::Unseen, Landing::Seen { along_m: -1900.0, across_m: 3.0, m_per_px: 1.0, far: true }];
-        let c = FlightCard { blast: Some((0.0, 40.0)), ..card(&landed) };
+        let zone = crate::Zone { outer: Vec::new(), inner: Vec::new(), length_m: 200.0, width_m: 80.0 };
+        let c = FlightCard { blast: None, zone: Some(std::sync::Arc::new(zone)), ..card(&landed) };
         let parts: Vec<String> = results(&c).into_iter().map(|p| p.0).collect();
         assert_eq!(parts.len(), 3);
         assert!(parts[0].contains('5'), "{parts:?}");

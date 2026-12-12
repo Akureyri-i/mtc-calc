@@ -15,7 +15,7 @@
 
 mod capture;
 mod hotkeys;
-mod keys;
+mod input;
 mod writer;
 
 use std::path::PathBuf;
@@ -102,7 +102,7 @@ fn main() {
     let root = args
         .out
         .clone()
-        .unwrap_or_else(|| mtc_dataset::datasets_dir().join("raw"));
+        .unwrap_or_else(|| mtc_dataset::raw_dir());
     let started = chrono::Local::now();
     let id = started.format("%Y%m%d-%H%M%S").to_string();
     let dir = root.join(&id);
@@ -115,7 +115,7 @@ fn main() {
             .expect("install Ctrl+C handler");
     }
     hotkeys::spawn(&args, control.clone());
-    keys::spawn(dir.join("keys.jsonl"), control.clone());
+    input::spawn(&dir, control.clone());
     if args.duration > 0.0 {
         let control = control.clone();
         let duration = Duration::from_secs_f64(args.duration);

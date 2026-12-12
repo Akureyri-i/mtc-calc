@@ -1,9 +1,10 @@
-//! The minimap's and the full map's containers, found on screen once per display configuration.
-//! The rules (`UiLayout::map_container`) are the estimate; a view not yet found is looked for
+//! The minimap's and the full map's containers, found on screen once per display configuration to
+//! check the rules (`UiLayout::map_container`) on this machine. A view not yet found is looked for
 //! (`mtc_vision::locate`, a few thousand pixels read back in thin strips) at most every
-//! `TRY_INTERVAL_MS` until `AGREE_COUNT` results agree, and that box replaces the rule's, its
-//! difference from the rule logged. A view whose edges never show (too dark or busy a scene round
-//! it) keeps the rule's box. The reference configuration keeps its own.
+//! `TRY_INTERVAL_MS` until `AGREE_COUNT` results agree, and its difference from the rule is logged.
+//! The rules are the game's own and land on its pixels: a box found within `RULE_PX` of them
+//! confirms them and they stay in use; one further off replaces them. The reference configuration
+//! keeps its own.
 //!
 //! A minimap found its rule's size but well off its place says the whole picture sits that far off
 //! where the window geometry puts the client (a capture that includes part of a maximised window's
@@ -24,6 +25,9 @@ const AGREE_COUNT: usize = 3;
 const AGREE_PX: f64 = 1.0;
 /// Results kept per view while waiting for agreement.
 const KEEP: usize = 9;
+/// A box found this near the rule's on left, top and side is the rule's: what the search itself
+/// is off by.
+const RULE_PX: f64 = 1.5;
 /// A minimap found this far (px) from its rule, at its rule's size within `PICTURE_SIDE_PX`, moves
 /// the whole picture: on 32 measured configurations it was within 1.2 px of the rule, and players'
 /// runs within 0.6 px but for one machine's 8 px.
@@ -94,9 +98,16 @@ impl Locator {
             crate::diag::note(crate::diag::Event::PictureOffset((dx, dy)));
             self.told_offset = (dx, dy);
         }
-        let moved = |c: Option<(f64, f64, f64)>| c.map(|(x, y, side)| (x - f64::from(dx), y - f64::from(dy), side));
+        let layout = placement.layout;
+        let moved = |view: MapView| {
+            let (rx, ry, rside) = layout.map_container(view);
+            let (x, y, side) = located.get(view)?;
+            let (x, y) = (x - f64::from(dx), y - f64::from(dy));
+            let confirmed = (x - rx).abs() <= RULE_PX && (y - ry).abs() <= RULE_PX && (side - rside).abs() <= RULE_PX;
+            (!confirmed).then_some((x, y, side))
+        };
         placement.origin = (placement.origin.0 + dx, placement.origin.1 + dy);
-        placement.located = Located { mini: moved(located.mini), full: moved(located.full) };
+        placement.located = Located { mini: moved(MapView::Mini), full: moved(MapView::Full) };
     }
 
     /// The client rectangles to read back this frame for the views not found yet (none at the
@@ -171,8 +182,8 @@ mod tests {
     use super::*;
 
     /// A minimap found at its rule's size but 8 px down moves the whole picture: the origin moves
-    /// by it and the containers are given from the moved origin. Within the rules' own error, or
-    /// at another size, nothing moves.
+    /// by it and the rules hold from there. Within the search's own error the rules stay; at
+    /// another size the box found is used and nothing moves.
     #[test]
     fn a_minimap_well_off_its_place_moves_the_picture() {
         let layout = UiLayout { width: 2560, height: 1369, dpi: 96 };
@@ -186,13 +197,13 @@ mod tests {
         };
         locator.located.mini = Some((rx + 1.0, ry + 8.0, side));
         let p = placed(&mut locator);
-        assert_eq!(p.origin, (1, 31));
-        let (x, y, _) = p.located.mini.expect("minimap");
-        assert!((x - rx).abs() < 1e-9 && (y - ry).abs() < 1e-9);
+        assert_eq!((p.origin, p.located), ((1, 31), Located::NONE));
         locator.located.mini = Some((rx + 1.2, ry - 0.8, side));
-        assert_eq!(placed(&mut locator).origin, (0, 23), "the rules' own error");
+        let p = placed(&mut locator);
+        assert_eq!((p.origin, p.located), ((0, 23), Located::NONE), "the search's own error");
         locator.located.mini = Some((rx, ry + 8.0, side + 6.0));
-        assert_eq!(placed(&mut locator).origin, (0, 23), "another size: not the same picture moved");
+        let p = placed(&mut locator);
+        assert_eq!((p.origin, p.located.mini), ((0, 23), Some((rx, ry + 8.0, side + 6.0))), "another size: not the same picture moved");
     }
 
     #[test]

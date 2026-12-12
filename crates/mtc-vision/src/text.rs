@@ -1,7 +1,5 @@
 //! UI text reader for the loading UI (weapon label, card shell name and values): light text in
-//! the game's Montserrat, matched against templates rendered from the font shipped with Roblox
-//! (`assets/ui_glyphs.json`; styles calibrated by correlating
-//! rendered strings with recorded frames).
+//! the game's font, matched against its characters as the engine draws them (`game_font`).
 //!
 //! Glyphs are the runs of inked columns; the baseline is the most common bottom row. Each run is
 //! scored against every template by normalised correlation on the baseline (±1 px), a run wider
@@ -10,11 +8,15 @@
 //! Some glyphs are close in this font (5/S, 1/I/l, 0/O, 8/B, 2/Z); readers of names compare with
 //! [`same_glyph`], and numbers are read with [`digits`].
 
-use serde::Deserialize;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
-use crate::map::raster::{Plane, resize};
+use crate::game_font::{Drawn, GameFont, Weight};
+use crate::layout::UiLayout;
 use crate::view::FrameView;
 
+/// The characters read.
+const CHARS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz./-,()";
 /// Template pixels below this (0–255) are not ink when finding a template's columns.
 const MIN_TEMPLATE_INK: f32 = 40.0 / 255.0;
 /// Ink threshold between the box's background and text levels.
@@ -62,59 +64,16 @@ const MATCH_RUN_MIN_SCORE: f32 = 0.45;
 /// words are 7–8 px apart, the letters of "mm" 4 px (weapon label, space 4.0 px).
 const SPACE_SHARE: f64 = 1.35;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextStyle {
-    /// Weapon label ("155 mm M284"): Montserrat Regular 16 px.
+    /// Weapon label ("155 mm M284"): Regular, size 12.
     Weapon,
-    /// Card shell name ("M107 High..."): Medium 17 px.
+    /// Card shell name ("M107 High..."): Medium, size 13.
     Name,
-    /// Card value ("684 m/s"): Medium 15.5 px.
+    /// Card value ("684 m/s"): Regular, size 12.
     Value,
-}
-
-#[derive(Deserialize)]
-struct GlyphFile {
-    styles: StylesFile,
-}
-
-#[derive(Deserialize)]
-struct StylesFile {
-    weapon: StyleFile,
-    name: StyleFile,
-    value: StyleFile,
-}
-
-#[derive(Deserialize)]
-struct StyleFile {
-    space: f64,
-    glyphs: Vec<GlyphEntry>,
-}
-
-#[derive(Deserialize)]
-struct GlyphEntry {
-    ch: char,
-    width: usize,
-    height: usize,
-    top: i32,
-    pixels: String,
-}
-
-/// A glyph template made at run time (`TextReader::from_styles`): grey levels 0-255 row by row,
-/// its first row relative to the baseline (negative: above).
-#[derive(Clone, Debug)]
-pub struct GlyphImage {
-    pub ch: char,
-    pub width: usize,
-    pub height: usize,
-    pub top: i32,
-    pub pixels: Vec<u8>,
-}
-
-/// One text style's templates: the space's width (px) and the glyphs.
-#[derive(Clone, Debug, Default)]
-pub struct GlyphStyle {
-    pub space: f64,
-    pub glyphs: Vec<GlyphImage>,
+    /// Ammo bar header (slot numbers and keys): Regular, size 11.
+    Header,
 }
 
 #[derive(Clone)]
@@ -127,6 +86,27 @@ struct Glyph {
     pixels: Vec<f32>,
 }
 
+impl Glyph {
+    /// A drawn character resampled by `upscale` (each target pixel's centre mapped back, bilinear)
+    /// and cut to its ink.
+    fn from(ch: char, d: &Drawn, upscale: f32) -> Option<Self> {
+        let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= d.width as i32 || y >= d.height as i32 { 0.0 } else { d.ink[y as usize * d.width + x as usize] };
+        let value = |i: i32, j: i32| {
+            let (sx, sy) = ((i as f32 + 0.5) / upscale - 0.5 - d.left as f32, (j as f32 + 0.5) / upscale - 0.5 - d.top as f32);
+            let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            at(x0, y0) * (1.0 - fx) * (1.0 - fy) + at(x0 + 1, y0) * fx * (1.0 - fy) + at(x0, y0 + 1) * (1.0 - fx) * fy + at(x0 + 1, y0 + 1) * fx * fy
+        };
+        let span = |from: i32, len: usize| ((from as f32 * upscale).floor() as i32 - 1, ((from + len as i32) as f32 * upscale).ceil() as i32 + 1);
+        let (xs, ys) = (span(d.left, d.width), span(d.top, d.height));
+        let cols: Vec<i32> = (xs.0..xs.1).filter(|&x| (ys.0..ys.1).any(|y| value(x, y) > MIN_TEMPLATE_INK)).collect();
+        let rows: Vec<i32> = (ys.0..ys.1).filter(|&y| (xs.0..xs.1).any(|x| value(x, y) > MIN_TEMPLATE_INK)).collect();
+        let (x0, x1, y0, y1) = (*cols.first()?, *cols.last()?, *rows.first()?, *rows.last()?);
+        let pixels = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).map(|(x, y)| value(x, y)).collect();
+        Some(Self { ch, width: (x1 - x0 + 1) as usize, height: (y1 - y0 + 1) as usize, top: y0, pixels })
+    }
+}
+
 struct Style {
     space: f64,
     glyphs: Vec<Glyph>,
@@ -134,24 +114,12 @@ struct Style {
 }
 
 impl Style {
-    /// `scale`: the style's horizontal and vertical text scale in this configuration (see
-    /// [`TextReader::with_scales`]); the templates are resampled to it.
-    fn from(file: StyleFile, (sx, sy): (f32, f32)) -> Self {
-        let glyphs: Vec<Glyph> = file
-            .glyphs
-            .into_iter()
-            .map(|g| {
-                let pixels: Vec<f32> = (0..g.width * g.height).map(|i| f32::from(u8::from_str_radix(&g.pixels[2 * i..2 * i + 2], 16).expect("hex")) / 255.0).collect();
-                if (sx, sy) == (1.0, 1.0) {
-                    return Glyph { ch: g.ch, width: g.width, height: g.height, top: g.top, pixels };
-                }
-                let (w, h) = (((g.width as f32 * sx).round() as usize).max(1), ((g.height as f32 * sy).round() as usize).max(1));
-                let scaled = resize(&Plane { width: g.width, height: g.height, data: pixels }, w, h);
-                Glyph { ch: g.ch, width: w, height: h, top: (g.top as f32 * sy).round() as i32, pixels: scaled.data }
-            })
-            .collect();
+    /// `weight` on lines `line` px high, resampled by `upscale`.
+    fn drawn(weight: Weight, line: i32, upscale: f32) -> Self {
+        let font = GameFont::get();
+        let glyphs: Vec<Glyph> = CHARS.chars().flat_map(|ch| (0..4).filter_map(move |q| font.glyph(weight, ch, line, q).and_then(|d| Glyph::from(ch, &d, upscale)))).collect();
         let max_width = glyphs.iter().map(|g| g.width).max().unwrap_or(0);
-        Self { space: file.space * f64::from(sx), glyphs, max_width }
+        Self { space: f64::from(font.pens(weight, " ", line).1 * upscale), glyphs, max_width }
     }
 
     /// About how wide `text` is drawn (px, first ink to last): each glyph's median template
@@ -173,10 +141,36 @@ impl Style {
     }
 }
 
+/// Where a line of text stands on the screen (px): its left edge, its right edge or its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    Left(f64),
+    Right(f64),
+    Centre(f64),
+}
+
+/// A character with this much ink (px) or more counts for a line's worst character, and the line
+/// scores at most that character's correlation and this: dots and commas are too small to tell.
+const MIN_CHECKED_INK: f32 = 6.0;
+const WORST_CHAR_ALLOWANCE: f32 = 0.15;
+/// Candidates drawn to find the row a line's baseline is on.
+const ROW_CANDIDATES: usize = 6;
+/// Px a drawn line is looked for round its place, sideways and up or down.
+const DRAWN_REACH: (i32, i32) = (3, 3);
+
 pub struct TextReader {
+    /// Text size multiple against Roblox's default (1.0: default).
+    factor: f64,
+    /// Each style's weight and line height on the screen (px).
+    sizes: [(Weight, i32); 4],
+    /// Characters as drawn on the screen at each quarter of a pixel, kept as they are drawn.
+    drawn: RefCell<HashMap<(TextStyle, char, i32), Option<Drawn>>>,
+    /// Cached rendered widths (`drawn_width`) per style and string.
+    widths: RefCell<HashMap<(TextStyle, String), f64>>,
     weapon: Style,
     name: Style,
     value: Style,
+    header: Style,
 }
 
 impl Default for TextReader {
@@ -203,47 +197,217 @@ impl Patch {
 }
 
 impl TextReader {
+    /// At the reference configuration.
     pub fn new() -> Self {
-        Self::with_scales([(1.0, 1.0); 3])
+        Self::for_layout(&UiLayout::REFERENCE, 1.0)
     }
 
-    /// `scales`: the weapon label's, card name's and card value's horizontal and vertical text
-    /// scale in this configuration, against 150 % on 2560 x 1334 after the loading UI is mapped
-    /// to that geometry (measured).
-    pub fn with_scales(scales: [(f32, f32); 3]) -> Self {
-        let file: GlyphFile = serde_json::from_str(include_str!("../assets/ui_glyphs.json")).expect("ui glyph asset");
-        Self {
-            weapon: Style::from(file.styles.weapon, scales[0]),
-            name: Style::from(file.styles.name, scales[1]),
-            value: Style::from(file.styles.value, scales[2]),
+    /// For a display configuration: every character as the engine draws it there (`GameFont`), at
+    /// each quarter of a pixel, in the geometry the loading UI is read in. `factor`: Roblox's text
+    /// size against its default.
+    pub fn for_layout(layout: &UiLayout, factor: f64) -> Self {
+        let sizes = [(Weight::Regular, 12.0), (Weight::Medium, 13.0), (Weight::Regular, 12.0), (Weight::Regular, 11.0)].map(|(w, size)| (w, layout.text_line_at(size, factor) as i32));
+        let [weapon, name, value, header] = sizes.map(|(w, line)| Style::drawn(w, line, 1.0 / layout.hud_scale() as f32));
+        Self { factor, sizes, drawn: RefCell::default(), widths: RefCell::default(), weapon, name, value, header }
+    }
+
+    /// The text size multiple against Roblox's default that this reader was built for.
+    pub fn factor(&self) -> f64 {
+        self.factor
+    }
+
+    /// How wide `text` is drawn on the screen (px).
+    pub fn drawn_width(&self, style: TextStyle, text: &str) -> f64 {
+        if let Some(&w) = self.widths.borrow().get(&(style, text.to_owned())) {
+            return w;
         }
+        let (weight, line) = self.sizes[style as usize];
+        let w = f64::from(GameFont::get().pens(weight, text, line).1);
+        self.widths.borrow_mut().insert((style, text.to_owned()), w);
+        w
     }
 
-    /// Templates drawn for this configuration (weapon label, card name, card value) instead of the
-    /// 150 % asset: at another display configuration the game draws these styles at other whole
-    /// font sizes, unhinted.
-    pub fn from_styles(styles: [GlyphStyle; 3]) -> Self {
-        let style = |g: GlyphStyle| {
-            let glyphs: Vec<Glyph> = g
-                .glyphs
-                .into_iter()
-                .map(|i| Glyph { ch: i.ch, width: i.width, height: i.height, top: i.top, pixels: i.pixels.iter().map(|&v| f32::from(v) / 255.0).collect() })
-                .collect();
-            let max_width = glyphs.iter().map(|g| g.width).max().unwrap_or(0);
-            Style { space: g.space, glyphs, max_width }
+    /// Which of `candidates` the line on the screen is, compared on `screen` itself (the frame,
+    /// not its picture in the reference geometry) with the characters as the engine draws them.
+    /// The line stands at `edge` with its box's middle row at `middle`, inside `span` (left and
+    /// right, px). Each candidate's characters are placed where they fit best, each within a pixel
+    /// of the offset of the one before from where its advances put it (the game has laid out text
+    /// with whole-pixel and with fractional advances), then the line so drawn is compared with the
+    /// whole span: ink a candidate leaves unexplained, or explains where there is none, costs.
+    /// Best first: (candidate, correlation).
+    pub fn match_drawn(&self, screen: &FrameView, style: TextStyle, edge: Edge, middle: f64, span: (f64, f64), candidates: &[String]) -> Vec<(usize, f32)> {
+        let (weight, line) = self.sizes[style as usize];
+        let font = GameFont::get();
+        let start = |text: &str| match edge {
+            Edge::Left(x) => x,
+            Edge::Right(x) => x - self.drawn_width(style, text),
+            Edge::Centre(x) => x - self.drawn_width(style, text) / 2.0,
         };
-        let [weapon, name, value] = styles;
-        Self { weapon: style(weapon), name: style(name), value: style(value) }
+        let baseline = (middle + GameFont::baseline_below_middle(line)).round() as i32;
+        let ascent = (0.968 * line as f64 / crate::layout::LINE_HEIGHT).ceil() as i32 + 1;
+        let descent = (0.251 * line as f64 / crate::layout::LINE_HEIGHT).ceil() as i32 + 1;
+        let window = (span.0.floor() as i32, span.1.ceil() as i32);
+        // The row the baseline is on: where the first few candidates drawn as laid out fit best
+        // (for larger candidate lists such as weapon boxes, score every candidate rigidly and keep
+        // only the leading contenders for the per-character DP pass).
+        let rows = |b: i32| (b - ascent, b + descent);
+        let mut best_row = (baseline, f32::MIN);
+        let shortlist: Vec<usize> = if candidates.len() > 12 {
+            // Compose each candidate once at baseline 0 and shift its y across `dy` rows.
+            let mut composed: Vec<Vec<(i32, i32, Drawn)>> = candidates
+                .iter()
+                .map(|text| {
+                    let placed: Vec<(char, f32)> = text.chars().zip(font.pens(weight, text, line).0).map(|(ch, pen)| (ch, start(text) as f32 + pen)).collect();
+                    self.compose(style, &placed, 0)
+                })
+                .collect();
+            let mut rigid_best = vec![f32::MIN; candidates.len()];
+            let mut prev_b = 0i32;
+            for dy in -DRAWN_REACH.1..=DRAWN_REACH.1 {
+                let b = baseline + dy;
+                let Some(area) = Area::of(screen, window, rows(b)) else { continue };
+                let delta = b - prev_b;
+                prev_b = b;
+                let mut row_scores: Vec<f32> = Vec::with_capacity(candidates.len());
+                let mut row_max = f32::MIN;
+                for glyphs in &mut composed {
+                    for g in glyphs.iter_mut() {
+                        g.1 += delta;
+                    }
+                    let s = area.correlate(glyphs).unwrap_or(f32::MIN);
+                    row_scores.push(s);
+                    if s > row_max {
+                        row_max = s;
+                    }
+                }
+                if row_max > best_row.1 {
+                    best_row = (b, row_max);
+                    rigid_best = row_scores;
+                }
+            }
+            let mut ranked: Vec<(usize, f32)> = rigid_best.into_iter().enumerate().filter(|&(_, s)| s > f32::MIN).collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top = ranked.first().map_or(0.0, |r| r.1);
+            ranked.into_iter().take(12).enumerate().filter(|&(k, (_, s))| k < 6 || top - s <= 0.15).map(|(_, (i, _))| i).collect()
+        } else {
+            for dy in -DRAWN_REACH.1..=DRAWN_REACH.1 {
+                let b = baseline + dy;
+                let Some(area) = Area::of(screen, window, rows(b)) else { continue };
+                for text in candidates.iter().take(ROW_CANDIDATES) {
+                    let placed: Vec<(char, f32)> = text.chars().zip(font.pens(weight, text, line).0).map(|(ch, pen)| (ch, start(text) as f32 + pen)).collect();
+                    if let Some(score) = area.correlate(&self.compose(style, &placed, b)) {
+                        if score > best_row.1 {
+                            best_row = (b, score);
+                        }
+                    }
+                }
+            }
+            (0..candidates.len()).collect()
+        };
+        let b = best_row.0;
+        let Some(area) = Area::of(screen, window, rows(b)) else { return Vec::new() };
+        let mut glyph_scores: HashMap<(char, i32), f32> = HashMap::new();
+        let mut out: Vec<(usize, f32, f32)> = shortlist
+            .into_iter()
+            .filter_map(|i| {
+                let text = &candidates[i];
+                let (pens, _) = font.pens(weight, text, line);
+                let x0 = start(text) as f32;
+                // Track whether a space or wide-advance character ('m') preceded each character:
+                // those steps can shift by up to 2 px between font/spacing revisions.
+                let mut wide = false;
+                let mut chars: Vec<(char, f32, bool)> = Vec::new();
+                for (c, p) in text.chars().zip(pens) {
+                    if c == ' ' {
+                        wide = true;
+                        continue;
+                    }
+                    chars.push((c, x0 + p, wide));
+                    wide = c == 'm';
+                }
+                let placed = self.fit(&area, style, &chars, b, &mut glyph_scores);
+                let drawn = self.compose(style, &placed, b);
+                // The line as a whole, and its worst character on its own: a name one or two
+                // characters off another still fits it well as a whole.
+                let worst = drawn.iter().filter(|d| d.2.ink.iter().sum::<f32>() >= MIN_CHECKED_INK).filter_map(|d| area.correlate_near(std::slice::from_ref(d))).fold(1.0f32, f32::min);
+                area.correlate(&drawn).map(|s| (i, s.min(worst + WORST_CHAR_ALLOWANCE), s))
+            })
+            .collect();
+        // Equal scores (both held to their worst character's) go by the line as a whole.
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.total_cmp(&a.2)));
+        out.into_iter().map(|(i, s, _)| (i, s)).collect()
     }
 
-    /// As `from_styles`, from a glyph file in the asset's format (development: templates drawn for
-    /// a configuration by `crates/mtc-overlay/examples/ui_glyphs_json.rs`).
-    pub fn from_json(json: &str) -> Self {
-        let file: GlyphFile = serde_json::from_str(json).expect("glyph file");
-        Self::from_styles([file.styles.weapon, file.styles.name, file.styles.value].map(|f| GlyphStyle {
-            space: f.space,
-            glyphs: f.glyphs.into_iter().map(|g| GlyphImage { ch: g.ch, width: g.width, height: g.height, top: g.top, pixels: (0..g.width * g.height).map(|i| u8::from_str_radix(&g.pixels[2 * i..2 * i + 2], 16).expect("hex")).collect() }).collect(),
-        }))
+    /// The characters drawn at their pens (px, rounded to a quarter), baseline on row `baseline`.
+    fn compose(&self, style: TextStyle, placed: &[(char, f32)], baseline: i32) -> Vec<(i32, i32, Drawn)> {
+        placed
+            .iter()
+            .filter_map(|&(ch, pen)| {
+                let q = (pen * 4.0).round() as i32;
+                self.drawn_glyph(style, ch, q.rem_euclid(4)).map(|d| (q.div_euclid(4) + d.left, baseline + d.top, d))
+            })
+            .collect()
+    }
+
+    /// A character as drawn on the screen with its pen `quarters` quarters right of a whole pixel.
+    fn drawn_glyph(&self, style: TextStyle, ch: char, quarters: i32) -> Option<Drawn> {
+        let (weight, line) = self.sizes[style as usize];
+        self.drawn.borrow_mut().entry((style, ch, quarters)).or_insert_with(|| GameFont::get().glyph(weight, ch, line, quarters)).clone()
+    }
+
+    /// Each character moved to where it fits best: offsets from its pen in quarters of a pixel
+    /// within `DRAWN_REACH`, each within a pixel of the one before (two pixels across a space or
+    /// after `'m'`), the path with the most ink-weighted correlation (each character's own box with
+    /// a pixel round it).
+    fn fit(&self, area: &Area, style: TextStyle, chars: &[(char, f32, bool)], baseline: i32, scores: &mut HashMap<(char, i32), f32>) -> Vec<(char, f32)> {
+        let reach = DRAWN_REACH.0 * 4;
+        let offsets: Vec<i32> = (-reach..=reach).collect();
+        let mut score = |ch: char, q: i32| -> f32 {
+            *scores.entry((ch, q)).or_insert_with(|| {
+                self.drawn_glyph(style, ch, q.rem_euclid(4)).map_or(0.0, |d| {
+                    let ink: f32 = d.ink.iter().sum();
+                    area.correlate_near(&[(q.div_euclid(4) + d.left, baseline + d.top, d)]).map_or(0.0, |s| s * ink)
+                })
+            })
+        };
+        // Best total ending at each offset, and the offset before it on that path.
+        let mut totals: Vec<f32> = Vec::new();
+        let mut back: Vec<Vec<usize>> = Vec::new();
+        for (k, &(ch, pen, wide)) in chars.iter().enumerate() {
+            let base = (pen * 4.0).round() as i32;
+            let here: Vec<f32> = offsets.iter().map(|&o| score(ch, base + o)).collect();
+            if k == 0 {
+                totals = here;
+                back.push((0..offsets.len()).collect());
+                continue;
+            }
+            let step = if wide { 8 } else { 4 };
+            let mut next = vec![f32::MIN; offsets.len()];
+            let mut from = vec![0usize; offsets.len()];
+            for (j, &h) in here.iter().enumerate() {
+                for i in j.saturating_sub(step)..=(j + step).min(offsets.len() - 1) {
+                    if totals[i] + h > next[j] {
+                        next[j] = totals[i] + h;
+                        from[j] = i;
+                    }
+                }
+            }
+            totals = next;
+            back.push(from);
+        }
+        let Some(mut j) = (0..totals.len()).max_by(|&a, &b| totals[a].total_cmp(&totals[b])) else { return Vec::new() };
+        let mut placed = vec![(' ', 0.0f32); chars.len()];
+        for k in (0..chars.len()).rev() {
+            placed[k] = (chars[k].0, chars[k].1 + offsets[j] as f32 / 4.0);
+            j = back[k][j];
+        }
+        placed
+    }
+
+    /// A character's drawings in a style (at different places within a pixel): width, height and
+    /// how much of each pixel is inked.
+    pub fn glyphs(&self, style: TextStyle, ch: char) -> impl Iterator<Item = (usize, usize, &[f32])> {
+        self.style(style).glyphs.iter().filter(move |g| g.ch == ch).map(|g| (g.width, g.height, g.pixels.as_slice()))
     }
 
     fn style(&self, style: TextStyle) -> &Style {
@@ -251,6 +415,7 @@ impl TextReader {
             TextStyle::Weapon => &self.weapon,
             TextStyle::Name => &self.name,
             TextStyle::Value => &self.value,
+            TextStyle::Header => &self.header,
         }
     }
 
@@ -833,6 +998,79 @@ fn ncc(patch: &Patch, g: &Glyph, ox: i32, oy: i32, wx0: i32, wx1: i32, baseline:
     if va <= 0.0 || vb <= 0.0 { 0.0 } else { cov / (va * vb).sqrt() }
 }
 
+/// A box of the screen's brightness that drawn text is compared with.
+struct Area {
+    x0: i32,
+    y0: i32,
+    width: usize,
+    height: usize,
+    luma: Vec<f32>,
+}
+
+impl Area {
+    fn of(screen: &FrameView, (x0, x1): (i32, i32), (y0, y1): (i32, i32)) -> Option<Self> {
+        let (width, height) = ((x1 - x0).max(1) as usize, (y1 - y0).max(1) as usize);
+        if !screen.covers(x0, y0, width as i32, height as i32) {
+            return None;
+        }
+        let luma = (0..width * height).map(|i| screen.luma(x0 + (i % width) as i32, y0 + (i / width) as i32)).collect();
+        Some(Self { x0, y0, width, height, luma })
+    }
+
+    /// The correlation of the drawings (each at its frame left and top) with the whole box.
+    fn correlate(&self, drawn: &[(i32, i32, Drawn)]) -> Option<f32> {
+        self.correlate_over(drawn, (0, self.width))
+    }
+
+    /// As `correlate`, over the part of the box the drawings and a pixel round them cover; `None`
+    /// when they lie outside it.
+    fn correlate_near(&self, drawn: &[(i32, i32, Drawn)]) -> Option<f32> {
+        let x0 = drawn.iter().map(|d| d.0).min()? - 1 - self.x0;
+        let x1 = drawn.iter().map(|d| d.0 + d.2.width as i32).max()? + 1 - self.x0;
+        self.correlate_over(drawn, (x0.max(0) as usize, (x1.max(0) as usize).min(self.width)))
+    }
+
+    fn correlate_over(&self, drawn: &[(i32, i32, Drawn)], (x0, x1): (usize, usize)) -> Option<f32> {
+        if drawn.is_empty() {
+            return None;
+        }
+        if x1 <= x0 {
+            return None;
+        }
+        let w = x1 - x0;
+        let mut ink = vec![0.0f32; w * self.height];
+        for (left, top, d) in drawn {
+            for y in 0..d.height {
+                let fy = top + y as i32 - self.y0;
+                if fy < 0 || fy as usize >= self.height {
+                    continue;
+                }
+                for x in 0..d.width {
+                    let fx = left + x as i32 - self.x0 - x0 as i32;
+                    if fx >= 0 && (fx as usize) < w {
+                        let v = &mut ink[fy as usize * w + fx as usize];
+                        *v = (*v + d.ink[y * d.width + x]).min(1.0);
+                    }
+                }
+            }
+        }
+        let n = (w * self.height) as f32;
+        let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for y in 0..self.height {
+            for x in 0..w {
+                let (a, b) = (self.luma[y * self.width + x0 + x], ink[y * w + x]);
+                sa += a;
+                sb += b;
+                saa += a * a;
+                sbb += b * b;
+                sab += a * b;
+            }
+        }
+        let (va, vb) = (saa - sa * sa / n, sbb - sb * sb / n);
+        (va > 0.0 && vb > 0.0).then(|| (sab - sa * sb / n) / (va * vb).sqrt())
+    }
+}
+
 /// Whether two read characters can be the same glyph (shapes this reader confuses).
 pub fn same_glyph(a: char, b: char) -> bool {
     let class = |c: char| match c {
@@ -858,4 +1096,43 @@ pub fn digits(text: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `text` drawn light on a dark box with whole-pixel character pens from x 40, baseline at row 40.
+    fn screen_with(text: &str, reader: &TextReader) -> Vec<u8> {
+        let (w, h) = (300usize, 80usize);
+        let mut data = vec![25u8; w * h * 3];
+        let (weight, line) = reader.sizes[TextStyle::Name as usize];
+        let font = GameFont::get();
+        let (pens, _) = font.pens(weight, text, line);
+        for (ch, pen) in text.chars().zip(pens) {
+            let Some(d) = font.glyph(weight, ch, line, 0) else { continue };
+            let left = 40 + (pen * 1.04).round() as i32 + d.left;
+            for y in 0..d.height {
+                for x in 0..d.width {
+                    let (fx, fy) = ((left + x as i32) as usize, (40 + d.top + y as i32) as usize);
+                    let v = &mut data[(fy * w + fx) * 3..][..3];
+                    let ink = d.ink[y * d.width + x];
+                    v.iter_mut().for_each(|c| *c = (f32::from(*c) * (1.0 - ink) + 235.0 * ink) as u8);
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn a_name_is_told_from_one_a_character_off() {
+        let reader = TextReader::new();
+        let data = screen_with("3OF61 Proxy", &reader);
+        let screen = FrameView::rgb(&data, 300, 80);
+        let middle = 40.0 - GameFont::baseline_below_middle(reader.sizes[TextStyle::Name as usize].1);
+        let candidates: Vec<String> = ["3OF45 Proxy", "3OF61 Proxy", "3OF61", "3OF..."].iter().map(|s| s.to_string()).collect();
+        let scored = reader.match_drawn(&screen, TextStyle::Name, Edge::Left(40.0), middle, (36.0, 200.0), &candidates);
+        assert_eq!(scored[0].0, 1, "{scored:?}");
+        assert!(scored[0].1 >= 0.9 && scored[1].1 <= scored[0].1 - 0.1, "{scored:?}");
+    }
 }

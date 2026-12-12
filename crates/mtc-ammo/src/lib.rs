@@ -200,7 +200,12 @@ fn whole_distance(name: &str, read: &str) -> usize {
 /// A shell's name with a trailing charge dropped ("M107 High Charge" → "M107"), as some cards
 /// show it.
 fn shown_name(shell: &Shell) -> String {
-    ChargeLevel::ALL.into_iter().find_map(|c| shell.name.strip_suffix(c.word())).map_or_else(|| shell.name.clone(), |s| s.trim().to_owned())
+    ChargeLevel::ALL
+        .into_iter()
+        .find_map(|c| shell.name.strip_suffix(c.word()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| shell.name.clone(), str::to_owned)
 }
 
 fn allowed_errors(read: &str) -> usize {
@@ -221,15 +226,18 @@ fn as_digits(text: &str) -> String {
         .collect()
 }
 
-/// Calibre and model of a weapon name or label: "155 mm M284", "155mm M284", "152.4 mm 2A64",
-/// and the data's model-first names, "L9A1 165mm" (the screen shows "165 mm L9A1").
-/// Weapons the game labels unlike the data's name: the label as the screen shows it, and the
-/// data's name. The RBT-5's torpedo shows "420 mm Rocket Launcher" (read on players' screens as
-/// "420mm Rockot Launcher" and "420mm Pocket Launcher"; players picked the torpedo by hand there).
-const SCREEN_NAMES: &[(&str, &str)] = &[("420 mm Rocket Launcher", "TT-250 Tank Torpedo")];
+/// The weapon display name shown in the game's weapon box for a shell-data weapon name
+/// (`data/weapon_display_names.json`).
+pub fn display_name(weapon: &str) -> Option<&'static str> {
+    static NAMES: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    let map = NAMES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../data/weapon_display_names.json")).expect("data/weapon_display_names.json")
+    });
+    map.get(weapon).map(String::as_str)
+}
 
 /// Lowercase letters the "mm" between a label's calibre and its model is misread as at some sizes
-/// ("152.4 roon2A64", "155 rnnhL62", "2D3nnro2A44", "203itnm 2A44" in the statistics).
+/// (such as "152.4 roon2A64", "155 rnnhL62", "203itnm 2A44").
 const UNIT_LOOKALIKES: &str = "mnrohit";
 
 /// A label with its unit misread (`UNIT_LOOKALIKES`, two to four of them, between a calibre with a
@@ -292,8 +300,7 @@ fn calibre_and_model(text: &str) -> Option<(u32, String)> {
 pub fn same_weapon_label(a: &str, b: &str) -> bool {
     match (calibre_and_model(a), calibre_and_model(b)) {
         (Some((ca, ma)), Some((cb, mb))) => {
-            let distance = prefix_distance(&ma, &mb) + ma.chars().count().saturating_sub(mb.chars().count());
-            ca == cb && distance <= allowed_errors(&ma).max(allowed_errors(&mb))
+            ca == cb && whole_distance(&ma, &mb) <= allowed_errors(&ma).max(allowed_errors(&mb))
         }
         _ => a.trim() == b.trim(),
     }
@@ -305,8 +312,8 @@ pub fn same_calibre(a: &str, b: &str) -> bool {
 }
 
 /// Whether the label `read` is `current` cut off: the same calibre and a model that is the start of
-/// `current`'s and shorter (the 2S33's "152.4 mm 2A64" read as "152.4 mm 2" while its loading
-/// animates, seen 7 times in one match). Such a read is not another weapon.
+/// `current`'s and shorter (for example "152.4 mm 2" while the loading label animates). Such a read
+/// is not another weapon.
 pub fn cut_off_label(read: &str, current: &str) -> bool {
     match (calibre_and_model(read), calibre_and_model(current)) {
         (Some((cr, mr)), Some((cc, mc))) => cr == cc && mr.chars().count() < mc.chars().count() && mc.starts_with(&mr),
@@ -507,30 +514,109 @@ pub fn elevation_limits(weapon: &str) -> Option<(f64, f64)> {
 }
 
 
-/// Where `weapon`'s shell leaves the gun relative to the player's arrow (`data/launch_points.json`),
-/// and the measured weapon it was taken from when not measured itself (`None`: measured).
-/// Mortars take the 60 mm mortar's, other emplaced weapons the D-30's, the rest the M109A6's.
+/// A crew seat besides the gunner's that the player's arrow may be read from.
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewSeat {
+    Loader,
+    Commander,
+    Driver,
+    BowGunner,
+}
+
+impl CrewSeat {
+    /// Whether the arrow's jump from the gunner's seat to this one has been verified on screen to
+    /// match the calibrated seat offset. Other seats' offsets are logged but not applied.
+    pub fn offset_checked(self) -> bool {
+        self == CrewSeat::Loader
+    }
+}
+
+#[derive(Deserialize)]
+struct LaunchEntry {
+    #[serde(default)]
+    weapon: String,
+    #[serde(default)]
+    mounted: Option<bool>,
+    height_m: f64,
+    ahead_m: f64,
+    #[serde(default)]
+    right_m: f64,
+    #[serde(default)]
+    arm_m: f64,
+    #[serde(default)]
+    arm_deg: f64,
+    /// Where other seats sit from the gunner's, forward along the bore and right of it (m), for
+    /// the seats that keep their place against the gun.
+    #[serde(default)]
+    seats: std::collections::HashMap<CrewSeat, (f64, f64)>,
+}
+
+#[derive(Deserialize)]
+struct LaunchTable {
+    points: Vec<LaunchEntry>,
+    like: std::collections::HashMap<String, String>,
+    default: LaunchEntry,
+}
+
+impl LaunchTable {
+    fn current() -> &'static Self {
+        static TABLE: std::sync::OnceLock<LaunchTable> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| serde_json::from_str(include_str!("../../../data/launch_points.json")).expect("data/launch_points.json"))
+    }
+
+    /// `weapon`'s own entry for a gunner on a vehicle icon (`mounted`) or on foot.
+    fn own(&self, weapon: &str, mounted: Option<bool>) -> Option<&LaunchEntry> {
+        let own = || self.points.iter().filter(|e| e.weapon == weapon);
+        mounted.and_then(|m| own().find(|e| e.mounted == Some(m))).or_else(|| own().next())
+    }
+}
+
+/// Where `weapon`'s shell leaves the gun relative to the player's arrow in the gunner's seat
+/// (`data/launch_points.json`), and the weapon it was taken from when it has no entry of its own
+/// (`None`: its own).
 pub fn launch_point(weapon: &str) -> (mtc_ballistics::LaunchPoint, Option<&'static str>) {
+    launch_point_for(weapon, None)
+}
+
+/// `launch_point` for a gunner whose arrow is on a vehicle icon (`mounted`) or on foot, as on an
+/// emplaced gun: weapons carried both ways have an entry for each.
+pub fn launch_point_for(weapon: &str, mounted: Option<bool>) -> (mtc_ballistics::LaunchPoint, Option<&'static str>) {
+    let table = LaunchTable::current();
+    let point = |e: &LaunchEntry| mtc_ballistics::LaunchPoint { height_m: e.height_m, ahead_m: e.ahead_m, right_m: e.right_m, arm_m: e.arm_m, arm_deg: e.arm_deg };
+    if let Some(e) = table.own(weapon, mounted) {
+        return (point(e), None);
+    }
+    match table.like.get(weapon) {
+        Some(from) => (point(table.own(from, mounted).expect("launch_points.json: like names a weapon with an entry")), Some(from.as_str())),
+        None => (point(&table.default), Some("default")),
+    }
+}
+
+/// Where `seat` sits from the gunner's in `weapon`'s vehicle, when it keeps its place against the
+/// gun (it turns with it, or the gun does not turn): m forward along the bore and right of it.
+pub fn seat_offset(weapon: &str, mounted: Option<bool>, seat: CrewSeat) -> Option<(f64, f64)> {
+    LaunchTable::current().own(weapon, mounted)?.seats.get(&seat).copied()
+}
+
+/// The values `data/shell_patches.json` has for shells whose data lacks them.
+fn patch(weapons: &mut BTreeMap<String, Vec<Shell>>) {
     #[derive(Deserialize)]
-    struct Measured {
+    struct Patches {
+        clusters: Vec<ClusterPatch>,
+    }
+    #[derive(Deserialize)]
+    struct ClusterPatch {
         weapon: String,
-        height_m: f64,
-        ahead_m: f64,
+        shell: String,
+        cluster: Cluster,
     }
-    #[derive(Deserialize)]
-    struct Table {
-        measured: Vec<Measured>,
-        like: std::collections::HashMap<String, String>,
-        default: String,
+    let patches: Patches = serde_json::from_str(include_str!("../../../data/shell_patches.json")).expect("data/shell_patches.json");
+    for p in patches.clusters {
+        for shell in weapons.get_mut(&p.weapon).into_iter().flatten().filter(|s| s.name == p.shell && s.cluster.is_none()) {
+            shell.cluster = Some(p.cluster.clone());
+        }
     }
-    static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| serde_json::from_str(include_str!("../../../data/launch_points.json")).expect("data/launch_points.json"));
-    let point = |name: &str| table.measured.iter().find(|m| m.weapon == name).map(|m| mtc_ballistics::LaunchPoint { height_m: m.height_m, ahead_m: m.ahead_m });
-    if let Some(p) = point(weapon) {
-        return (p, None);
-    }
-    let from = table.like.get(weapon).unwrap_or(&table.default);
-    (point(from).expect("launch_points.json: like/default names a measured weapon"), Some(from.as_str()))
 }
 
 /// The muzzle velocity in a card's value text ("684 m/s", digits possibly read as look-alikes).
@@ -540,10 +626,17 @@ pub fn velocity_in(text: &str) -> Option<u32> {
 }
 
 impl AmmoData {
-    /// Parses the data service's `shells.json`.
+    /// Parses the data service's `shells.json`, with what the data lacks filled in
+    /// (`data/shell_patches.json`). Production place data overrides any other place entries.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        let file: File = serde_json::from_str(json)?;
-        let weapons = file.data.into_values().flat_map(|g| g.data).collect();
+        const PROD_PLACE: &str = "95721658376580";
+        let mut file: File = serde_json::from_str(json)?;
+        let prod = file.data.remove(PROD_PLACE);
+        let mut weapons: BTreeMap<String, Vec<Shell>> = file.data.into_values().flat_map(|g| g.data).collect();
+        if let Some(group) = prod {
+            weapons.extend(group.data);
+        }
+        patch(&mut weapons);
         Ok(Self { weapons })
     }
 
@@ -551,32 +644,42 @@ impl AmmoData {
         self.weapons.get(weapon).map_or(&[], Vec::as_slice)
     }
 
-    /// The names a label can be compared with, each with the data's weapon it stands for: every
-    /// weapon's own name, and the screen's names for weapons the game labels unlike the data
-    /// (`SCREEN_NAMES`).
+    /// The names a label can be compared with, each with the data's weapon it stands for: the
+    /// game's display name from `data/weapon_display_names.json` when known, and the weapon's own
+    /// data name as fallback.
     fn names(&self) -> impl Iterator<Item = (&str, &str)> {
-        let own = self.weapons.keys().map(|name| (name.as_str(), name.as_str()));
-        let screen = SCREEN_NAMES.iter().filter_map(|&(shown, data)| self.weapons.get_key_value(data).map(|(name, _)| (shown, name.as_str())));
-        own.chain(screen)
+        self.weapons.keys().flat_map(|name| {
+            let dn = display_name(name).filter(|&d| d != name.as_str());
+            dn.into_iter().map(move |d| (d, name.as_str())).chain(std::iter::once((name.as_str(), name.as_str())))
+        })
+    }
+
+    /// Distance between `model` and a weapon's own data-name model, used only to break ties when
+    /// two conversions share the same on-screen display name (`152mm 2A64` and `152mm 2A64M` both
+    /// display `"152.4 mm 2A64"`): without cards, the base weapon whose data model matches wins.
+    fn data_model_distance(data_name: &str, model: &str) -> usize {
+        calibre_and_model(data_name)
+            .map(|(_, m)| whole_distance(&m, model))
+            .unwrap_or(usize::MAX)
     }
 
     /// The weapon a label on screen names.
     pub fn weapon_for_label(&self, label: &str) -> Option<&str> {
         let Some((calibre, model)) = calibre_and_model(label) else { return self.named_whole(label) };
         // Same calibre; the model closest by edit distance (the whole model, not a prefix).
-        let scored: Vec<(usize, &str)> = self
+        let mut scored: Vec<(usize, usize, &str)> = self
             .names()
             .filter_map(|(text, name)| {
                 let (c, m) = calibre_and_model(text)?;
-                let distance = prefix_distance(&m, &model) + m.chars().count().saturating_sub(model.chars().count());
-                (c == calibre).then_some((distance, name))
+                let distance = whole_distance(&m, &model);
+                (c == calibre).then_some((distance, Self::data_model_distance(name, &model), name))
             })
             .collect();
-        let best = scored.iter().map(|s| s.0).min()?;
-        let mut winners: Vec<&str> = scored.iter().filter(|s| s.0 == best).map(|s| s.1).collect();
-        winners.sort_unstable();
-        winners.dedup();
-        (best <= allowed_errors(&model) && winners.len() == 1).then(|| winners[0])
+        scored.sort_by_key(|&(d, dd, name)| (name, d, dd));
+        scored.dedup_by_key(|s| s.2);
+        let best = scored.iter().map(|s| (s.0, s.1)).min()?;
+        let winners: Vec<&str> = scored.iter().filter(|s| (s.0, s.1) == best).map(|s| s.2).collect();
+        (best.0 <= allowed_errors(&model) && winners.len() == 1).then(|| winners[0])
     }
 
     /// The weapon a label names, told apart by the cards when the label fits more than one: a
@@ -598,7 +701,8 @@ impl AmmoData {
             let shells = self.shells(w);
             cards
                 .iter()
-                .map(|card| card.trim_end_matches(['.', ' ']).trim())
+                .map(|card| card.trim_end_matches(['.', '…', ' ']).trim())
+                .filter(|card| !card.is_empty())
                 .any(|card| shells.iter().any(|s| prefix_distance(&s.name, card) <= allowed_errors(card)))
         })
     }
@@ -614,36 +718,37 @@ impl AmmoData {
         let allowed = allowed_errors(&model) + 1;
         // Per candidate: the cards that fit its shells within the read tolerance, how far they are
         // from them in all (the tolerance lets "3OF61" fit the 2A64's 3OF45 too: the closer
-        // weapon is the one), and how far the label's model is.
-        let mut scored: Vec<(usize, usize, usize, &str)> = self
+        // weapon is the one), how far the label's model is from the display/data name, and the
+        // data-name tie-breaker for conversions sharing a display name when no cards decide.
+        let mut scored: Vec<(usize, usize, usize, usize, &str)> = self
             .names()
             .filter_map(|(text, name)| {
                 let shells = self.shells(name);
                 let (c, m) = calibre_and_model(text)?;
-                let distance = prefix_distance(&m, &model) + m.chars().count().saturating_sub(model.chars().count());
+                let distance = whole_distance(&m, &model);
                 let fits: Vec<usize> = cards
                     .iter()
-                    .map(|card| card.trim_end_matches(['.', ' ']).trim())
+                    .map(|card| card.trim_end_matches(['.', '…', ' ']).trim())
+                    .filter(|card| !card.is_empty())
                     .filter_map(|card| shells.iter().map(|s| prefix_distance(&s.name, card)).min().filter(|&d| d <= allowed_errors(card)))
                     .collect();
-                (c == calibre).then_some((fits.len(), fits.iter().sum(), distance, name))
+                (c == calibre).then_some((fits.len(), fits.iter().sum(), distance, Self::data_model_distance(name, &model), name))
             })
             .collect();
-        scored.sort_by_key(|&(hits, near, distance, name)| (name, distance, std::cmp::Reverse(hits), near));
-        scored.dedup_by_key(|s| s.3);
-        // Cards that fit another weapon of the calibre and none of a candidate's shells say it is not
-        // that weapon: a label misread short fits one by its model's prefix alone ("155 mm L" for
-        // "155 mm M284" took the L62 over the M284's own M107 and M110 cards at 100 %, 1366x768).
-        // Cards that fit no weapon (shells the data lacks) leave the label to decide.
+        scored.sort_by_key(|&(hits, near, distance, data_dist, name)| (name, distance, data_dist, std::cmp::Reverse(hits), near));
+        scored.dedup_by_key(|s| s.4);
+        // Cards that fit another weapon of the calibre and none of a candidate's shells rule it out:
+        // a short misread label can match a wrong model by prefix while the cards name the actual
+        // weapon's shells. Cards that fit no weapon leave the label to decide.
         let cards_fit = scored.iter().any(|s| s.0 > 0);
-        scored.retain(|&(hits, _, distance, _)| distance <= allowed && (hits > 0 || !cards_fit));
-        scored.sort_by_key(|&(hits, near, distance, _)| (std::cmp::Reverse(hits), near, distance));
-        let key = |s: &(usize, usize, usize, &str)| (s.0, s.1, s.2);
+        scored.retain(|&(hits, _, distance, _, _)| distance <= allowed && (hits > 0 || !cards_fit));
+        scored.sort_by_key(|&(hits, near, distance, data_dist, _)| (std::cmp::Reverse(hits), near, distance, data_dist));
+        let key = |s: &(usize, usize, usize, usize, &str)| (s.0, s.1, s.2, s.3);
         match scored.as_slice() {
             [] => None,
-            [only] => Some(only.3),
-            [best, next, ..] if key(best) != key(next) => Some(best.3),
-            [best, ..] => self.single_by_card_count(scored.iter().take_while(|s| key(s) == key(best)).map(|s| s.3), shown),
+            [only] => Some(only.4),
+            [best, next, ..] if key(best) != key(next) => Some(best.4),
+            [best, ..] => self.single_by_card_count(scored.iter().take_while(|s| key(s) == key(best)).map(|s| s.4), shown),
         }
     }
 
@@ -652,7 +757,7 @@ impl AmmoData {
     /// weapon (`3OF45` and `3OF61`), so the total edit distance decides, every card counting, and
     /// only a single closest weapon is named.
     fn weapon_of_calibre_by_cards(&self, calibre: u32, cards: &[&str], shown: usize) -> Option<&str> {
-        let cards: Vec<&str> = cards.iter().map(|c| c.trim_end_matches(['.', ' ']).trim()).filter(|c| !c.is_empty()).collect();
+        let cards: Vec<&str> = cards.iter().map(|c| c.trim_end_matches(['.', '…', ' ']).trim()).filter(|c| !c.is_empty()).collect();
         if cards.is_empty() {
             return None;
         }
@@ -699,7 +804,7 @@ impl AmmoData {
             .names()
             .filter_map(|(text, name)| {
                 let (_, m) = calibre_and_model(text)?;
-                let distance = prefix_distance(&m, &model) + m.chars().count().saturating_sub(model.chars().count());
+                let distance = whole_distance(&m, &model);
                 (distance <= allowed_errors(&model)).then_some((distance, name))
             })
             .collect();
@@ -737,22 +842,26 @@ impl AmmoData {
         fitting.next().is_none().then_some(first)
     }
 
-    /// The weapon a label without a calibre names: one of the weapons the data names without a
-    /// calibre in millimetres (the game shows such a name as it is: "Rocketetet" for the RSZO's
-    /// rockets), compared whole within the read tolerance, when one is closest. Guided missiles
-    /// are left out: no ballistic solution fits them.
+    /// The weapon a label without a calibre names: one of the weapons whose display or data name
+    /// carries no calibre in millimetres (such as `"M8 Rocket Launcher"` for `M8 Rocket` or
+    /// `"Rocketetet"`), compared whole within the read tolerance, when one is closest. Guided
+    /// missiles are left out: no ballistic solution fits them.
     fn named_whole(&self, label: &str) -> Option<&str> {
         let read = label.trim();
         let length = |t: &str| t.chars().filter(|c| *c != ' ').count();
         if length(read) < 4 {
             return None;
         }
-        let scored: Vec<(usize, &str)> = self
-            .weapons
-            .iter()
-            .filter(|(name, shells)| calibre_and_model(name).is_none() && !shells.iter().all(|s| s.kind.contains("MISSILE")))
-            .map(|(name, _)| (prefix_distance(name, read) + length(name).saturating_sub(length(read)), name.as_str()))
+        let mut scored: Vec<(usize, &str)> = self
+            .names()
+            .filter(|&(text, name)| {
+                let shells = self.shells(name);
+                calibre_and_model(text).is_none() && (shells.is_empty() || !shells.iter().all(|s| s.kind.contains("MISSILE")))
+            })
+            .map(|(text, name)| (whole_distance(text, read), name))
             .collect();
+        scored.sort_by_key(|&(d, name)| (name, d));
+        scored.dedup_by_key(|s| s.1);
         let best = scored.iter().map(|s| s.0).min()?;
         let winners: Vec<&str> = scored.iter().filter(|s| s.0 == best).map(|s| s.1).collect();
         (best <= allowed_errors(read) && winners.len() == 1).then(|| winners[0])
@@ -767,7 +876,7 @@ impl AmmoData {
         let mut out: Vec<&str> = self
             .names()
             .filter(|(text, _)| {
-                calibre_and_model(text).is_some_and(|(c, m)| c == calibre && prefix_distance(&m, &model) + m.chars().count().saturating_sub(model.chars().count()) <= allowed)
+                calibre_and_model(text).is_some_and(|(c, m)| c == calibre && whole_distance(&m, &model) <= allowed)
             })
             .map(|(_, name)| name)
             .collect();
@@ -840,15 +949,26 @@ impl AmmoData {
         out
     }
 
-    /// The weapon labels the screen shows for the data's weapons, as far as their names give them:
-    /// "<calibre> mm <model>", the calibre as the name writes it ("155 mm M284" for `155mm M284`,
-    /// "165 mm L9A1" for `L9A1 165mm`, "7.62 mm MG3"); calibre 152 also as 152.4 (the screen's
-    /// "152.4 mm 2A64" for `152mm 2A64`). Names without a calibre in
-    /// millimetres (`M8 Rocket`, `7.5 cm PaK 40 L/46`) give none. What the gunner's weapon box is
-    /// compared with whole (`mtc_vision::loading::read_weapon_label_among`).
+    /// The weapon labels the screen shows for the data's weapons: from the game's display-name
+    /// table (`data/weapon_display_names.json`) when known, falling back to `"<calibre> mm <model>"`
+    /// for weapons not yet listed there. Guided-missile-only weapons without a millimetre calibre
+    /// are excluded. What the gunner's weapon box is compared with whole.
     pub fn label_texts(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for name in self.weapons.keys() {
+        let mut push = |label: String| {
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        };
+        for (name, shells) in &self.weapons {
+            let missiles_only = !shells.is_empty() && shells.iter().all(|s| s.kind.contains("MISSILE"));
+            if let Some(shown) = display_name(name) {
+                if missiles_only && calibre_and_model(shown).is_none() {
+                    continue;
+                }
+                push(shown.to_owned());
+                continue;
+            }
             let tokens: Vec<&str> = name.split_whitespace().collect();
             let is_calibre = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.') && t.starts_with(|c: char| c.is_ascii_digit());
             // "155mm" as one token, or "88 mm" as two.
@@ -858,10 +978,8 @@ impl AmmoData {
                 _ => None,
             });
             let Some((calibre, from, to)) = found else {
-                // Shown as the data writes it: the artillery among them, not guided missiles.
-                let missiles = self.weapons[name].iter().all(|s| s.kind.contains("MISSILE"));
-                if calibre_and_model(name).is_none() && is_artillery_weapon(name) && !missiles && !out.contains(name) {
-                    out.push(name.clone());
+                if calibre_and_model(name).is_none() && is_artillery_weapon(name) && !missiles_only {
+                    push(name.clone());
                 }
                 continue;
             };
@@ -869,19 +987,7 @@ impl AmmoData {
             if model.is_empty() {
                 continue;
             }
-            let model = model.join(" ");
-            let calibres: &[&str] = if calibre == "152" { &["152", "152.4"] } else { &[calibre] };
-            for c in calibres {
-                let label = format!("{c} mm {model}");
-                if !out.contains(&label) {
-                    out.push(label);
-                }
-            }
-        }
-        for &(shown, data) in SCREEN_NAMES {
-            if self.weapons.contains_key(data) && !out.iter().any(|l| l == shown) {
-                out.push(shown.to_owned());
-            }
+            push(format!("{calibre} mm {}", model.join(" ")));
         }
         out
     }
@@ -922,7 +1028,7 @@ impl AmmoData {
         // shortened is the text. The HE M107 and its fuzed kin fly as far only at Low (lifetimes
         // 45 s against 30 and 20 at Medium and High in the wiki data).
         if !cut && tied.len() > 1 {
-            let whole: Vec<(usize, &Shell)> = tied.iter().map(|s| (whole_distance(&shown_name(s), prefix), *s)).collect();
+            let whole: Vec<(usize, &Shell)> = tied.iter().map(|s| (whole_distance(&s.name, prefix).min(whole_distance(&shown_name(s), prefix)), *s)).collect();
             if let Some(b) = whole.iter().map(|s| s.0).min().filter(|&b| b <= allowed_errors(prefix)) {
                 return whole.into_iter().filter(|s| s.0 == b).map(|s| s.1).collect();
             }
@@ -943,6 +1049,17 @@ impl AmmoData {
         family.sort_by_key(|s| s.charge().map(|c| c as u8));
         family
     }
+}
+
+/// Of shells that fly alike, the one that stands for them when nothing says which it is: not one
+/// that spreads bomblets (its footprint would claim what was never read), then the one with the
+/// smaller blast (one without blast data after those with it), then the shortest name (fuze
+/// variants such as HE, VT and PF).
+pub fn stand_in<'a>(shells: impl IntoIterator<Item = &'a Shell>) -> Option<&'a Shell> {
+    let reach = |s: &Shell| s.explosive.as_ref().map_or(f64::INFINITY, |e| e.radius);
+    shells.into_iter().min_by(|a, b| {
+        (a.cluster.is_some(), reach(a)).partial_cmp(&(b.cluster.is_some(), reach(b))).unwrap_or(std::cmp::Ordering::Equal).then(a.name.len().cmp(&b.name.len()))
+    })
 }
 
 /// Whether the shells fly alike (same velocity, gravity, drag and lifetime).
@@ -981,19 +1098,69 @@ mod tests {
         assert_eq!(shell.base_name(), "3VO28");
     }
 
-    /// Measured guns keep their own launch point; a converted 2S19 and a mortar not measured take the
-    /// measured one named; anything else the M109A6's.
+    /// What the data lacks is filled in (`data/shell_patches.json`); what it has is kept.
     #[test]
-    fn launch_points_come_from_the_measured_guns() {
-        let (d30, from) = launch_point("122mm D-30");
-        assert_eq!((d30.height_m, d30.ahead_m, from), (1.3, 22.8, None));
-        assert_eq!(launch_point("152mm 2A64"), (launch_point("152mm 2A64M").0, Some("152mm 2A64M")));
-        assert_eq!(launch_point("120mm M120").1, Some("60mm M2"));
-        assert_eq!(launch_point("227mm M269"), (launch_point("155mm M284").0, Some("155mm M284")));
-        // Every weapon on the artillery list resolves.
-        for w in ["105mm M2A1", "203mm 2A44", "155mm L62", "M8 Rocket", "F-82 Automatic Mortar"] {
-            assert!(launch_point(w).0.ahead_m > 0.0, "{w}");
+    fn missing_cluster_values_are_filled_in() {
+        let data = |cluster: &str| {
+            let shell = format!(r#"{{"name":"Incendiary","velocity":180,"type":"INCENDIARY","ballistics":{{"gravity":9.81,"lifetime":30}}{cluster}}}"#);
+            AmmoData::from_json(&format!(r#"{{"data":{{"game":{{"data":{{"220mm TOS-1A":[{shell}]}}}}}}}}"#)).expect("data")
+        };
+        let patched = data("");
+        let c = patched.shells("220mm TOS-1A")[0].cluster.as_ref().expect("patched");
+        assert_eq!((c.submunitions, c.deploy_factor, c.dispersion), (35.0, 0.7, 25.0));
+        assert_eq!(patched.shells("220mm TOS-1A")[0].projectile().split(), Some((0.7, 25.0)));
+        let own = data(r#","cluster":{"submunitions":50,"deployFactor":0.6,"dispersion":10}"#);
+        assert_eq!(own.shells("220mm TOS-1A")[0].cluster.as_ref().map(|c| c.submunitions), Some(50.0));
+    }
+
+    /// The TOS-1A's three rockets fly alike: unread, they stand as the plain high-explosive one,
+    /// never as the incendiary whose bomblets spread; fuze variants as the shortest name.
+    #[test]
+    fn a_shell_standing_for_several_spreads_nothing_and_claims_least() {
+        let shell = |name: &str, radius: f64, cluster: bool| Shell { name: name.into(), velocity: 180.0, kind: "ROCKET".into(), ballistics: Ballistics { gravity: 9.81, lifetime: 30.0, drag: 1e-4 }, explosive: Some(Explosive { mass: 1.0, radius, kill_radius: 1.0 }), cluster: cluster.then(|| Cluster { submunitions: 35.0, deploy_factor: 0.7, dispersion: 25.0 }), dispersion: Some(0.1) };
+        let shells = [shell("Thermobaric", 139.6, false), shell("Incendiary", 28.3, true), shell("Blast fragmentation", 66.8, false)];
+        assert_eq!(stand_in(&shells).map(|s| s.name.as_str()), Some("Blast fragmentation"));
+        let fuzes = [shell("M107 VT", 50.0, false), shell("M107", 50.0, false)];
+        assert_eq!(stand_in(&fuzes).map(|s| s.name.as_str()), Some("M107"));
+        assert_eq!(stand_in(&shells[1..2]).map(|s| s.name.as_str()), Some("Incendiary"));
+        // Smoke without blast data does not stand for the high explosive.
+        let smoke = Shell { explosive: None, ..shell("M110", 0.0, false) };
+        assert_eq!(stand_in([&smoke, &shell("M107 HE", 50.0, false)]).map(|s| s.name.as_str()), Some("M107 HE"));
+    }
+
+    /// A gun takes its own entry, by whether it is on a vehicle where it is carried both ways; one
+    /// without takes a related gun's, or the default.
+    #[test]
+    fn launch_points_come_from_the_table() {
+        let (emplaced, from) = launch_point_for("122mm D-30", Some(false));
+        assert_eq!((emplaced.height_m, emplaced.arm_m, from), (1.4, 8.76, None));
+        let (carried, _) = launch_point_for("122mm D-30", Some(true));
+        assert_eq!((carried.height_m, carried.arm_m), (2.02, 5.47));
+        assert_eq!(launch_point("122mm D-30").0, emplaced);
+        assert_eq!(launch_point("60 mm Soltam Mortar").1, Some("60mm M2"));
+        assert_eq!(launch_point("M8 Rocket"), (mtc_ballistics::LaunchPoint::fixed(2.5, 13.5), Some("default")));
+        // The mortar whose model misses more keeps the constant it had.
+        assert_eq!(launch_point("F-82 Automatic Mortar"), (mtc_ballistics::LaunchPoint::fixed(0.0, 4.5), None));
+        for w in &WeaponTable::current().weapons {
+            let (point, _) = launch_point(&w.name);
+            assert!(point.height_m > -1.0 && point.height_m < 4.0 && point.ahead_m > -8.0 && point.ahead_m < 24.0, "{} {point:?}", w.name);
         }
+    }
+
+    #[test]
+    fn seats_that_keep_their_place_against_the_gun_move_the_arrow() {
+        assert_eq!(seat_offset("155mm M185", Some(true), CrewSeat::Loader), Some((0.1, 1.4)));
+        // The Centurion's and the Churchill's loaders sit on opposite sides: left alone.
+        assert_eq!(seat_offset("L9A1 165mm", Some(true), CrewSeat::Loader), None);
+        assert_eq!(seat_offset("122mm D-30", Some(false), CrewSeat::Loader), Some((0.0, 2.2)));
+        assert_eq!(seat_offset("203mm 2A44", Some(true), CrewSeat::Loader), None);
+        assert_eq!(seat_offset("152mm 2A64", Some(true), CrewSeat::Loader), Some((-0.7, 0.1)));
+        assert!(CrewSeat::Loader.offset_checked());
+        assert!([CrewSeat::Commander, CrewSeat::Driver, CrewSeat::BowGunner].into_iter().all(|s| !s.offset_checked()));
+        let gunner = launch_point("155mm M185").0;
+        let loader = gunner.from_seat(0.1, 1.4);
+        assert_eq!((loader.ahead_m, loader.right_m), (gunner.ahead_m - 0.1, gunner.right_m - 1.4));
+        assert_eq!(loader.muzzle(0.0).1, gunner.muzzle(0.0).1);
     }
 
     #[test]
@@ -1043,8 +1210,9 @@ mod tests {
         assert!(labels.iter().any(|l| l == "Rocketetet") && !labels.iter().any(|l| l == "FB-10A"));
     }
 
-    /// A weapon the game labels unlike the data (the RBT-5's torpedo, "420 mm Rocket Launcher") is
-    /// found by the screen's label, as read on players' screens.
+    /// Weapons whose on-screen display name differs from the shell data's name (`TT-250 Tank
+    /// Torpedo` → `"420mm Rocket Launcher"`, `M8 Rocket` → `"M8 Rocket Launcher"`) are matched via
+    /// the compiled display-name table.
     #[test]
     fn screen_names_unlike_the_data_name_their_weapon() {
         let path = "../../reference/wiki/production-1.0.0/20261117/shells.json";
@@ -1053,13 +1221,19 @@ mod tests {
             return;
         };
         let data = AmmoData::from_json(&json).expect("shells");
-        for label in ["420 mm Rocket Launcher", "420mm Rockot Launcher", "420mm Pocket Launcher", "420mm Pockef Launcher"] {
+        for label in ["420mm Rocket Launcher", "420 mm Rocket Launcher", "420mm Rockot Launcher", "420mm Pocket Launcher", "420mm Pockef Launcher"] {
             assert_eq!(data.weapon_for_label(label), Some("TT-250 Tank Torpedo"), "{label}");
             assert_eq!(data.weapon_for_label_and_cards(label, &[]), Some("TT-250 Tank Torpedo"), "{label}");
             assert_eq!(data.label_weapons(label), ["TT-250 Tank Torpedo"], "{label}");
         }
-        assert!(data.label_texts().iter().any(|l| l == "420 mm Rocket Launcher"));
+        assert!(data.label_texts().iter().any(|l| l == "420mm Rocket Launcher"));
         assert_eq!(data.weapon_for_label("420 mm M269"), None, "another 420 mm model");
+        for label in ["M8 Rocket Launcher", "M8 Rockot Launcher"] {
+            assert_eq!(data.weapon_for_label(label), Some("M8 Rocket"), "{label}");
+            assert_eq!(data.weapon_for_label_and_cards(label, &[]), Some("M8 Rocket"), "{label}");
+            assert_eq!(data.label_weapons(label), ["M8 Rocket"], "{label}");
+        }
+        assert!(data.label_texts().iter().any(|l| l == "M8 Rocket Launcher"));
     }
 
     #[test]
@@ -1076,14 +1250,29 @@ mod tests {
     fn labels_the_screen_shows_for_data_names() {
         let d = AmmoData::from_json(
             r#"{"data":{"game":{"data":{
-                "L9A1 165mm":[], "155mm M284":[], "152mm 2A64":[], "88 mm PaK 43/2 L/71":[],
-                "7.62mm MG3":[], "M8 Rocket":[], "7.5 cm PaK 40 L/46":[]
+                "L9A1 165mm":[], "155mm M284":[], "152mm 2A64":[], "152mm 2A33":[],
+                "88 mm PaK 43/2 L/71":[], "7.62mm MG3":[], "M8 Rocket":[], "7.5 cm PaK 40 L/46":[]
             }}}}"#,
         )
         .expect("json");
         let mut labels = d.label_texts();
         labels.sort();
-        assert_eq!(labels, ["152 mm 2A64", "152.4 mm 2A64", "155 mm M284", "165 mm L9A1", "7.62 mm MG3", "88 mm PaK 43/2 L/71"]);
+        assert_eq!(
+            labels,
+            [
+                "152 mm 2A33",
+                "152.4 mm 2A64",
+                "155 mm M284",
+                "165 mm L9A1",
+                "7.5 cm PaK40 L/46",
+                "7.62 mm MG3",
+                "8.8 cm KwK43/2 L/71",
+                "M8 Rocket Launcher",
+            ]
+        );
+        assert!(!labels.iter().any(|l| l == "152.4 mm 2A33"), "no bogus 152.4 mm 2A33");
+        assert_eq!(d.weapon_for_label("M8 Rocket Launcher"), Some("M8 Rocket"));
+        assert_eq!(d.weapon_for_label("152 mm 2A33"), Some("152mm 2A33"));
     }
 
     #[test]
@@ -1147,8 +1336,9 @@ mod tests {
         for label in ["9M120", ".50 Cal M2", "xk .", "60 mm M2 X", "152.4 mm...", "M8 Rockot Launcher", "Orn0ane Mcirtar"] {
             assert_ne!(w(label), Some("155mm M185"), "{label}");
         }
-        assert_eq!(w(".50 Cal M2"), None, "M2 is two weapons'");
-        assert_eq!(w("9M120"), None, "not the 120 mm mortar");
+        assert_eq!(w(".50 Cal M2"), Some("12.7mm M2"), "display name of 12.7mm M2");
+        assert_eq!(w("99 mm M2"), None, "M2 is two weapons'");
+        assert_ne!(w("9M120"), Some("120mm M120"), "not the 120 mm mortar");
         assert_eq!(w("xk ."), None);
     }
 

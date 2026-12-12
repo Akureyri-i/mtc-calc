@@ -9,8 +9,7 @@ or was built with the works below, each under its own terms.
 
 The ballistics model (`crates/mtc-ballistics`), the map configuration (`data/maps.json`) and the
 reference results the ballistics are tested against (`fixtures/ballistics`) are derived from this
-project. Its map service also provides the map pictures and heightmaps the calculator downloads and the
-release program carries.
+project. Its map service also provides the map pictures and heightmaps the calculator downloads.
 
 ```
 MIT License
@@ -41,8 +40,9 @@ SOFTWARE.
 The calculator draws its interface with Montserrat and reads the game's text with templates
 rendered from Montserrat and Titillium Web (`crates/mtc-vision/assets`). It uses the copies that
 come with Roblox; the release program also carries an unmodified copy of each (Montserrat Regular,
-Medium and Bold, Titillium Web Regular and Bold, in `assets/fonts`) for computers where Roblox's
-cannot be found.
+Medium and Bold, Titillium Web Regular, SemiBold and Bold, in `assets/fonts`) for computers where
+Roblox's cannot be found, and embeds Titillium Web SemiBold to render marker label templates at any
+display configuration.
 
 - **Montserrat**: Copyright 2011 The Montserrat Project Authors
   (<https://github.com/JulietaUla/Montserrat>). SIL Open Font License, Version 1.1.

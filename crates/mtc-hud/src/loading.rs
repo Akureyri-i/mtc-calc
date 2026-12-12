@@ -11,13 +11,16 @@
 
 use std::path::PathBuf;
 
-use mtc_ammo::{AmmoData, ChargeLevel, Shell, same_ballistics};
+use mtc_ammo::{AmmoData, ChargeLevel, Shell, same_ballistics, stand_in};
 use mtc_overlay::{MenuItem, MenuPick, PanelMenu};
 use mtc_vision::FrameView;
+use mtc_vision::layout::Screen;
 use mtc_vision::bar::{BarLayout, BarReader};
-use crate::card_fit::CardHealth;
-use mtc_vision::loading::{CardCharge, CardText, Charge, CountdownBox, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_progress_in, countdown_shown_in, find_countdown, gunner_bar_bags, gunner_bar_highlight, gunner_bar_key_card, gunner_bar_keyed_bags, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_label_among};
+use mtc_vision::loading::{CardCharge, Charge, CountdownBox, CountdownKey, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_key, countdown_progress_in, countdown_shown_in, gunner_bar_bags, gunner_bar_highlight, gunner_bar_key_card, gunner_bar_keyed_bags, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_box_among_on_screen, read_weapon_label_among_on_screen};
 
+/// Readout label jitter (reference px) tolerated when matching the collapsed bar on V1 to the
+/// open bar last seen on V3 (another vehicle's bar shifts the label by half a cell pitch, 55 px).
+const OPEN_BAR_LABEL_SLACK: i32 = 4;
 /// The loader layout counts as on screen this long after it was last seen (ms): three reads.
 const LOADER_SEEN_MS: u64 = 600;
 use mtc_vision::loading_state::{Loaded, LoadingEvent, LoadingFrame, LoadingTracker, SlotCharge};
@@ -28,11 +31,6 @@ const READ_INTERVAL_MS: u64 = 200;
 /// The gunner's bar or menu seen within this counts as the gunner still in the seat (five reads:
 /// a game notice or the menu covers the bar for a moment).
 const GUNNER_SEEN_MS: u64 = 1_000;
-/// Off the reference configuration the countdown bar is read where it was found on screen
-/// (`find_countdown`) once this many finds agree within `COUNTDOWN_AGREE_PX` (at 100 % scaling
-/// and 1920x1080, the same box on 44 of 46 countdown frames, the rest within 3 px).
-const COUNTDOWN_AGREE: usize = 3;
-const COUNTDOWN_AGREE_PX: i32 = 3;
 /// A press of F (the fire key) is matched to a shot the screen shows within this long (ms): the
 /// slot can read lit for 0.8–1.4 s after the shot (Centurion AVRE; 0.65 s now and then on the
 /// 2S33).
@@ -130,14 +128,6 @@ fn charge_word(c: ChargeLevel) -> &'static str {
 const RAN_OUT_MARGIN_MS: u64 = 500;
 /// A new loaded slot or charge on the gunner's bar is taken after this many reads in a row.
 const BAR_SWITCH_READS: u32 = 2;
-/// The cards' value text at the reference (px, `UiLayout::ui_text_px`): the count under the slots
-/// scales about as it does. Its size steps with the game's font sizes, so elsewhere it is found on
-/// the first reads: these multiples of that estimate are all tried, and the one whose reads score
-/// most (summed over their digits: a size that loses a digit scores less) is kept after this many
-/// reads that read something.
-const COUNT_REFERENCE_PX: f64 = 15.45;
-const COUNT_FIT_MULTIPLES: [f32; 7] = [0.88, 0.92, 0.96, 1.0, 1.04, 1.08, 1.12];
-const COUNT_FIT_READS: u32 = 12;
 /// The count is right-aligned: a reading whose units digit sits this share of a digit's spacing
 /// or more off the settled one's lost a digit (10 read as 1, its 0 missed). Read so this many
 /// times in a row it is taken as the count instead (the settled one was the misread), with no
@@ -194,6 +184,8 @@ struct CardRead {
     charge: SlotCharge,
     /// The name matched a shell the weapon has (not read glyph by glyph).
     matched: bool,
+    /// The shell type of the card's icon (`None` when unread or unneeded).
+    icon_kind: Option<&'static str>,
 }
 
 /// The shell being loaded or loaded last, resolved in the ammunition data.
@@ -201,7 +193,8 @@ struct CardRead {
 pub struct ShellPick {
     pub weapon: String,
     pub slot: usize,
-    /// Of shells that fly alike (fuze variants), the shortest name.
+    /// Representative shell standing for shells that fly alike (`mtc_ammo::stand_in`); when
+    /// `ambiguous_kind` is set, every variant in `candidates` shares this shell's trajectory.
     pub shell: Shell,
     /// The same shell at each of its charges, Low to High (just `shell` without charges).
     pub family: Vec<Shell>,
@@ -212,6 +205,12 @@ pub struct ShellPick {
     pub charge_known: bool,
     /// The charge was picked by hand for this shot.
     pub charge_by_hand: bool,
+    /// Several shells with the same trajectory but different types (such as time-fuze and
+    /// proximity-fuze variants) still fit: the trajectory is known, the exact type is not.
+    pub ambiguous_kind: bool,
+    /// Base names of the fitting variants when `ambiguous_kind` is set (empty when one shell type
+    /// is decided).
+    pub candidates: Vec<String>,
     /// Where the shell came from: "card" (its loading card), "data" (the only shell flying so at
     /// the charge), "bar" (the ammo bar's icon), "hand" (picked in the shell list); `None` when
     /// the read it was taken from did not say.
@@ -223,6 +222,74 @@ impl ShellPick {
     pub fn loaded_charge(&self) -> Option<ChargeLevel> {
         self.shell.charge().filter(|_| self.charge_known)
     }
+
+    /// Shell label for the HUD and menus: the shell's base name when one type is decided, or a
+    /// compact list of fitting variants when fuze/type remains ambiguous.
+    pub fn display_name(&self) -> String {
+        if !self.ambiguous_kind || self.candidates.len() < 2 {
+            self.shell.base_name()
+        } else {
+            format_ambiguous_names(&self.candidates)
+        }
+    }
+
+    /// Full shell name for logs and shot records (with charge when known), never claiming a single
+    /// fuze variant when `ambiguous_kind` is set.
+    pub fn log_name(&self) -> String {
+        if !self.ambiguous_kind || self.candidates.len() < 2 {
+            if self.charge_known { self.shell.name.clone() } else { self.shell.base_name() }
+        } else {
+            let base = self.display_name();
+            match self.loaded_charge() {
+                Some(c) => format!("{base} ({})", charge_word(c)),
+                None => base,
+            }
+        }
+    }
+
+    /// The shell's type when decided (`None` while several shell types still fit).
+    pub fn known_kind(&self) -> Option<&str> {
+        (!self.ambiguous_kind).then_some(self.shell.kind.as_str())
+    }
+}
+
+/// Joins variant names compactly: shares a common leading word prefix when every variant extends
+/// it (`["M107 VT", "M107 PF"]` -> `"M107 VT/PF"`), else `"A / B"`.
+fn format_ambiguous_names(names: &[String]) -> String {
+    let words: Vec<Vec<&str>> = names.iter().map(|n| n.split_whitespace().collect()).collect();
+    let min_len = words.iter().map(Vec::len).min().unwrap_or(0);
+    let mut prefix = 0;
+    while prefix + 1 < min_len {
+        let w = words[0][prefix];
+        if words.iter().all(|v| v[prefix] == w) {
+            prefix += 1;
+        } else {
+            break;
+        }
+    }
+    if prefix > 0 {
+        let head = words[0][..prefix].join(" ");
+        let tails: Vec<String> = words.iter().map(|v| v[prefix..].join(" ")).collect();
+        format!("{head} {}", tails.join("/"))
+    } else {
+        names.join(" / ")
+    }
+}
+
+/// Distinct base names of `candidates` when they span more than one shell type; empty otherwise.
+fn ambiguous_variants(candidates: &[&Shell]) -> Vec<String> {
+    let Some(first) = candidates.first() else { return Vec::new() };
+    if candidates.iter().all(|s| s.kind == first.kind) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for s in candidates {
+        let base = s.base_name();
+        if !names.contains(&base) {
+            names.push(base);
+        }
+    }
+    names
 }
 
 pub struct LoadingPipeline {
@@ -235,10 +302,12 @@ pub struct LoadingPipeline {
     reader: TextReader,
     /// Another display configuration than the reference is on screen (`set_reader`).
     elsewhere: bool,
-    /// There, the countdown bar as found on screen and taken (`countdown_bar`), and the finds
-    /// before it was.
-    countdown_box: Option<CountdownBox>,
-    countdown_finds: Vec<CountdownBox>,
+    /// The countdown bar for the configuration on screen (`UiLayout::countdown_box`), whether it has
+    /// been seen there yet, and whether the bar showing is ammo moved between racks rather than a
+    /// loading (its X key hides as it finishes, so it is kept until the bar is gone).
+    countdown_box: CountdownBox,
+    countdown_seen: bool,
+    moving_ammo: bool,
     tracker: LoadingTracker,
     ammo: Option<AmmoData>,
     /// The labels the data's weapons show (`AmmoData::label_texts`): what the gunner's weapon box
@@ -269,6 +338,7 @@ pub struct LoadingPipeline {
     menu_on_leave: Option<(Menu, u64)>,
     menu_restored: bool,
     last_text: Option<u64>,
+    last_icon: Option<u64>,
     reported_charges: Vec<SlotCharge>,
     /// The weapon label as last read: with the cards it decides the weapon.
     weapon_label: Option<String>,
@@ -340,9 +410,6 @@ pub struct LoadingPipeline {
     /// another value read once (slot, value, when), and the rounds so told not yet taken (between
     /// these reads, or at their F press).
     counts: CountReader,
-    /// Elsewhere than the reference, the template sizes being tried (`COUNT_FIT_MULTIPLES`): each
-    /// with its score so far, and the reads that read something.
-    count_fit: Option<(Vec<(CountReader, f32)>, u32)>,
     /// The count as settled: slot, value, the last read that showed it (ms) and where its units
     /// digit sits (px in the count's area).
     count: Option<(usize, u32, u64, f32)>,
@@ -351,6 +418,9 @@ pub struct LoadingPipeline {
     /// The bar the count was read on: another (another vehicle, its label not read again yet)
     /// starts the count over.
     count_bar: Option<BarLayout>,
+    /// The gunner's bar the weapon in use was first seen with: another bar is another weapon's
+    /// (another vehicle or weapon while a notice covers the label), so the weapon goes.
+    weapon_bar: Option<BarLayout>,
     /// When another slot lit while a pod's slot was counted (`EMPTY_WATCH_MS`).
     count_left: Option<u64>,
     /// Another reading: slot, value, its first read (ms), its units digit, and how many reads in a
@@ -361,16 +431,9 @@ pub struct LoadingPipeline {
     shot_keyed: bool,
     /// The latest time the last shot recorded may have been fired (ms).
     last_shot_ms: Option<u64>,
-    /// The last card read against a known weapon's shells, not yet taken (`card_fit`). Only of a
-    /// menu up for `SETTLED_MENU_MS` with no countdown (one fading in or out reads faint).
-    text_health: Option<CardHealth>,
-    /// Readers at other multiples of the cards' table size, to read cards left unread with too
-    /// (`card_fit`).
-    others: Vec<(f32, TextReader)>,
-    /// Cards not read against the weapon's shells are read again each interval (while the cards'
-    /// text size is being decided), the last time then.
-    retry_unread: bool,
-    last_retry: Option<u64>,
+    /// The last card read against a known weapon's shells: (cards shown, cards read), not yet taken
+    /// for health telemetry. Only of a menu up for `SETTLED_MENU_MS` with no countdown.
+    text_health: Option<(usize, usize)>,
     /// When the menu on screen was first read (ms).
     menu_since: Option<u64>,
     /// Where the current shell came from: "card" (its card's name), "data" (the only shell flying
@@ -604,17 +667,18 @@ impl LoadingPipeline {
         Self {
             bar: BarReader::new(),
             counts: CountReader::new(),
-            count_fit: None,
             count: None,
             recent_fire_keys: std::collections::VecDeque::new(),
             count_bar: None,
+            weapon_bar: None,
             count_left: None,
             count_new: None,
             rounds: std::collections::VecDeque::new(),
             reader: TextReader::new(),
             elsewhere: false,
-            countdown_box: None,
-            countdown_finds: Vec::new(),
+            countdown_box: COUNTDOWN_BOX,
+            countdown_seen: false,
+            moving_ammo: false,
             tracker: LoadingTracker::default(),
             labels: ammo.as_ref().map(AmmoData::label_texts).unwrap_or_default(),
             ammo,
@@ -633,6 +697,7 @@ impl LoadingPipeline {
             menu_on_leave: None,
             menu_restored: false,
             last_text: None,
+            last_icon: None,
             reported_charges: Vec::new(),
             weapon_label: None,
             vehicle_label: None,
@@ -662,9 +727,6 @@ impl LoadingPipeline {
             shot_keyed: false,
             last_shot_ms: None,
             text_health: None,
-            others: Vec::new(),
-            retry_unread: false,
-            last_retry: None,
             menu_since: None,
             shell_source: None,
             reload_low: None,
@@ -688,59 +750,19 @@ impl LoadingPipeline {
         }
     }
 
-    /// The text reader for the display configuration on screen (`ui_text::UiText`): the 150 %
-    /// asset at the reference, templates drawn for the configuration elsewhere.
-    /// `elsewhere`: the configuration is not the reference, where the countdown bar is looked for
-    /// on screen again (it does not follow the bottom group's rule, `find_countdown`).
+    /// The text reader for the display configuration on screen (`ui_text::UiText`).
     pub fn set_reader(&mut self, reader: TextReader, layout: mtc_vision::layout::UiLayout) {
         let elsewhere = !layout.is_reference();
+        self.bar = BarReader::with_text(&reader);
+        self.counts = CountReader::for_layout(&layout, reader.factor());
         self.reader = reader;
         self.elsewhere = elsewhere;
-        // The count under the slots: its text scaled as the cards' values are, in the reference
-        // geometry the bar is read in.
-        let scale = if elsewhere { (f64::from(layout.ui_text_px()[2]) / COUNT_REFERENCE_PX / layout.hud_scale()) as f32 } else { 1.0 };
-        self.counts = CountReader::with_scale(scale);
-        self.count_fit = elsewhere.then(|| (COUNT_FIT_MULTIPLES.iter().map(|k| (CountReader::with_scale(scale * k), 0.0)).collect(), 0));
-        self.countdown_box = None;
-        self.countdown_finds.clear();
+        self.countdown_seen = false;
         // Card names read with the old templates (another configuration, or the text size before a
         // readout fit) are read again with these.
         self.cards.clear();
         self.last_text = None;
-    }
-
-    /// The bottom group moved on screen (`bottom::BottomLocator`): the countdown bar, found in its
-    /// region by position, is looked for again.
-    pub fn forget_places(&mut self) {
-        self.countdown_box = None;
-        self.countdown_finds.clear();
-    }
-
-    /// Where the countdown bar is read on this view: the reference's place there, else as found
-    /// on screen for this configuration, taken once `COUNTDOWN_AGREE` finds agree (a find before
-    /// that is read where it was found).
-    fn countdown_bar(&mut self, view: &FrameView, origin: (i32, i32)) -> Option<CountdownBox> {
-        if !self.elsewhere {
-            return Some(COUNTDOWN_BOX);
-        }
-        if let Some(bar) = self.countdown_box {
-            return Some(bar);
-        }
-        let found = find_countdown(view, origin)?;
-        let close = |a: &CountdownBox| {
-            let (p, q) = (a.interior, found.interior);
-            [(p.0, q.0), (p.1, q.1), (p.2, q.2), (p.3, q.3)].iter().all(|(u, v)| (u - v).abs() <= COUNTDOWN_AGREE_PX)
-        };
-        self.countdown_finds.retain(close);
-        self.countdown_finds.push(found);
-        if self.countdown_finds.len() >= COUNTDOWN_AGREE {
-            self.countdown_box = Some(found);
-            let (x0, y0, x1, y1) = found.interior;
-            let (r0, s0, r1, s1) = COUNTDOWN_BOX.interior;
-            log::info!("Loading countdown bar: on screen at x {x0}–{x1}, y {y0}–{y1} (reference geometry; at the reference x {r0}–{r1}, y {s0}–{s1})");
-            crate::diag::note(crate::diag::Event::Countdown(found.interior));
-        }
-        Some(found)
+        self.last_icon = None;
     }
 
     /// The menu read at `now_ms` as one line (development, `--log-cards`): per card the charge
@@ -826,9 +848,9 @@ impl LoadingPipeline {
     }
 
     /// What the weapon's label on screen says against the current weapon.
-    fn watched_label(&self, view: &FrameView, origin: (i32, i32)) -> WatchedLabel {
+    fn watched_label(&self, view: &FrameView, screen: &Screen, origin: (i32, i32)) -> WatchedLabel {
         let (Some(ammo), Some(current)) = (&self.ammo, self.vehicle_label.as_deref()) else { return WatchedLabel::Unread };
-        let Some(label) = read_weapon_label_among(view, origin, &self.reader, &self.labels) else { return WatchedLabel::Unread };
+        let Some(label) = read_weapon_label_among_on_screen(view, Some(screen), origin, &self.reader, &self.labels) else { return WatchedLabel::Unread };
         let weapon = ammo.weapon_for_label(&label);
         if mtc_ammo::same_weapon_label(current, &label) || mtc_ammo::cut_off_label(&label, current) || weapon.is_some_and(|w| ammo.weapon_for_label(current) == Some(w)) {
             WatchedLabel::Current
@@ -951,20 +973,8 @@ impl LoadingPipeline {
     }
 
     /// The last card read against a known weapon's shells since the last call.
-    pub fn take_text_health(&mut self) -> Option<CardHealth> {
+    pub fn take_text_health(&mut self) -> Option<(usize, usize)> {
         self.text_health.take()
-    }
-
-    /// Readers at other multiples of the cards' table size to read cards left unread with too
-    /// (none: stop comparing), and whether cards left unread are read again each interval.
-    pub fn compare_card_sizes(&mut self, others: Option<Vec<(f32, TextReader)>>, retry_unread: bool) {
-        if let Some(others) = others {
-            self.others = others;
-        }
-        if !retry_unread {
-            self.others.clear();
-        }
-        self.retry_unread = retry_unread;
     }
 
     /// Presses the screen did not confirm with the gun loaded, since the last call (ms).
@@ -1006,7 +1016,7 @@ impl LoadingPipeline {
             self.open_bar = Some((x, l));
         }
         let lit = if full_map {
-            self.open_bar.filter(|(x, _)| label_x == Some(*x)).and_then(|(_, l)| gunner_strip_highlight(view, origin, &l))
+            self.open_bar.filter(|(x, _)| label_x.is_some_and(|lx| (lx - *x).abs() <= OPEN_BAR_LABEL_SLACK)).and_then(|(_, l)| gunner_strip_highlight(view, origin, &l))
         } else if !menu_shown {
             layout.map(|_| gunner_slot)
         } else {
@@ -1016,20 +1026,41 @@ impl LoadingPipeline {
     }
 
     /// Whether the countdown shows, and how far it has run.
+    /// Where the countdown bar is (`Placement::countdown_box`, for the placement the loading UI is
+    /// read with).
+    pub fn set_countdown_box(&mut self, bar: CountdownBox) {
+        self.countdown_box = bar;
+    }
+
+    /// Ammo moved between racks shows the same bar with an X key beside it: no loading.
     fn read_countdown(&mut self, view: &FrameView, origin: (i32, i32), now_ms: u64) -> (bool, Option<f64>) {
-        let countdown_bar = self.countdown_bar(view, origin);
-        let countdown = countdown_bar.is_some_and(|bar| countdown_shown_in(view, origin, &bar));
-        let progress = countdown_bar.filter(|_| countdown).and_then(|bar| countdown_progress_in(view, origin, &bar));
+        let bar = self.countdown_box;
+        let shown = countdown_shown_in(view, origin, &bar);
+        if !shown {
+            self.moving_ammo = false;
+        } else if !self.moving_ammo && countdown_key(view, origin, &bar) == Some(CountdownKey::Move) {
+            self.moving_ammo = true;
+            log::info!("Loading countdown bar: ammo moved between racks (X key), not a loading");
+        }
+        let countdown = shown && !self.moving_ammo;
+        if countdown && !self.countdown_seen && self.elsewhere {
+            self.countdown_seen = true;
+            let (x0, y0, x1, y1) = bar.interior;
+            let (r0, s0, r1, s1) = COUNTDOWN_BOX.interior;
+            log::info!("Loading countdown bar: on screen at x {x0}–{x1}, y {y0}–{y1} (reference geometry; at the reference x {r0}–{r1}, y {s0}–{s1})");
+            crate::diag::note(crate::diag::Event::Countdown(bar.interior));
+        }
+        let progress = if countdown { countdown_progress_in(view, origin, &bar) } else { None };
         self.last_progress = progress.map(|p| (now_ms, p));
         (countdown, progress)
     }
 
-    /// One read-back (or full) frame. `label_x`: where the angle readout's label is (gunner
+    /// One read-back (or full) frame. `label_x`: the angle readout label's centre (gunner
     /// seat), for the bar layout. `held_x`: where it last was while the HUD holds the gunner's
     /// panel through a dropout: the bar is looked for there only to tell the gunner is still in the
     /// seat (`gunner_seen`), nothing else is read from it. `full_map`: V1 is open (the bar is
     /// collapsed, its label moved).
-    pub fn process(&mut self, view: &FrameView, origin: (i32, i32), label_x: Option<i32>, held_x: Option<i32>, full_map: bool, now_ms: u64) {
+    pub fn process(&mut self, view: &FrameView, screen: &Screen, origin: (i32, i32), label_x: Option<i32>, held_x: Option<i32>, full_map: bool, now_ms: u64) {
         let full = self.full_due(now_ms);
         if full {
             self.last_full_read = Some(now_ms);
@@ -1057,6 +1088,7 @@ impl LoadingPipeline {
         if !full {
             // A probe between full reads: only what tells a shot.
             let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
+        self.check_weapon_bar(layout);
             self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map, now_ms);
             let (countdown, progress) = self.read_countdown(view, origin, now_ms);
             self.shot_by_menu(menu.is_some(), false, None, now_ms);
@@ -1065,6 +1097,7 @@ impl LoadingPipeline {
         }
         let loader_bar = read_loader_bar(view, origin);
         let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
+        self.check_weapon_bar(layout);
         self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map, now_ms);
         // A rocket whose charge is switched with R (one load fires several, its shells come in
         // charges): an R key box covers the capsule's cap and first bag, and pressing R opens a
@@ -1074,7 +1107,7 @@ impl LoadingPipeline {
             !shells.is_empty() && shells.iter().all(|s| s.salvo()) && shells.iter().any(|s| s.charge().is_some())
         });
         let key_card = layout.as_ref().zip(gunner_slot).filter(|_| keyed).and_then(|(l, slot)| gunner_bar_key_card(view, origin, l, slot));
-        self.label_other = self.label_watch && !full_map && key_card.is_none() && self.watched_label(view, origin) == WatchedLabel::Other;
+        self.label_other = self.label_watch && !full_map && key_card.is_none() && self.watched_label(view, screen, origin) == WatchedLabel::Other;
         let held_bar = label_x.is_none() && held_x.is_some_and(|x| self.bar.layout(view, origin, x).is_some());
         if layout.is_some() || held_bar || menu.as_ref().is_some_and(|m| m.seat == MenuSeat::Gunner) {
             self.gunner_seen = Some(now_ms);
@@ -1172,7 +1205,7 @@ impl LoadingPipeline {
         if let Some(menu) = &menu {
             self.charge_unread = menu.cards.iter().map(|card| card.charge == CardCharge::Hidden && !(1..=3).contains(&card.bags)).collect();
             let settled = !countdown && self.menu_since.is_some_and(|t| now_ms.saturating_sub(t) >= SETTLED_MENU_MS);
-            self.read_texts(view, origin, menu, settled, now_ms);
+            self.read_texts(view, screen, origin, menu, settled, now_ms);
             self.last_selected.resize(menu.cards.len(), None);
             for (slot, &charge) in self.tracker.charges().iter().enumerate() {
                 if matches!(charge, SlotCharge::Selected(_)) && slot < self.last_selected.len() {
@@ -1187,7 +1220,7 @@ impl LoadingPipeline {
         // Under the full map too: a player who opens it on boarding would wait for the label until
         // it closes, with the last vehicle's weapon standing meanwhile.
         if due {
-            self.read_weapon(view, origin, full_map, now_ms);
+            self.read_weapon(view, screen, origin, full_map, now_ms);
         }
         let started = events.iter().any(|e| matches!(e, LoadingEvent::Started { .. }));
         let spent = events.iter().find_map(|e| match e {
@@ -1239,13 +1272,13 @@ impl LoadingPipeline {
         // What the gunner's bar shows loaded is what will be fired: a teammate's loading (no menu
         // on this screen, often no countdown either) or a charge the menu did not show.
         let confirmed = match (bar_loaded.filter(|_| menu.is_none()), self.bar_pending) {
-            // The bar as before, after a loading took the menu's charge: the bar's charge stands
-            // where they differ (in a recording the menu last read at Medium, the bar's capsule
-            // High, and the X landed where High lands).
+            // The bar as before, after a loading took the menu's charge: the bar's charge or icon
+            // stands where they differ or where the card read left the fuze/type undecided.
             (Some(loaded), _) if self.bar_loaded == Some(loaded) => {
                 self.bar_pending = None;
-                let differs = self.current.as_ref().is_some_and(|c| c.loaded_charge() != level(loaded.loaded.charge));
-                (std::mem::take(&mut self.bar_check) && differs && loaded.kind.is_some()).then_some(loaded)
+                let differs = !self.current_is(loaded);
+                let check = std::mem::take(&mut self.bar_check) || self.current.as_ref().is_some_and(|c| c.ambiguous_kind);
+                (check && differs && loaded.kind.is_some()).then_some(loaded)
             }
             (Some(loaded), Some((pending, reads))) if pending == loaded => {
                 self.bar_pending = Some((loaded, reads + 1));
@@ -1290,6 +1323,7 @@ impl LoadingPipeline {
         self.failed |= !known;
         self.note_loading(loaded, known);
         self.pick(loaded, known);
+        self.bar_check = true;
     }
 
     /// A shot by how the game shows it: with no loader in his seat the loading menu pops up the
@@ -1367,25 +1401,7 @@ impl LoadingPipeline {
             return;
         }
         let Some(slot) = lit.or(self.count.map(|c| c.0).filter(|_| salvo)).filter(|&s| s < layout.shell_slots) else { return };
-        let read = match self.count_fit.as_mut() {
-            // Every size being tried reads; this read takes the best of them.
-            Some((sizes, reads)) => {
-                let all: Vec<Option<mtc_vision::count::Count>> = sizes.iter().map(|(r, _)| r.read(view, origin, &layout, slot)).collect();
-                for ((_, sum), c) in sizes.iter_mut().zip(&all) {
-                    *sum += c.map_or(0.0, |c| c.total);
-                }
-                *reads += u32::from(all.iter().any(Option::is_some));
-                let best = all.iter().flatten().copied().max_by(|a, b| a.total.total_cmp(&b.total));
-                if *reads >= COUNT_FIT_READS {
-                    let (sizes, _) = self.count_fit.take().expect("count fit");
-                    let (reader, sum) = sizes.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).expect("sizes");
-                    log::info!("Slot count: digits read at {:.3} times the reference size (scored {sum:.1} over {COUNT_FIT_READS} reads)", reader.scale());
-                    self.counts = reader;
-                }
-                best
-            }
-            None => self.counts.read(view, origin, &layout, slot),
-        };
+        let read = self.counts.read(view, origin, &layout, slot);
         crate::diag::note(crate::diag::Event::Health(crate::diag::Health::SlotCount(usize::from(read.is_none()))));
         let Some(read) = read else { return };
         let (value, units) = (read.value, read.units_x);
@@ -1681,9 +1697,10 @@ impl LoadingPipeline {
         }
     }
 
-    /// The current shell is the bar's: its slot, at its charge, of its icon's type.
+    /// The current shell is the bar's: its slot, at its charge, of its icon's type, and not
+    /// ambiguous between shell types.
     fn current_is(&self, bar: BarShell) -> bool {
-        self.current.as_ref().is_some_and(|c| c.slot == bar.loaded.slot && c.charge_known && c.shell.charge() == level(bar.loaded.charge) && bar.kind.is_some_and(|k| c.shell.kind == k))
+        self.current.as_ref().is_some_and(|c| !c.ambiguous_kind && c.slot == bar.loaded.slot && c.charge_known && c.shell.charge() == level(bar.loaded.charge) && bar.kind.is_some_and(|k| c.shell.kind == k))
     }
 
     /// Makes the shell of the bar's type and charge the current one (one ballistic choice); its
@@ -1700,7 +1717,9 @@ impl LoadingPipeline {
         if candidates.is_empty() || !same_ballistics(&candidates) {
             return None;
         }
-        let shell = candidates.iter().min_by_key(|s| s.name.len())?;
+        let variants = ambiguous_variants(&candidates);
+        let ambiguous_kind = variants.len() >= 2;
+        let shell = stand_in(candidates.iter().copied())?;
         let pick = ShellPick {
             weapon: weapon.clone(),
             slot: bar.loaded.slot,
@@ -1709,9 +1728,11 @@ impl LoadingPipeline {
             by_hand: false,
             charge_known: true,
             charge_by_hand: false,
+            ambiguous_kind,
+            candidates: variants,
             source: Some("bar"),
         };
-        let name = pick.shell.name.clone();
+        let name = pick.log_name();
         self.current = Some(pick);
         self.shell_source = Some("bar");
         Some(name)
@@ -1745,16 +1766,16 @@ impl LoadingPipeline {
         self.cost[slot].1 += 1;
     }
 
-    fn read_weapon(&mut self, view: &FrameView, origin: (i32, i32), full_map: bool, now_ms: u64) {
+    fn read_weapon(&mut self, view: &FrameView, screen: &Screen, origin: (i32, i32), full_map: bool, now_ms: u64) {
         // An attempt counts whether or not a label shows: at most one per `WEAPON_RECHECK_MS`.
         self.last_weapon_read = Some(now_ms);
         let c = crate::stats::cycles();
         // Under the full map the bar collapses and the gunner's box moves down; the loader's strip
         // is not there.
         let label = if full_map {
-            mtc_vision::loading::read_weapon_box_among(view, (origin.0, origin.1 + mtc_vision::loading::FULL_MAP_WEAPON_SHIFT), &self.reader, &self.labels)
+            read_weapon_box_among_on_screen(view, Some(screen), (origin.0, origin.1 + mtc_vision::loading::FULL_MAP_WEAPON_SHIFT), &self.reader, &self.labels)
         } else {
-            read_weapon_label_among(view, origin, &self.reader, &self.labels)
+            read_weapon_label_among_on_screen(view, Some(screen), origin, &self.reader, &self.labels)
         };
         self.count(1, c);
         let (Some(ammo), Some(label)) = (&self.ammo, label) else { return };
@@ -1805,18 +1826,41 @@ impl LoadingPipeline {
         self.decide_weapon();
     }
 
+    /// The gunner's bar on this read against the one the weapon in use was seen with: another
+    /// layout drops the weapon until the label decides one again. Bars of one cell are left out:
+    /// the loader's single box, or a bar whose keys did not read.
+    fn check_weapon_bar(&mut self, layout: Option<BarLayout>) {
+        let (Some(layout), Some(weapon)) = (layout.filter(|l| l.cells >= 2), self.weapon.as_deref()) else { return };
+        match self.weapon_bar {
+            None => self.weapon_bar = Some(layout),
+            Some(seen) if (seen.cells, seen.shell_slots) != (layout.cells, layout.shell_slots) => {
+                log::info!("Ammo bar: {} of {} cells where {weapon} showed {} of {}: another weapon, not decided until its name reads", layout.shell_slots, layout.cells, seen.shell_slots, seen.cells);
+                self.vehicle_label = None;
+                self.forget_weapon();
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Another weapon on screen (another vehicle or seat): the old weapon's cards, charges and
     /// loaded shell go, and nothing shows until the new one is decided.
     fn switch_weapon(&mut self, label: &str) {
         log::info!("Weapon changed: screen \"{label}\" (before \"{}\")", self.vehicle_label.as_deref().unwrap_or(""));
         self.vehicle_label = Some(label.to_owned());
+        self.forget_weapon();
+    }
+
+    /// The weapon, its cards, charges and loaded shell gone: nothing shows until one is decided.
+    fn forget_weapon(&mut self) {
         self.label_change = None;
         self.weapon = None;
+        self.weapon_bar = None;
         self.artillery = false;
         self.cards.clear();
         self.last_selected.clear();
         self.layout = None;
         self.last_text = None;
+        self.last_icon = None;
         self.reported_charges.clear();
         self.current = None;
         self.shell_source = None;
@@ -1938,6 +1982,7 @@ impl LoadingPipeline {
                 self.last_selected.clear();
             }
             self.weapon = Some(weapon.to_owned());
+            self.weapon_bar = None;
             self.count = None;
             self.count_new = None;
         }
@@ -1974,13 +2019,16 @@ impl LoadingPipeline {
             by_hand: false,
             charge_known: true,
             charge_by_hand: false,
+            ambiguous_kind: false,
+            candidates: Vec::new(),
             source: Some("data"),
         });
         self.shell_source = Some("data");
     }
 
-    /// Card text when the cards first show or a card's charge changed since it was read.
-    fn read_texts(&mut self, view: &FrameView, origin: (i32, i32), menu: &Menu, settled: bool, now_ms: u64) {
+    /// Card text (and card shell icons when a weapon carries more than one shell type) when the
+    /// cards first show or a card's charge changed since it was read.
+    fn read_texts(&mut self, view: &FrameView, screen: &Screen, origin: (i32, i32), menu: &Menu, settled: bool, now_ms: u64) {
         let layout = (menu.seat, menu.cards.len());
         if self.layout.is_some_and(|(_, n)| n != layout.1) {
             // Other cards (another weapon, or a frame caught mid-fade): read them again.
@@ -1992,20 +2040,6 @@ impl LoadingPipeline {
         let charges = self.tracker.charges().to_vec();
         let known = self.weapon.is_some();
         let due = |t: Option<u64>| t.is_none_or(|t| now_ms.saturating_sub(t) >= TEXT_INTERVAL_MS);
-        // A card not read yet or whose charge changed, or any while the weapon is not decided.
-        let stale = self.cards.iter().zip(&charges).any(|(c, &now)| c.as_ref().is_none_or(|c| c.charge != now && now != SlotCharge::Unknown));
-        // While the cards' text size is being decided (`card_fit`), a card not read against the
-        // weapon's shells (its name or VEL value) is read again each interval, on a clock of its
-        // own so a charge change is still read at once.
-        let unread = self.retry_unread && known && self.cards.iter().flatten().any(|c| !c.matched || c.velocity.is_none());
-        if (stale || !known) && due(self.last_text) {
-            self.last_text = Some(now_ms);
-        } else if unread && due(self.last_retry) {
-            self.last_retry = Some(now_ms);
-        } else {
-            return;
-        }
-        let c = crate::stats::cycles();
         // Card names compared with the names the cards can show: the decided weapon's shells, or
         // those of every weapon the label can name (a conversion's cards decide between them).
         let weapons: Vec<String> = match (&self.weapon, &self.weapon_label, &self.ammo) {
@@ -2015,35 +2049,74 @@ impl LoadingPipeline {
         };
         let weapons: Vec<&str> = weapons.iter().map(String::as_str).collect();
         let ammo = self.ammo.as_ref();
+        let weapon_kinds: Vec<&str> = ammo.map_or_else(Vec::new, |a| {
+            let mut k: Vec<&str> = weapons.iter().flat_map(|w| a.shells(w).iter().map(|s| s.kind.as_str())).collect();
+            k.sort_unstable();
+            k.dedup();
+            k
+        });
+        let need_icon = weapon_kinds.len() >= 2;
+        // A card not read yet, not yet matched with its VEL, or whose charge changed, or any while
+        // the weapon is not decided.
+        let stale = self.cards.iter().zip(&charges).any(|(c, &now)| {
+            c.as_ref().is_none_or(|c| !c.matched || c.velocity.is_none() || (c.charge != now && now != SlotCharge::Unknown))
+        });
+        let stale_icon = need_icon && self.cards.iter().any(|c| c.as_ref().is_some_and(|c| c.icon_kind.is_none()));
+        if !stale && known {
+            if stale_icon && due(self.last_icon) {
+                self.last_icon = Some(now_ms);
+                let c = crate::stats::cycles();
+                for (i, slot) in self.cards.iter_mut().enumerate() {
+                    if let Some(card) = slot.as_mut()
+                        && card.icon_kind.is_none()
+                    {
+                        card.icon_kind = self.icons.read_card_among(view, origin, menu, i, Some(&weapon_kinds)).map(|m| m.kind);
+                    }
+                }
+                self.count(0, c);
+            }
+            return;
+        }
+        if !due(self.last_text) {
+            return;
+        }
+        self.last_text = Some(now_ms);
+        if need_icon {
+            self.last_icon = Some(now_ms);
+        }
+        let c = crate::stats::cycles();
         let velocities = || ammo.map_or_else(Vec::new, |a| a.card_velocities(&weapons));
         let candidates = |velocity| ammo.map_or_else(Vec::new, |a| a.card_texts(&weapons, velocity));
-        let texts = read_card_texts_among(view, origin, menu, &self.reader, &velocities, &candidates);
+        let texts = read_card_texts_among(view, origin, menu, &self.reader, &velocities, &candidates, screen);
         // A card reads when its name matched a shell of the weapon and its VEL value read.
-        let reads = |texts: &[CardText]| texts.iter().filter(|t| t.matched.is_some() && t.velocity.is_some()).count();
-        let read = reads(&texts);
+        let read = texts.iter().filter(|t| t.matched.is_some() && t.velocity.is_some()).count();
         let named = texts.iter().filter(|t| t.matched.is_some()).count();
         let valued = texts.iter().filter(|t| t.velocity.is_some()).count();
         // VEL values read at this size but no name matched the decided weapon's shells: the cards
-        // are another weapon's (a conversion decided before its cards read), no measure of the size.
+        // are another weapon's (a conversion decided before its cards read), no measure of health.
         let maybe_other = known && named == 0 && valued * 2 >= texts.len();
         if settled && !weapons.is_empty() && ammo.is_some() && !maybe_other {
-            // Cards left unread: the same cards with the templates at the other sizes too (about 20 ms
-            // each, as reading fails slowly at a wrong size).
-            let others = if read < texts.len() { self.others.iter().map(|(m, reader)| (*m, reads(&read_card_texts_among(view, origin, menu, reader, &velocities, &candidates)))).collect() } else { Vec::new() };
-            self.text_health = Some(CardHealth { cards: texts.len(), read, others });
+            self.text_health = Some((texts.len(), read));
         }
-        self.count(0, c);
-        for ((slot, text), &charge) in self.cards.iter_mut().zip(texts).zip(&charges) {
+        for (i, ((slot, text), &charge)) in self.cards.iter_mut().zip(texts).zip(&charges).enumerate() {
+            let prev_icon = slot.as_ref().and_then(|c| c.icon_kind);
+            let icon_kind = prev_icon.or_else(|| need_icon.then(|| self.icons.read_card_among(view, origin, menu, i, Some(&weapon_kinds)).map(|m| m.kind)).flatten());
             // A card read against the weapon's shells with its VEL value stays until its charge
             // changes: the read again is for the cards that did not read.
-            if slot.as_ref().is_some_and(|c| c.matched && c.velocity.is_some() && (c.charge == charge || charge == SlotCharge::Unknown)) {
+            if let Some(existing) = slot.as_mut()
+                && existing.matched
+                && existing.velocity.is_some()
+                && (existing.charge == charge || charge == SlotCharge::Unknown)
+            {
+                existing.icon_kind = icon_kind;
                 continue;
             }
             let matched = text.matched.is_some();
             if let Some(name) = text.name.filter(|n| n.len() >= 2) {
-                *slot = Some(CardRead { name, velocity: text.velocity, charge, matched });
+                *slot = Some(CardRead { name, velocity: text.velocity, charge, matched, icon_kind });
             }
         }
+        self.count(0, c);
     }
 
     fn report_charges(&mut self) {
@@ -2070,7 +2143,14 @@ impl LoadingPipeline {
                 return Vec::new();
             };
             let velocity = card.velocity.filter(|_| card.charge == charge);
-            ammo.card_candidates(weapon, &card.name, velocity, level(charge))
+            let shells = ammo.card_candidates(weapon, &card.name, velocity, level(charge));
+            if let Some(kind) = card.icon_kind {
+                let by_icon: Vec<&Shell> = shells.iter().copied().filter(|s| s.kind == kind).collect();
+                if !by_icon.is_empty() {
+                    return by_icon;
+                }
+            }
+            shells
         };
         // Even shells that fly alike at this charge: their families may not at the others.
         let shells = shells_of(loaded.slot, loaded.charge);
@@ -2100,8 +2180,10 @@ impl LoadingPipeline {
     /// its charge shown as unknown).
     fn pick(&mut self, loaded: Loaded, charge_known: bool) -> bool {
         let candidates = self.candidates(loaded);
-        // Fuze variants (HE, VT, PF) fly alike: the shortest name stands for them.
-        let (Some(shell), Some(ammo), Some(weapon)) = (candidates.iter().min_by_key(|s| s.name.len()), &self.ammo, &self.weapon) else { return false };
+        let variants = ambiguous_variants(&candidates);
+        let ambiguous_kind = variants.len() >= 2;
+        // Fuze variants (HE, VT, PF) fly alike: one stands for them.
+        let (Some(shell), Some(ammo), Some(weapon)) = (stand_in(candidates.iter().copied()), &self.ammo, &self.weapon) else { return false };
         let pick = ShellPick {
             weapon: weapon.clone(),
             slot: loaded.slot,
@@ -2110,6 +2192,8 @@ impl LoadingPipeline {
             by_hand: false,
             charge_known: charge_known || shell.charge().is_none(),
             charge_by_hand: false,
+            ambiguous_kind,
+            candidates: variants,
             source: Some(if self.cards.get(loaded.slot).is_some_and(Option::is_some) { "card" } else { "data" }),
         };
         self.shell_source = pick.source;
@@ -2186,6 +2270,13 @@ impl LoadingPipeline {
             _ => shells.first(),
         };
         let Some(shell) = shell else { return };
+        let keep_ambiguous = picked.is_none()
+            && self.current.as_ref().is_some_and(|c| Some(c.slot) == slot && c.ambiguous_kind);
+        let variants = if keep_ambiguous {
+            self.current.as_ref().map_or_else(Vec::new, |c| c.candidates.clone())
+        } else {
+            Vec::new()
+        };
         self.chosen = Some(ShellPick {
             weapon: weapon.clone(),
             slot: slot.unwrap_or_default(),
@@ -2194,6 +2285,8 @@ impl LoadingPipeline {
             by_hand: picked.is_some(),
             charge_known: !charged || shell.charge().is_some() && shell.charge() == want,
             charge_by_hand: charge.is_some(),
+            ambiguous_kind: keep_ambiguous,
+            candidates: variants,
             source: if picked.is_some() { Some("hand") } else { self.shell_source },
         });
     }
@@ -2254,6 +2347,7 @@ impl LoadingPipeline {
         crate::diag::note(crate::diag::Event::ManualPick(crate::diag::ManualPick { what: "gun", weapon: Some(weapon.to_owned()), slot: None, picked: Some(weapon.to_owned()), read: self.weapon.clone(), card: self.weapon_label.clone(), seat: self.seat(), source: None }));
         if self.weapon.as_deref() != Some(weapon) {
             // The other gun's shells, cards and bar reading go: read again as this gun's.
+            self.weapon_bar = None;
             self.manual.clear();
             self.manual_next = None;
             self.manual_charge = None;
@@ -2262,8 +2356,12 @@ impl LoadingPipeline {
             self.cards.clear();
             self.last_selected.clear();
             self.last_text = None;
+            self.last_icon = None;
             self.bar_loaded = None;
             self.bar_pending = None;
+            self.loaded_at = None;
+            self.count = None;
+            self.count_new = None;
         }
         self.weapon = Some(weapon.to_owned());
         self.weapon_by_hand = true;
@@ -2304,7 +2402,7 @@ impl LoadingPipeline {
         match page {
             ListPage::Shells => {
                 let weapon = self.weapon.as_ref()?;
-                let (read, _) = self.read_for_slot();
+                let read = self.current.as_ref().filter(|c| Some(c.slot) == self.pick_slot()).map(ShellPick::display_name);
                 items.push(row(mtc_overlay::lang::t("common.auto").into(), None, Some(read.map_or(mtc_overlay::lang::t("menu.not_read").to_owned(), |r| mtc_overlay::lang::tf("menu.read", &[&r]))), picked.is_none(), MenuPick::Auto));
                 let mut listed: Vec<String> = Vec::new();
                 for shell in ammo.shells(weapon) {
@@ -2358,7 +2456,13 @@ impl LoadingPipeline {
     fn describe(&self, loaded: Loaded) -> String {
         let plain = format!("slot {} · {}", loaded.slot + 1, charge_name(loaded.charge));
         let candidates = self.candidates(loaded);
-        match candidates.iter().min_by_key(|s| s.name.len()) {
+        let variants = ambiguous_variants(&candidates);
+        match stand_in(candidates.iter().copied()) {
+            Some(shell) if variants.len() >= 2 => {
+                let full_names: Vec<String> = candidates.iter().map(|s| s.name.clone()).collect();
+                let label = format_ambiguous_names(&full_names);
+                format!("{plain} · {label} ({} with the same trajectory) · {:.0} m/s", candidates.len(), shell.velocity)
+            }
             Some(shell) => {
                 let alike = if candidates.len() > 1 { format!(" (and {} with the same trajectory)", candidates.len() - 1) } else { String::new() };
                 format!("{plain} · {}{alike} · {:.0} m/s", shell.name, shell.velocity)
@@ -2508,7 +2612,7 @@ mod tests {
             return;
         }
         p.weapon = Some("L9A1 165mm".into());
-        p.cards = vec![Some(CardRead { name: "AP".into(), velocity: Some(239), charge: SlotCharge::None, matched: false })];
+        p.cards = vec![Some(CardRead { name: "AP".into(), velocity: Some(239), charge: SlotCharge::None, matched: false, icon_kind: None })];
         let none = Loaded { slot: 0, charge: SlotCharge::None };
         assert_eq!(p.candidates(none).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["L33A1"], "card read wrong");
         p.cards = vec![None];
@@ -2642,5 +2746,167 @@ mod tests {
         p.left_v3(130_000);
         p.fire_key(131_000);
         assert_eq!(p.timed_by_key((152_000, 152_000), 152_000), None);
+    }
+
+    /// Both M185 and M284 carry VT (slot 1), HE (slot 2), PF (slot 3) and M110 (slot 4) with
+    /// truncated card names "M107 High..." shared by VT and PF. Verify on synthetic frames across
+    /// every slot (1..4) for both weapons that:
+    /// 1) loading-card icons identify VT, HE, PF and M110 unambiguously;
+    /// 2) highlighted gunner-bar icons identify every slot (1..4) accurately;
+    /// 3) when card icons are unreadable, VT/PF stays explicitly ambiguous instead of silently
+    ///    claiming VT, and the highlighted gunner bar still resolves it on repeated loads.
+    #[test]
+    fn m185_and_m284_identify_vt_he_pf_smoke_across_all_slots() {
+        use mtc_vision::layout::{Placement, Screen, UiLayout};
+        use mtc_vision::loading::{Card, CardCharge, Charge, Menu, MenuSeat, card_centre};
+
+        let probe = LoadingPipeline::new();
+        if probe.ammo.is_none() {
+            eprintln!("skipped: no ammunition data on this machine");
+            return;
+        }
+        let icons = ShellIcons::new();
+        let side = icons.side();
+        let slots = [
+            (0usize, "M107 High...", "time-fuze", "TIME FUZE", "M107 VT", "M107 High Charge VT"),
+            (1usize, "M107", "he", "HE", "M107", "M107 High Charge"),
+            (2usize, "M107 High...", "proximity-fuze", "PROXIMITY FUZE", "M107 PF", "M107 High Charge PF"),
+            (3usize, "M110", "smoke-shell", "SMOKE", "M110", "M110 High Charge"),
+        ];
+        let (w, h) = (2560usize, 1368usize);
+        let origin = (0i32, 34i32);
+        let layout = BarLayout { cells: 4, shell_slots: 4, first_cell_x: 1062 };
+
+        let paint_icon = |img: &mut [u8], name: &str, left: i32, top: i32, bg: f32| {
+            let (premul, alpha) = icons.icon_layer(name).expect("icon in library");
+            for y in 0..side {
+                for x in 0..side {
+                    let idx = y * side + x;
+                    let v = (premul[idx] + bg * (1.0 - alpha[idx])).clamp(0.0, 255.0).round() as u8;
+                    let px = ((top + y as i32) as usize * w + (left + x as i32) as usize) * 3;
+                    img[px..px + 3].copy_from_slice(&[v, v, v]);
+                }
+            }
+        };
+
+        for weapon in ["155mm M185", "155mm M284"] {
+            // 1. Loading menu card icons (both Gunner and Loader seats) disambiguate all 4 slots.
+            for (seat, shift) in [(MenuSeat::Gunner, 0i32), (MenuSeat::Loader, mtc_vision::loading::LOADER_SHIFT)] {
+                let mut img = vec![36u8; w * h * 3];
+                let cards: Vec<Card> = (0..4)
+                    .map(|i| Card { centre_x: card_centre(i, 4), charge: CardCharge::Selected(Charge::High), bags: 3 })
+                    .collect();
+                let menu = Menu { seat, cards };
+                for &(i, _, icon_name, ..) in &slots {
+                    let left = menu.cards[i].centre_x.round() as i32 - (side / 2) as i32;
+                    let top = origin.1 + shift + 901;
+                    paint_icon(&mut img, icon_name, left, top, 36.0);
+                }
+                let view = FrameView::rgb(&img, w as u32, h as u32);
+                let mut p = LoadingPipeline::new();
+                p.weapon = Some(weapon.into());
+                p.artillery = true;
+                let kinds = ["TIME FUZE", "HE", "PROXIMITY FUZE", "SMOKE"];
+                p.cards = slots
+                    .iter()
+                    .map(|&(i, card_name, ..)| {
+                        let icon_kind = p.icons.read_card_among(&view, origin, &menu, i, Some(&kinds)).map(|m| m.kind);
+                        Some(CardRead {
+                            name: card_name.into(),
+                            velocity: Some(684),
+                            charge: SlotCharge::Selected(Charge::High),
+                            matched: true,
+                            icon_kind,
+                        })
+                    })
+                    .collect();
+
+                for &(slot, _, _, want_kind, want_base, want_full) in &slots {
+                    let loaded = Loaded { slot, charge: SlotCharge::Selected(Charge::High) };
+                    assert!(p.pick(loaded, true), "{weapon} {seat:?} slot {}", slot + 1);
+                    let got = p.shell().expect("shell picked");
+                    assert!(!got.ambiguous_kind, "{weapon} {seat:?} slot {} must not be ambiguous", slot + 1);
+                    assert_eq!(got.known_kind(), Some(want_kind), "{weapon} {seat:?} slot {}", slot + 1);
+                    assert_eq!(got.display_name(), want_base, "{weapon} {seat:?} slot {}", slot + 1);
+                    assert_eq!(got.log_name(), want_full, "{weapon} {seat:?} slot {}", slot + 1);
+                }
+            }
+
+            // 2. Highlighted gunner bar icons identify every highlighted slot (1..4) for both guns.
+            for &(lit_slot, _, icon_name, want_kind, want_base, want_full) in &slots {
+                let mut img = vec![34u8; w * h * 3];
+                let cell_x = layout.cell_x(lit_slot);
+                // Yellow selected header band (client y 1195..1213).
+                for y in 1195..1213 {
+                    for x in cell_x..cell_x + BarLayout::CELL_WIDTH {
+                        let px = ((origin.1 + y) as usize * w + x as usize) * 3;
+                        img[px..px + 3].copy_from_slice(&[226, 174, 70]);
+                    }
+                }
+                // Shell icon at (cell_x + 3, origin.1 + 1219).
+                paint_icon(&mut img, icon_name, cell_x + 3, origin.1 + 1219, 34.0);
+                // 3-bag High charge capsule along client y 1226..1232 (three 10 px white segments).
+                for seg in 0..3 {
+                    let sx = cell_x + 12 + seg * 14;
+                    for y in 1226..1233 {
+                        for x in sx..sx + 10 {
+                            let px = ((origin.1 + y) as usize * w + x as usize) * 3;
+                            img[px..px + 3].copy_from_slice(&[250, 250, 250]);
+                        }
+                    }
+                }
+                let view = FrameView::rgb(&img, w as u32, h as u32);
+                assert_eq!(gunner_bar_highlight(&view, origin, &layout), Some(lit_slot), "{weapon} slot {} lit", lit_slot + 1);
+                assert_eq!(gunner_bar_bags(&view, origin, &layout, lit_slot), 3, "{weapon} slot {} bags", lit_slot + 1);
+                let kinds = ["TIME FUZE", "HE", "PROXIMITY FUZE", "SMOKE"];
+                let icon = icons.read_among(&view, origin, &layout, lit_slot, Some(&kinds)).expect("bar icon");
+                assert_eq!(icon.kind, want_kind, "{weapon} bar slot {}", lit_slot + 1);
+
+                let mut p = LoadingPipeline::new();
+                p.weapon = Some(weapon.into());
+                p.artillery = true;
+                let bar = BarShell { loaded: Loaded { slot: lit_slot, charge: SlotCharge::Selected(Charge::High) }, kind: Some(icon.kind) };
+                let picked_name = p.pick_by_kind(bar).expect("picked by bar icon");
+                assert_eq!(picked_name, want_full, "{weapon} bar slot {}", lit_slot + 1);
+                let got = p.shell().expect("shell picked");
+                assert!(!got.ambiguous_kind, "{weapon} bar slot {}", lit_slot + 1);
+                assert_eq!(got.known_kind(), Some(want_kind), "{weapon} bar slot {}", lit_slot + 1);
+                assert_eq!(got.display_name(), want_base, "{weapon} bar slot {}", lit_slot + 1);
+            }
+
+            // 3. When card icons are unreadable on slot 1 and slot 3, VT/PF stays ambiguous (never
+            //    claiming VT), and a bar read on slot 3 still resolves it even on a repeated load.
+            let mut p = LoadingPipeline::new();
+            p.weapon = Some(weapon.into());
+            p.artillery = true;
+            p.cards = slots
+                .iter()
+                .map(|&(_, card_name, ..)| {
+                    Some(CardRead {
+                        name: card_name.into(),
+                        velocity: Some(684),
+                        charge: SlotCharge::Selected(Charge::High),
+                        matched: true,
+                        icon_kind: None,
+                    })
+                })
+                .collect();
+            let slot3 = Loaded { slot: 2, charge: SlotCharge::Selected(Charge::High) };
+            assert!(p.pick(slot3, true), "{weapon} occluded card pick");
+            let got = p.shell().expect("ambiguous pick");
+            assert!(got.ambiguous_kind, "{weapon} occluded slot 3 must be ambiguous");
+            assert_eq!(got.known_kind(), None, "{weapon} occluded slot 3 must not claim VT");
+            assert_eq!(got.display_name(), "M107 VT/PF", "{weapon} occluded slot 3 label");
+            assert_eq!(got.log_name(), "M107 VT/PF (High)", "{weapon} occluded slot 3 log name");
+            assert!(!p.describe(slot3).contains("Charge VT "), "describe must not claim VT: {}", p.describe(slot3));
+            // Same bar reading as a prior shot still resolves ambiguity because `current_is` is false.
+            let bar3 = BarShell { loaded: slot3, kind: Some("PROXIMITY FUZE") };
+            p.bar_loaded = Some(bar3);
+            assert!(!p.current_is(bar3), "{weapon} ambiguous current must not satisfy bar check");
+            let _ = Screen { view: FrameView::rgb(&[0; 12], 2, 2), placement: Placement::new((0, 0), UiLayout { width: 2560, height: 1334, dpi: 144 }) };
+            let resolved = p.pick_by_kind(bar3).expect("bar resolves PF");
+            assert_eq!(resolved, "M107 High Charge PF");
+            assert!(p.current_is(bar3));
+        }
     }
 }

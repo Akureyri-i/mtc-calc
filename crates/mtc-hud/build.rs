@@ -39,18 +39,18 @@ END
     let path = Path::new(&out).join("mtc-hud.rc");
     std::fs::write(&path, rc).expect("write the resource script");
     embed_resource::compile(&path, embed_resource::NONE).manifest_optional().expect("compile the resources");
-    write_bundle_list(&manifest, &out);
+    write_bundle_list(&out);
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=Cargo.toml");
 }
 
 /// `bundle.rs` in `OUT_DIR`: every file under the bundle folder as (path relative to it, bytes);
 /// empty without the `bundle` feature.
-fn write_bundle_list(manifest: &str, out: &str) {
+fn write_bundle_list(out: &str) {
     let mut entries = Vec::new();
     if std::env::var_os("CARGO_FEATURE_BUNDLE").is_some() {
-        let dir = std::env::var_os("MTC_BUNDLE_DIR").map_or_else(|| Path::new(manifest).join("../../scratch/bundle"), std::path::PathBuf::from);
-        let dir = dir.canonicalize().expect("bundle folder (python -I tools/release/bundle.py)");
+        let dir = std::env::var_os("MTC_BUNDLE_DIR").map(std::path::PathBuf::from).expect("MTC_BUNDLE_DIR must be set with the bundle feature");
+        let dir = dir.canonicalize().expect("bundle folder");
         let mut stack = vec![dir.clone()];
         while let Some(folder) = stack.pop() {
             for entry in std::fs::read_dir(&folder).expect("bundle folder") {

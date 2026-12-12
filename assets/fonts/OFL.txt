@@ -1,7 +1,7 @@
 Montserrat-Regular.ttf, Montserrat-Medium.ttf, Montserrat-Bold.ttf:
 Copyright 2011 The Montserrat Project Authors (https://github.com/JulietaUla/Montserrat)
 
-TitilliumWeb-Regular.ttf, TitilliumWeb-Bold.ttf:
+TitilliumWeb-Regular.ttf, TitilliumWeb-SemiBold.ttf, TitilliumWeb-Bold.ttf:
 Copyright (c) 2009-2011 by Accademia di Belle Arti di Urbino and students of MA course of Visual design.
 
 These fonts are unmodified and licensed under the SIL Open Font License, Version 1.1:

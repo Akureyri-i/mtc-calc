@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufWriter, Write};
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, datasets_dir, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::AimReader;
 use mtc_vision::layout::{Placement, UiLayout};
@@ -47,10 +47,10 @@ fn client_origin(img: &RgbImage) -> (i32, i32) {
 fn main() {
     let keep_every: usize = std::env::var("MTC_SLIM_KEEP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     for id in std::env::args().skip(1) {
-        let src = datasets_dir().join("raw").join(&id);
+        let src = raw_dir().join(&id);
         let session = Session::open(&src).expect("session");
         let out_id = if keep_every > 1 { format!("{id}-slim{keep_every}") } else { format!("{id}-slim") };
-        let dst = datasets_dir().join("raw").join(&out_id);
+        let dst = raw_dir().join(&out_id);
         fs::create_dir_all(dst.join("frames")).expect("output");
         for entry in fs::read_dir(&src).expect("session dir").flatten() {
             let name = entry.file_name();
@@ -126,9 +126,7 @@ fn main() {
             let (lx, ly, lw, lh) = LOADING_REGION;
             source(placement.bottom_source((lx + bo.0, ly + bo.1, lw, lh), size));
             source(placement.bottom_source(AimReader::new().wanted_region(bo), size));
-            let client = (origin.0, origin.1, cw, ch);
-            let (sx, sy, sw, sh) = SeatReader::region(placement.seats_client(client));
-            source(placement.seats_source((sx, sy, sw as i32, sh as i32), size));
+            source(SeatReader::region(&placement, &mtc_vision::game_ui::SeatColumn::ALL, size));
             let container = |v: MapView| {
                 let (left, top, side) = layout.map_container(v);
                 (ox + left - MARGIN, oy + top - MARGIN, ox + left + side + MARGIN, oy + top + side + MARGIN)
@@ -141,9 +139,8 @@ fn main() {
                 Some(MapView::Full) => {
                     views[0] += 1;
                     keep.push(container(MapView::Full));
-                    if let Some((x, y, w, h)) = cues.ping_band(origin) {
-                        keep.push((f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)));
-                    }
+                    let (x, y, w, h) = cues.ping_band(origin);
+                    keep.push((f64::from(x), f64::from(y), f64::from(x + w), f64::from(y + h)));
                 }
                 Some(MapView::Scope) => {
                     views[1] += 1;

@@ -2,14 +2,14 @@
 //! `under_icon_check <session> <t_ms> <icon_x> <icon_y> [<t_ms> <icon_x> <icon_y>…]` (frame px).
 //! Prints the X found, if any, and the minimap reader's sightings beside it.
 
-use mtc_dataset::{Session, datasets_dir, image::RgbImage};
+use mtc_dataset::{Session, raw_dir, image::RgbImage};
 use mtc_vision::FrameView;
 use mtc_vision::map::impacts::{read_impact_under, read_impacts_among};
 use mtc_vision::map::{MapTransform, MapView};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let session = Session::open(datasets_dir().join("raw").join(&args[0])).expect("session");
+    let session = Session::open(raw_dir().join(&args[0])).expect("session");
     for chunk in args[1..].chunks(3) {
         let t_ms: u64 = chunk[0].parse().expect("t_ms");
         let icon = (chunk[1].parse::<f64>().expect("x"), chunk[2].parse::<f64>().expect("y"));

@@ -2,7 +2,7 @@
 //! the map view on screen, in screen pixels, with each marker's location precision.
 
 use mtc_ammo::ChargeLevel;
-use mtc_overlay::{Blast, Hover, MapMark, MapMarks, Planning, RangeRing, RingKind, Spread, TargetLabel};
+use mtc_overlay::{Blast, Hover, MapMark, MapMarks, Planning, RangeRing, RingKind, TargetLabel};
 use mtc_vision::layout::Placement;
 use mtc_vision::map::{MapTransform, MapView};
 
@@ -95,22 +95,23 @@ pub fn map_marks(maps: &MapPipeline, fire: &FireControl, placement: &Placement, 
         marks.push(MapMark { label: objective.label.clone(), x, y, selected: true, objective: true, precision_m: None, covered: false });
     }
     // The selected target's blast at map scale: damage reach and kill radius of the current
-    // shell; for a cluster shell how far to either side of the line of fire its bomblets come
-    // down on the aimed arc.
+    // shell; for a cluster shell where its bomblets come down on the aimed arc instead.
     let px_per_m = (t.scale() / map.size_m()) as f32;
     // Not while V1's zoom animates without two diamonds to measure the scale by.
-    let blast = fire.shell().filter(|_| maps.scale_known() && marks.iter().any(|m| m.selected)).and_then(|pick| {
+    let drawn = maps.scale_known() && marks.iter().any(|m| m.selected);
+    let zone = fire.aimed_footprint().filter(|_| drawn).map(|(footprint, gun, azimuth)| {
+        let (sin, cos) = azimuth.to_radians().sin_cos();
+        let size = map.size_m();
+        std::sync::Arc::new(crate::fire::zone(&footprint, |along, right| to_screen(gun.0 + (along * sin + right * cos) / size, gun.1 + (-along * cos + right * sin) / size)))
+    });
+    let blast = fire.shell().filter(|_| drawn && zone.is_none()).and_then(|pick| {
         let explosive = pick.shell.explosive.as_ref()?;
-        let spread = pick.shell.cluster.as_ref().and_then(|_| {
-            let (_, solution) = fire.selected()?;
-            let (elevation, _) = fire.aim()?;
-            let launch = mtc_ammo::launch_point(&pick.weapon).0;
-            let diameter = mtc_ballistics::submunition_blast_diameter(&pick.shell.projectile(), elevation, solution.height_m - launch.height_m);
-            let half_m = (mtc_ballistics::studs_to_meters(diameter) / 2.0) as f32;
-            let a = solution.azimuth.to_radians();
-            diameter.is_finite().then(|| Spread { half_px: half_m * px_per_m, half_m, dir: (a.sin() as f32, -a.cos() as f32) })
-        });
-        Some(Blast { reach_px: explosive.radius as f32 * px_per_m, kill_px: explosive.kill_radius as f32 * px_per_m, reach_m: explosive.radius as f32, spread })
+        // A shell that spreads draws no circle: one bomblet's says nothing of where they land. One
+        // down before it would spread lands as one shell.
+        if pick.shell.projectile().split().is_some() && fire.aim().is_none() {
+            return None;
+        }
+        Some(Blast { reach_px: explosive.radius as f32 * px_per_m, kill_px: explosive.kill_radius as f32 * px_per_m, reach_m: explosive.radius as f32 })
     });
     let planning = (t.view == MapView::Full).then(|| {
         // Every objective is labelled too (the selected one is already in).
@@ -123,6 +124,22 @@ pub fn map_marks(maps: &MapPipeline, fire: &FireControl, placement: &Placement, 
     // The window covers the container itself, not moved by the nudge onto the diamonds (which
     // moves only what is drawn in it).
     let container = placement.map_transform_to_frame(MapTransform::fixed(t.view, origin));
+    let zoom = (t.view == MapView::Full)
+        .then(|| {
+            let (at, raw, nudge) = maps.v1_zoom_state()?;
+            let raw_frame = placement.map_transform_to_frame(raw);
+            let s = placement.map_similarity(MapView::Full).s;
+            let fp = mtc_vision::map::canvas::ZOOM_FIXED_POINT;
+            Some(mtc_overlay::ZoomFollow {
+                at,
+                container: (raw_frame.left + f64::from(offset.0), raw_frame.top + f64::from(offset.1), raw_frame.size),
+                zoom: raw.zoom,
+                origin: raw.origin,
+                fixed_offset: (fp.0 * s, fp.1 * s),
+                nudge: ((nudge.0 * s) as f32, (nudge.1 * s) as f32),
+            })
+        })
+        .flatten();
     Some(MapMarks {
         left: container.left.floor() as i32 + offset.0,
         top: container.top.floor() as i32 + offset.1,
@@ -131,8 +148,10 @@ pub fn map_marks(maps: &MapPipeline, fire: &FireControl, placement: &Placement, 
         marks,
         coarse_m: COARSE_PRECISION_M as f32,
         blast,
+        zone,
         planning,
         follow: None,
+        zoom,
         pred: fire.prediction().map(|p| to_screen(p.map.0, p.map.1)),
         scale: placement.map_marks_scale(t.view),
     })
@@ -187,6 +206,7 @@ fn planning(fire: &FireControl, to_screen: &dyn Fn(f64, f64) -> (f32, f32), px_p
         })
     });
     let stopped = fire.terrain().and_then(|t| t.stopped_map).map(|(u, v)| to_screen(u, v));
+    let stopped_maybe = fire.terrain().is_some_and(|t| t.stopped_maybe);
     // Without a gun position the rings' centre is nowhere (and keeps no label away).
-    Planning { gun: gun.unwrap_or(mtc_overlay::NO_GUN), picture, rings, labels, fields: Default::default(), hover, stopped }
+    Planning { gun: gun.unwrap_or(mtc_overlay::NO_GUN), picture, rings, labels, fields: Default::default(), hover, stopped, stopped_maybe }
 }

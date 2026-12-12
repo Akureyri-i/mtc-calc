@@ -35,8 +35,8 @@ fn counts_step_as_rounds_are_fired() {
             let origin = meta.geometry.client_in_frame();
             let origin = (origin.x, origin.y);
             let label_x = match aim.read(&view, origin) {
-                AimResult::Read(r) => r.label_x,
-                AimResult::Unreadable { label_x, .. } => label_x,
+                AimResult::Read(r) => r.anchor_x,
+                AimResult::Unreadable { anchor_x, .. } => anchor_x,
                 AimResult::Absent => continue,
             };
             let Some(layout) = bar.layout(&view, origin, label_x) else { continue };

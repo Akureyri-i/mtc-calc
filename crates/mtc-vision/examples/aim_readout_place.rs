@@ -6,7 +6,7 @@
 //! A restored window's client origin is found from the pixels (its recorded geometry is off).
 //!   cargo run --release -p mtc-vision --example aim_readout_place -- <session> [<session> ...]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::layout::{Placement, UiLayout, remap};
@@ -35,7 +35,7 @@ fn client_origin(img: &RgbImage, _size: (u32, u32)) -> (i32, i32) {
 fn main() {
     let (ax, ay, aw, ah) = AimReader::new().wanted_region((0, 0));
     for id in std::env::args().skip(1) {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut readers: std::collections::BTreeMap<(u32, u32, u32), AimReader> = Default::default();
         for meta in &session.frames {
             let g = &meta.geometry;

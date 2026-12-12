@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_MAP_OPTIONS_READ, ID2D1Bitmap1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush,
+    ID2D1Geometry, ID2D1PathGeometry1, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -103,9 +103,6 @@ pub struct Graphics {
     /// Rendering for strip labels and values, matched to the readout's (`text_params`).
     label_params: IDWriteRenderingParams,
     value_params: IDWriteRenderingParams,
-    /// No grid fitting, anti-aliased both ways, no contrast boost: how the game draws its small UI
-    /// text (fitted glyph by glyph on captured frames).
-    unhinted_params: IDWriteRenderingParams,
     devices: RefCell<Devices>,
 }
 
@@ -116,13 +113,9 @@ impl Graphics {
             let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = load_fonts(&dwrite, font_dir).ok().and_then(|c| c.cast::<IDWriteFontCollection>().ok());
             let (label_params, value_params) = text_params(&dwrite)?;
-            let unhinted_params = {
-                use windows::Win32::Graphics::DirectWrite::{DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC};
-                dwrite.CreateCustomRenderingParams(1.0, 0.0, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, DWRITE_GRID_FIT_MODE_DISABLED)?.cast::<IDWriteRenderingParams>()?
-            };
             let devices = RefCell::new(Devices::new(&factory)?);
             let fallback = chinese_fallback(&dwrite).ok();
-            Ok(Rc::new(Self { factory, dwrite, fonts, fallback, label_params, value_params, unhinted_params, devices }))
+            Ok(Rc::new(Self { factory, dwrite, fonts, fallback, label_params, value_params, devices }))
         }
     }
 
@@ -375,6 +368,16 @@ impl Surface {
         unsafe { self.graphics.devices.borrow().dcomp.Commit() }
     }
 
+    /// Opens the surface (`start`), runs `draw`, and always closes it (`end`) even if `draw` fails.
+    pub fn started<T>(&self, draw: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+        self.start()?;
+        let drawn = draw();
+        let ended = self.end();
+        let value = drawn?;
+        ended?;
+        Ok(value)
+    }
+
     /// `begin` for any surface; a layered one opens its DirectComposition surface for drawing.
     pub fn start(&self) -> windows::core::Result<()> {
         let Output::Layered { surface, size, origin, .. } = &self.output else {
@@ -509,6 +512,11 @@ impl Surface {
         Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: px * (1.0 - k) + sx, M32: py * (1.0 - k) + sy }
     }
 
+    /// The scale drawings are made at.
+    pub fn scale(&self) -> f32 {
+        self.scale.get()
+    }
+
     /// The scale the next drawings (from `begin`) are made at, about the surface's top-left.
     pub fn set_scale(&self, k: f32) {
         self.scale.set(k);
@@ -580,22 +588,6 @@ impl Surface {
                 let r = D2D_RECT_F { left: rect.left + dx, top: rect.top + dy, right: rect.right + dx, bottom: rect.bottom + dy };
                 self.context.DrawText(&wide, format, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
-            self.brush.SetColor(&color);
-            self.context.DrawText(&wide, format, &rect, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            self.context.SetTextRenderingParams(None);
-        }
-    }
-
-    /// Text without a shadow in the readout values' rendering (`mode` 0: anti-aliased both ways),
-    /// the labels' (1: horizontally only) or without grid fitting (2: the game's small UI text).
-    pub fn plain_text(&self, s: &str, format: &IDWriteTextFormat, rect: D2D_RECT_F, color: D2D1_COLOR_F, mode: u8) {
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            self.context.SetTextRenderingParams(match mode {
-                1 => &self.graphics.label_params,
-                2 => &self.graphics.unhinted_params,
-                _ => &self.graphics.value_params,
-            });
             self.brush.SetColor(&color);
             self.context.DrawText(&wide, format, &rect, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             self.context.SetTextRenderingParams(None);
@@ -794,6 +786,14 @@ impl Surface {
         unsafe { self.context.PopAxisAlignedClip() }
     }
 
+    /// Runs `draw` clipped to `rect`, always popping the clip even if `draw` fails.
+    pub fn clipped<T>(&self, rect: D2D_RECT_F, draw: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+        self.push_clip(rect);
+        let result = draw();
+        self.pop_clip();
+        result
+    }
+
     /// Circle outline of stroke `width`, centred on the radius.
     pub fn ring(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F, width: f32) {
         unsafe {
@@ -911,17 +911,6 @@ impl Surface {
         Ok(())
     }
 
-    /// A line from `a` to `b` fading out at both ends (full along its middle half), over a dark
-    /// halo `width` + 2 wide.
-    pub fn rail(&self, a: (f32, f32), b: (f32, f32), color: D2D1_COLOR_F, width: f32, halo: D2D1_COLOR_F) -> windows::core::Result<()> {
-        let m = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-        for (c, w) in [(halo, width + 2.0), (color, width)] {
-            self.faded_line(a, m, c, w, 0.5)?;
-            self.faded_line(b, m, c, w, 0.5)?;
-        }
-        Ok(())
-    }
-
     /// Premultiplied BGRA pixels, `width` × `height`, kept as a bitmap of the surface's device
     /// (for `draw_turned`); made again after a device loss.
     pub fn picture(&self, bgra: &[u8], width: u32, height: u32) -> windows::core::Result<Kept> {
@@ -994,6 +983,85 @@ impl Surface {
         }
     }
 
+    /// A kept picture stretched into `dest`, mirrored left to right when `flip`, at `opacity`.
+    pub fn bitmap(&self, kept: &Kept, dest: D2D_RECT_F, opacity: f32, flip: bool) {
+        use windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+        unsafe {
+            let mut t = Matrix3x2::default();
+            self.context.GetTransform(&mut t);
+            if flip {
+                // Mirrored about the middle of `dest`, then as the surface draws.
+                let m31 = (dest.left + dest.right) * t.M11 + t.M31;
+                self.context.SetTransform(&Matrix3x2 { M11: -t.M11, M12: -t.M12, M21: t.M21, M22: t.M22, M31: m31, M32: t.M32 });
+            }
+            self.context.DrawBitmap(&kept.bitmap, Some(&dest), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            self.context.SetTransform(&t);
+        }
+    }
+
+    /// Closed polygon filled from `top` at its highest point to `bottom` at its lowest.
+    pub fn gradient_polygon(&self, points: &[(f32, f32)], top: D2D1_COLOR_F, bottom: D2D1_COLOR_F) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+        use windows::Win32::Graphics::Direct2D::{ID2D1RenderTarget, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES};
+        let (high, low) = points.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom }];
+        let geometry = self.geometry(points)?;
+        unsafe {
+            let collection = ID2D1RenderTarget::CreateGradientStopCollection(&self.context, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: points[0].0, Y: high }, endPoint: Vector2 { X: points[0].0, Y: low.max(high + 1.0) } };
+            let brush = self.context.CreateLinearGradientBrush(&props, None, &collection)?;
+            self.context.FillGeometry(&geometry, &brush, None);
+        }
+        Ok(())
+    }
+
+    fn geometry(&self, points: &[(f32, f32)]) -> windows::core::Result<ID2D1PathGeometry1> {
+        unsafe {
+            let geometry = self.graphics.factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(Vector2 { X: points[0].0, Y: points[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for p in &points[1..] {
+                sink.AddLine(Vector2 { X: p.0, Y: p.1 });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(geometry)
+        }
+    }
+
+    /// Clips drawing to the inside of the polygon until `pop_mask`.
+    pub fn push_mask(&self, points: &[(f32, f32)]) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1};
+        let geometry: ID2D1Geometry = self.geometry(points)?.cast()?;
+        let mut layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F { left: f32::MIN, top: f32::MIN, right: f32::MAX, bottom: f32::MAX },
+            geometricMask: std::mem::ManuallyDrop::new(Some(geometry)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.context.PushLayer(&layer, None);
+            // The context keeps its own hold of the geometry while the layer is on.
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        }
+        Ok(())
+    }
+
+    pub fn pop_mask(&self) {
+        unsafe { self.context.PopLayer() }
+    }
+
+    /// Runs `draw` masked to the inside of `points`, always popping the layer even if `draw` fails.
+    pub fn masked<T>(&self, points: &[(f32, f32)], draw: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+        self.push_mask(points)?;
+        let result = draw();
+        self.pop_mask();
+        result
+    }
+
     /// A straight line, without the path geometry `polyline` builds.
     pub fn line(&self, a: (f32, f32), b: (f32, f32), color: D2D1_COLOR_F, width: f32) {
         unsafe {
@@ -1035,6 +1103,32 @@ impl Surface {
                 self.context.FillGeometry(&geometry, &self.brush, None);
             }
             if let Some((color, width)) = stroke {
+                self.brush.SetColor(&color);
+                self.context.DrawGeometry(&geometry, &self.brush, width, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Closed outlines as one shape (a loop inside another is a hole), filled and then stroked
+    /// with each of `strokes` in turn.
+    pub fn region(&self, loops: &[Vec<(f32, f32)>], fill: Option<D2D1_COLOR_F>, strokes: &[(D2D1_COLOR_F, f32)]) -> windows::core::Result<()> {
+        unsafe {
+            let geometry = self.graphics.factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            for points in loops.iter().filter(|l| l.len() >= 3) {
+                sink.BeginFigure(Vector2 { X: points[0].0, Y: points[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+                for p in &points[1..] {
+                    sink.AddLine(Vector2 { X: p.0, Y: p.1 });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink.Close()?;
+            if let Some(color) = fill {
+                self.brush.SetColor(&color);
+                self.context.FillGeometry(&geometry, &self.brush, None);
+            }
+            for &(color, width) in strokes {
                 self.brush.SetColor(&color);
                 self.context.DrawGeometry(&geometry, &self.brush, width, None);
             }

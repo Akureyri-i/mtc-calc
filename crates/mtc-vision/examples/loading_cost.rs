@@ -50,7 +50,7 @@ fn main() {
     // Streamed: a recording's frames are loaded one at a time.
     let inputs: Box<dyn Iterator<Item = (mtc_dataset::image::RgbImage, mtc_dataset::FrameMeta, String)>> = match args.first().filter(|a| !a.starts_with("--")) {
         Some(id) => {
-            let session = mtc_dataset::Session::open(mtc_dataset::datasets_dir().join("raw").join(id)).expect("session");
+            let session = mtc_dataset::Session::open(mtc_dataset::raw_dir().join(id)).expect("session");
             let mut metas: Vec<_> = session.frames.to_vec();
             metas.sort_by_key(|m| m.t_ms);
             Box::new(metas.into_iter().step_by(every).map(move |m| (mtc_dataset::image::RgbImage::load_png(&session.frame_path(&m)).expect("frame"), m.clone(), m.file.clone())))
@@ -65,8 +65,8 @@ fn main() {
         let (rx, ry, rw, rh) = LOADING_REGION;
         let view = full.sub(origin.0 + rx, origin.1 + ry, rw as u32, rh as u32);
         let label_x = match aim.read(&full, origin) {
-            AimResult::Read(r) => Some(r.label_x),
-            AimResult::Unreadable { label_x, .. } => Some(label_x),
+            AimResult::Read(r) => Some(r.anchor_x),
+            AimResult::Unreadable { anchor_x, .. } => Some(anchor_x),
             AimResult::Absent => None,
         };
         let (menu, t0) = time(|| read_menu(&view, origin));
@@ -77,7 +77,7 @@ fn main() {
         let (_, t5) = time(|| countdown.then(|| countdown_progress(&view, origin)));
         let (label, t7) = time(|| read_weapon_label(&view, origin, &reader));
         let weapons = label.as_deref().map(|l| ammo.label_weapons(l)).unwrap_or_default();
-        let t8 = menu.as_ref().map(|m| time(|| read_card_texts_among(&view, origin, m, &reader, &|| ammo.card_velocities(&weapons), &|v| ammo.card_texts(&weapons, v))).1);
+        let t8 = menu.as_ref().map(|m| time(|| read_card_texts_among(&view, origin, m, &reader, &|| ammo.card_velocities(&weapons), &|v| ammo.card_texts(&weapons, v), &mtc_vision::layout::Screen { view, placement: mtc_vision::layout::Placement::new(origin, mtc_vision::layout::UiLayout::REFERENCE) })).1);
         let t9 = menu.as_ref().map(|m| time(|| read_card_texts(&view, origin, m, &reader)).1);
         let t6 = t8;
         let shown = menu.is_some();

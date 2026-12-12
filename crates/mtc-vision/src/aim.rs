@@ -22,6 +22,7 @@
 
 use serde::Deserialize;
 
+use crate::game_font::{Drawn, GameFont, Weight};
 use crate::map::raster::{Plane, resize};
 use crate::view::FrameView;
 
@@ -190,22 +191,30 @@ const INF: f32 = 1e30;
 
 /// How large the readout's text is drawn at the current configuration, relative to the reference
 /// (150 %, 2560×1334), once the frame is mapped to the reference geometry: (x, y) scale of the
-/// labels and of the value lines' digits. Measured per configuration, never searched at run time.
+/// labels and of the value lines' digits, plus the screen line heights (px) of the label (size 10)
+/// and digits (size 14) used to render hinted templates from [`GameFont`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextScale {
     pub label: (f32, f32),
     pub digits: (f32, f32),
+    pub lines: (i32, i32),
 }
 
 impl TextScale {
     pub const REFERENCE: Self = Self {
         label: (1.0, 1.0),
         digits: (1.0, 1.0),
+        lines: (16, 22),
     };
 
     /// Labels and digits both `factor` times as large.
     pub fn times(self, factor: f32) -> Self {
-        Self { label: (self.label.0 * factor, self.label.1 * factor), digits: (self.digits.0 * factor, self.digits.1 * factor) }
+        let line = |l: i32| (((l - 1) as f32 * factor).floor() as i32 + 1).max(8);
+        Self {
+            label: (self.label.0 * factor, self.label.1 * factor),
+            digits: (self.digits.0 * factor, self.digits.1 * factor),
+            lines: (line(self.lines.0), line(self.lines.1)),
+        }
     }
 }
 
@@ -216,7 +225,7 @@ impl std::str::FromStr for TextScale {
     fn from_str(s: &str) -> Result<Self, String> {
         let f: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>().map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
         match f[..] {
-            [lx, ly, dx, dy] => Ok(Self { label: (lx, ly), digits: (dx, dy) }),
+            [lx, ly, dx, dy] => Ok(Self { label: (lx, ly), digits: (dx, dy), lines: Self::REFERENCE.lines }),
             _ => Err(format!("four numbers, got {}", f.len())),
         }
     }
@@ -249,13 +258,6 @@ pub enum AimResult {
     Read(AimReading),
 }
 
-#[derive(Deserialize)]
-struct ShapeFile {
-    label: Vec<Vec<f32>>,
-    az_label: Vec<Vec<f32>>,
-    glyphs: Vec<GlyphRows>,
-}
-
 /// The labels as the game draws them translated to Chinese, at the reference size
 /// (`tools/vision/make_foreign_labels.py`).
 #[derive(Deserialize)]
@@ -279,12 +281,6 @@ pub struct ForeignLabels {
     pub found: bool,
 }
 
-#[derive(Deserialize)]
-struct GlyphRows {
-    char: char,
-    rows: Vec<Vec<f32>>,
-}
-
 /// A symbol's glyph over the digit band rows, drawn at its own width and one pixel narrower and
 /// wider (the same glyph comes out a pixel narrower or wider at different sub-pixel positions):
 /// blurred, zero mean, unit norm.
@@ -301,11 +297,157 @@ struct Candidate {
     y: i32,
 }
 
+/// Reference digit height and baseline row in the value-line canvas (`ROWS + 2 * MARGIN` rows).
+const REF_DIGIT_H: usize = 13;
+const REF_BASE: usize = 18;
+/// Zero padding (px) around rendered label templates, matching the high-pass neighbourhood.
+const LABEL_PAD: usize = 2;
+
+/// Core inked row span (first row, last row) of a drawn glyph above coverage threshold `cut`.
+fn ink_row_span(d: &Drawn, cut: f32) -> (usize, usize) {
+    let first = (0..d.height).find(|&y| (0..d.width).any(|x| d.ink[y * d.width + x] > cut));
+    let last = (0..d.height).rfind(|&y| (0..d.width).any(|x| d.ink[y * d.width + x] > cut));
+    match (first, last) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (0, d.height.saturating_sub(1)),
+    }
+}
+
+/// Core inked height (px) of the readout digit `'0'` at screen line height `line`.
+pub(crate) fn digit_ink_height(line: i32) -> usize {
+    let zero = GameFont::get().glyph(Weight::Medium, '0', line, 0).expect("digit 0 in font");
+    let (a, b) = ink_row_span(&zero, 0.5);
+    (b - a + 1).max(1)
+}
+
+/// Bilinear sample of a [`Drawn`] glyph's ink plane (0 outside).
+fn sample_drawn(d: &Drawn, x: f32, y: f32) -> f32 {
+    if x < -1.0 || y < -1.0 || x > d.width as f32 || y > d.height as f32 {
+        return 0.0;
+    }
+    let at = |ix: i32, iy: i32| -> f32 {
+        if ix < 0 || iy < 0 || ix >= d.width as i32 || iy >= d.height as i32 {
+            0.0
+        } else {
+            d.ink[iy as usize * d.width + ix as usize]
+        }
+    };
+    let (fx, fy) = (x.floor(), y.floor());
+    let (ax, ay) = (x - fx, y - fy);
+    let (ix, iy) = (fx as i32, fy as i32);
+    let top = at(ix, iy) * (1.0 - ax) + at(ix + 1, iy) * ax;
+    let bottom = at(ix, iy + 1) * (1.0 - ax) + at(ix + 1, iy + 1) * ax;
+    top * (1.0 - ay) + bottom * ay
+}
+
+/// Renders one readout label (`"Elevation"` or `"Azimuth"`) from [`GameFont`] at `line` as a
+/// raw unpadded ink plane (0–255).
+fn render_label_ink(text: &str, line: i32) -> Plane {
+    let d = GameFont::get().text(Weight::Regular, text, line, 0).expect("readout label in font");
+    let mut p = Plane::new(d.width.max(1), d.height.max(1));
+    for y in 0..d.height {
+        for x in 0..d.width {
+            p.data[y * p.width + x] = d.ink[y * d.width + x] * 255.0;
+        }
+    }
+    p
+}
+
+/// Pads `p` on all four sides with `pad` zero pixels (matching the label high-pass neighbourhood).
+fn pad_plane(p: &Plane, pad: usize) -> Plane {
+    let (w, h) = (p.width + 2 * pad, p.height + 2 * pad);
+    let mut out = Plane::new(w, h);
+    for y in 0..p.height {
+        for x in 0..p.width {
+            out.data[(y + pad) * w + (x + pad)] = p.data[y * p.width + x];
+        }
+    }
+    out
+}
+
+/// Builds the 14 value-line glyph templates and their ink totals from [`GameFont`] for screen line
+/// height `line`: digits are drawn at the reference height (`REF_DIGIT_H` px native, avoiding
+/// upscale blur of small counters), while signs and punctuation are drawn at `line` and normalised
+/// to `'0'`'s hinted height at `line` so their light-hinted proportions (`+`, `-`, `.`, `°`) match
+/// what Roblox draws there.
+fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, [f32; 14]) {
+    let font = GameFont::get();
+    let ref_line = TextScale::REFERENCE.lines.1;
+    let zero_at = |l: i32| {
+        let z = font.glyph(Weight::Medium, '0', l, 0).expect("digit 0 in font");
+        let (a, b) = ink_row_span(&z, 0.5);
+        let h0 = (b - a + 1).max(1) as f32;
+        let bot0 = z.top as f32 + b as f32;
+        (REF_DIGIT_H as f32 / h0, bot0)
+    };
+    let (ky_ref, bot_ref) = zero_at(ref_line);
+    let (ky_line, bot_line) = zero_at(line);
+    let kx_line = GameFont::em(ref_line) / GameFont::em(line);
+    let (lo, hi) = (REF_BASE + 1 - REF_DIGIT_H - 4, REF_BASE + 2);
+    let ph = hi - lo;
+
+    let mut glyphs = Vec::with_capacity(SYMBOLS.len());
+    let mut ink = [0.0f32; 14];
+    for (i, &ch) in SYMBOLS.iter().enumerate() {
+        let d_ref = font.glyph(Weight::Medium, ch, ref_line, 0).expect("ref readout symbol in font");
+        let ref_max = d_ref.ink.iter().copied().fold(0.0f32, f32::max).max(1e-3);
+        let ref_cols: Vec<usize> = (0..d_ref.width)
+            .filter(|&x| (0..d_ref.height).any(|y| d_ref.ink[y * d_ref.width + x] / ref_max > 0.3))
+            .collect();
+        let (rc0, rc1) = match (ref_cols.first(), ref_cols.last()) {
+            (Some(&a), Some(&b)) => (a, b),
+            _ => (0, d_ref.width.saturating_sub(1)),
+        };
+        let tw = (rc1 - rc0 + 1).max(2);
+        let (d, ky, bot0, kx) = if ch.is_ascii_digit() {
+            (d_ref.clone(), ky_ref, bot_ref, 1.0f32)
+        } else {
+            (font.glyph(Weight::Medium, ch, line, 0).expect("readout symbol in font"), ky_line, bot_line, kx_line)
+        };
+        let max_ink = d.ink.iter().copied().fold(0.0f32, f32::max).max(1e-3);
+        let x_start = (d_ref.left as f32 + rc0 as f32) / kx - d.left as f32;
+        let src_w = tw as f32 / kx;
+
+        let make_patch = |w: usize| -> Plane {
+            let mut patch = Plane::new(w, ph);
+            for r in 0..ph {
+                let canvas_row = (lo + r) as f32;
+                let src_y = bot0 + 0.5 + (canvas_row - REF_BASE as f32 - 0.5) / ky - d.top as f32;
+                for col in 0..w {
+                    let src_x = x_start + (col as f32 + 0.5) * src_w / w as f32 - 0.5;
+                    patch.data[r * w + col] = (sample_drawn(&d, src_x, src_y) / max_ink).clamp(0.0, 1.0);
+                }
+            }
+            patch
+        };
+
+        let natural = make_patch(tw);
+        ink[i] = natural.data.iter().sum();
+
+        let widths = [tw.saturating_sub(1).max(2), tw, tw + 1]
+            .into_iter()
+            .fold(Vec::new(), |mut v: Vec<usize>, w| {
+                if !v.contains(&w) {
+                    v.push(w);
+                }
+                v
+            })
+            .into_iter()
+            .map(|w| {
+                let patch = if w == tw { natural.clone() } else { make_patch(w) };
+                let (mut t, ss) = centred(blur(&patch, GLYPH_BLUR));
+                let n = ss.sqrt().max(1e-6);
+                t.data.iter_mut().for_each(|v| *v /= n);
+                t
+            })
+            .collect();
+        glyphs.push(GlyphPatch { widths });
+    }
+    (glyphs, ink)
+}
+
 pub struct AimReader {
     scale: TextScale,
-    /// The labels as harvested (lowest channel), for rebuilding at another scale.
-    label_src: Plane,
-    az_src: Plane,
     /// The translated labels (`ForeignFile`), and prepared at this scale: the elevation label at
     /// half and full resolution as the label search prepares its strip, the azimuth one blurred.
     foreign_src: (Plane, Plane),
@@ -321,6 +463,8 @@ pub struct AimReader {
     glyphs: Vec<GlyphPatch>,
     /// Each symbol's template ink (sum of its mean coverage).
     ink: [f32; 14],
+    /// Line height (px) that `glyphs` were built for, avoiding redundant rebuilds.
+    glyphs_line: i32,
     /// Template digit height and the canvas row of the digits' bottom.
     digit_h: usize,
     base: usize,
@@ -518,8 +662,9 @@ impl Area {
 
     /// The frame columns `x0..x1` of this area (within it).
     fn columns(&self, x0: i32, x1: i32) -> Self {
-        let (a, b) = ((x0 - self.x0).max(0) as usize, ((x1 - self.x0).max(0) as usize).min(self.w));
-        let w = b.saturating_sub(a).max(1).min(self.w);
+        let a = ((x0 - self.x0).max(0) as usize).min(self.w.saturating_sub(1));
+        let b = ((x1 - self.x0).max(0) as usize).min(self.w);
+        let w = b.saturating_sub(a).max(1).min(self.w - a);
         let cut = |plane: &[f32]| -> Vec<f32> {
             if plane.is_empty() {
                 return Vec::new();
@@ -573,8 +718,9 @@ impl Area {
             let bottom = plane[jy * w + ix] * (1.0 - ax) + plane[jy * w + jx] * ax;
             top * (1.0 - ay) + bottom * ay
         };
-        // A whole-pixel offset (the reference size) is read straight from the planes.
-        let whole = (offset.0.fract() == 0.0 && offset.1.fract() == 0.0).then(|| (offset.0 as usize, offset.1 as usize));
+        // A whole-pixel non-negative offset (the reference size) is read straight from the planes.
+        let whole = (offset.0 >= 0.0 && offset.1 >= 0.0 && offset.0.fract() == 0.0 && offset.1.fract() == 0.0)
+            .then(|| (offset.0 as usize, offset.1 as usize));
         let mut data = vec![0.0f32; w * h];
         for y in 0..h {
             for x in 0..w {
@@ -1203,69 +1349,10 @@ impl AimReader {
     }
 
     pub fn with_scale(scale: TextScale) -> Self {
-        let file: ShapeFile = serde_json::from_str(include_str!("../assets/aim_shape.json"))
-            .expect("aim shape asset");
-        // Glyph templates: mean coverage canvases (rows = ROWS + 2·MARGIN, GW wide).
-        let mut canvases: Vec<Plane> = vec![Plane::new(GW, ROWS + 2 * MARGIN); SYMBOLS.len()];
-        for g in &file.glyphs {
-            let i = SYMBOLS
-                .iter()
-                .position(|&s| s == g.char)
-                .expect("known symbol");
-            canvases[i] = plane_of(&g.rows);
-        }
-        let zero = &canvases[0];
-        let ink_rows: Vec<usize> = (0..zero.height)
-            .filter(|&y| (0..zero.width).any(|x| zero.at(x, y) > 0.5))
-            .collect();
-        let (digit_h, base) = (
-            ink_rows.last().expect("digit ink") - ink_rows[0] + 1,
-            *ink_rows.last().expect("digit ink"),
-        );
-        let (lo, hi) = (base + 1 - digit_h - 4, base + 2);
-        let glyphs = canvases
-            .iter()
-            .map(|c| {
-                let max = c.data.iter().copied().fold(0.0f32, f32::max).max(1e-3);
-                let norm = Plane {
-                    data: c.data.iter().map(|v| (v / max).clamp(0.0, 1.0)).collect(),
-                    ..c.clone()
-                };
-                let cols: Vec<usize> = (0..GW)
-                    .filter(|&x| (0..norm.height).any(|y| norm.at(x, y) > 0.3))
-                    .collect();
-                let (c0, c1) = (cols[0], *cols.last().expect("glyph columns"));
-                let tw = c1 - c0 + 1;
-                let patch = sub_plane(&norm, c0, lo, tw, hi - lo);
-                let widths = [tw.saturating_sub(1).max(2), tw, tw + 1]
-                    .into_iter()
-                    .fold(Vec::new(), |mut v: Vec<usize>, w| {
-                        if !v.contains(&w) {
-                            v.push(w);
-                        }
-                        v
-                    })
-                    .into_iter()
-                    .map(|w| {
-                        let (mut t, ss) =
-                            centred(blur(&resize(&patch, w, patch.height), GLYPH_BLUR));
-                        let n = ss.sqrt().max(1e-6);
-                        t.data.iter_mut().for_each(|v| *v /= n);
-                        t
-                    })
-                    .collect();
-                GlyphPatch { widths }
-            })
-            .collect();
-        let mut ink = [0.0f32; 14];
-        for (i, c) in canvases.iter().enumerate() {
-            ink[i] = c.data.iter().sum();
-        }
+        let (glyphs, ink) = build_glyphs(scale.lines.1);
         let empty = (Plane::new(1, 1), 0.0);
         let mut reader = Self {
             scale,
-            label_src: plane_of(&file.label),
-            az_src: plane_of(&file.az_label),
             foreign_src: {
                 let f: ForeignFile = serde_json::from_str(include_str!("../assets/foreign_labels.json")).expect("foreign labels asset");
                 (plane_of(&f.elevation), plane_of(&f.azimuth))
@@ -1278,8 +1365,9 @@ impl AimReader {
             az: Plane::new(1, 1),
             glyphs,
             ink,
-            digit_h,
-            base,
+            glyphs_line: scale.lines.1,
+            digit_h: REF_DIGIT_H,
+            base: REF_BASE,
             last: None,
             last_corrected: false,
             shadow_offsets: Vec::new(),
@@ -1296,33 +1384,44 @@ impl AimReader {
         reader
     }
 
-    /// The configuration's text scale; the label templates are redrawn for it.
+    /// The configuration's text scale; the label and glyph templates are redrawn for it.
     pub fn set_scale(&mut self, scale: TextScale) {
         self.scale = scale;
+        if self.glyphs_line != scale.lines.1 {
+            (self.glyphs, self.ink) = build_glyphs(scale.lines.1);
+            self.glyphs_line = scale.lines.1;
+        }
         let (sx, sy) = scale.label;
-        let b = blur(&self.label_src, LABEL_BLUR);
+        // Render English labels at the screen's hinted line height, resize the inked glyph box to
+        // reference geometry (`ref_box * scale.label`), then add `LABEL_PAD` zero margin so the
+        // border does not compress the ink.
+        let ref_elev = render_label_ink("Elevation", TextScale::REFERENCE.lines.0);
+        let ref_az = render_label_ink("Azimuth", TextScale::REFERENCE.lines.0);
+        let elev_src = render_label_ink("Elevation", scale.lines.0);
+        let az_src = render_label_ink("Azimuth", scale.lines.0);
+        let elev_w = ((ref_elev.width as f32 * sx).round() as usize).max(6);
+        let elev_h = ((ref_elev.height as f32 * sy).round() as usize).max(4);
+        let elev_padded = pad_plane(&resize(&elev_src, elev_w, elev_h), LABEL_PAD);
+        let b = blur(&elev_padded, LABEL_BLUR);
         let ramp = blur(&b, LABEL_HIGHPASS);
-        let prepared = Plane {
+        let t = Plane {
             data: b.data.iter().zip(&ramp.data).map(|(a, r)| a - r).collect(),
             ..b
         };
-        let t = resize(
-            &prepared,
-            (prepared.width as f32 * sx).round() as usize,
-            (prepared.height as f32 * sy).round() as usize,
-        );
         self.label_half = centred(resize(&t, t.width.div_ceil(2), t.height.div_ceil(2)));
         self.label = centred(t);
-        let az = blur(&self.az_src, LABEL_BLUR);
-        self.az = resize(
-            &az,
-            ((az.width as f32 * sx).round() as usize).max(8),
-            ((az.height as f32 * sy).round() as usize).max(6),
-        );
+        let az_w = ((ref_az.width as f32 * sx).round() as usize).max(6);
+        let az_h = ((ref_az.height as f32 * sy).round() as usize).max(4);
+        self.az = blur(&pad_plane(&resize(&az_src, az_w, az_h), LABEL_PAD), LABEL_BLUR);
+
         let b = blur(&self.foreign_src.0, LABEL_BLUR);
         let ramp = blur(&b, LABEL_HIGHPASS);
         let prepared = Plane { data: b.data.iter().zip(&ramp.data).map(|(a, r)| a - r).collect(), ..b };
-        let t = resize(&prepared, (prepared.width as f32 * sx).round() as usize, (prepared.height as f32 * sy).round() as usize);
+        let t = resize(
+            &prepared,
+            ((prepared.width as f32 * sx).round() as usize).max(1),
+            ((prepared.height as f32 * sy).round() as usize).max(1),
+        );
         self.foreign_half = centred(resize(&t, t.width.div_ceil(2), t.height.div_ceil(2)));
         self.foreign_full = centred(t);
         let az = blur(&self.foreign_src.1, LABEL_BLUR);
@@ -2356,6 +2455,26 @@ impl AimReader {
         match self.read(view, client_origin) {
             AimResult::Read(r) => Some((r.elevation_text, r.azimuth_text)),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_templates_keep_hinted_heights_and_reference_widths() {
+        assert_eq!(digit_ink_height(22), REF_DIGIT_H);
+        assert_eq!(digit_ink_height(21), 12);
+        assert_eq!(digit_ink_height(15), 9);
+        assert_eq!(digit_ink_height(14), 8);
+        let (ref_glyphs, _) = build_glyphs(TextScale::REFERENCE.lines.1);
+        let ref_widths: Vec<usize> = ref_glyphs.iter().map(|g| g.widths[g.widths.len() / 2].width).collect();
+        for line in [14, 15, 16, 17, 21, 22] {
+            let (glyphs, _) = build_glyphs(line);
+            let widths: Vec<usize> = glyphs.iter().map(|g| g.widths[g.widths.len() / 2].width).collect();
+            assert_eq!(widths, ref_widths, "line {line}");
         }
     }
 }

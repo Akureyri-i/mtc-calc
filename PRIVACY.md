@@ -32,16 +32,16 @@ the calculator's icon in the notification area.
 
 On first use, and later to check for updates, the calculator downloads:
 
-- map pictures and heightmaps from `maps.artillery-calculator.com`, the map service of the original
-  artillery calculator, the first time each map is used and only for files not already on your
-  computer;
-- weapon and ammunition data from `data.multicrew.wiki`, the MTC wiki's data service;
-- terrain layers from `data.mtc-calc.dev`, run by this project.
+- map data (terrain, buildings and trees on the map, map pictures) from `data.mtc-calc.dev`, run
+  by this project, the first time each map is used (map pictures after start), and only for files
+  not already on your computer;
+- for maps not yet provided there, map pictures and heightmaps from `maps.artillery-calculator.com`,
+  the map service of the original artillery calculator, and terrain layers from `data.mtc-calc.dev`;
+- weapon and ammunition data from `data.multicrew.wiki`, the MTC wiki's data service.
 
 When Windows is set to use a proxy (as the "system proxy" mode of many VPN clients does), the map
-pictures, heightmaps and terrain layers are downloaded through it, and directly if it cannot be
-reached. These requests carry nothing about you or your games. Like any website, the services see your IP
-address.
+data is downloaded through it, and directly if it cannot be reached. These requests carry nothing
+about you or your games. Like any website, the services see your IP address.
 
 ## Statistics (optional)
 
@@ -52,30 +52,39 @@ developers have not tested.
   *Send* or tick *Don't ask again*. Change it at any time in Settings, *DIAGNOSTICS*,
   *Share statistics*.
 - **What is sent**, every 10 minutes and when you quit, to `stats.mtc-calc.dev`:
-  - one record per shot: the map, weapon, shell and charge, the angles you fired at, when you
-    fired (seconds since the calculator started), the gun's
-    and the impact's positions on the map, the predicted and the actual landing, and how sure the
+  - one record per shot: the map, weapon, shell and charge, the ammo slot (1-based) and how many
+    same-trajectory shell types remained undecided, the angles you fired at, when you
+    fired (seconds since the calculator started), the gun barrel's health ring reading (0 to 1, when
+    shown), the seat you sat in when the gun's position was read, the mean game frame interval (ms)
+    during the shot's flight, the gun's
+    and the impact's positions on the map, the predicted and the actual landing, the trajectory arc
+    length (m), and how sure the
     calculator was of each reading; how much the angle readout moved in the 2 seconds before the
     shot; since the previous shot, how many times you changed seat or sat in the driver's seat,
     how many times you pressed UPDATE GUN and how far the gun moved; how far the gun position the
     firing solution used was from where the gun was, and how many shots ago it was set; the
     selected target's position and the angles the solution gave for it; where the shell was
     recognised from (the loading card, the ammo bar's icon, the data, or your pick) and whether you
-    picked the charge; whether the shot flew the low or the high arc, and whether and how far out
-    the heightmap's trees and houses stood in its path; for cluster shells, where on the map their
+    picked the charge; whether the shot flew the low or the high arc, the map data version and what
+    kind of surface or obstacle the predicted landing stopped on (ground, water or an obstacle
+    kind), and whether, what kind and how far out and from the line of fire trees, fences or other
+    obstacles stood in its path; for cluster shells, the predicted 90% footprint's length, width
+    and centre offset, where on the map their
     bomblets' landing marks showed around the predicted landing, as distances along and across the
     line of fire (their centre and spread to 0.1 m, and how much showed in each square of 20 m or
     more) and when each part first showed, and which map views the calculator read them on. With rocket launchers,
     automatic grenade launchers and other weapons that fire several rounds per loading, a press of
     the fire key that no landing was seen for is recorded too (the same, with no landing);
   - one record per run: the calculator's version and build, the Windows version, the graphics card's maker and whether it
-    is dedicated or integrated, the number of CPU threads, the window size and display scaling, how well it found things on screen (how far from where expected, how often each part (the angles, the weapon name, the ammo cards, the count under the ammo slots, the map's objective letters and markers, your arrow) was found and read and how the map was recognised, how often something was not found for a while, how often each problem the calculator tells you about (the game's text not English, the angles not found at the gunner seat, the map data failing to download, the map not recognised, Roblox running as administrator) came up and went away), the text sizes it settled on for the angle readout and the ammo cards, its CPU
+    is dedicated or integrated, the number of CPU threads, the window size, display scaling and
+    display refresh rate (Hz), how well it found things on screen (how far from where expected, how often each part (the angles, the weapon name, the ammo cards, the count under the ammo slots, the map's objective letters and markers, your arrow) was found and read and how the map was recognised, how often something was not found for a while, how often each problem the calculator tells you about (the game's text not English, the angles not found at the gunner seat, the map data failing to download, the map not recognised, Roblox running as administrator) came up and went away), the text sizes it settled on for the angle readout and the ammo cards, its CPU
     and memory use (and, at its peak, how much was its own, the graphics driver's, the heightmaps'
     and video memory), how often it could read the angles (in all and on each map) and how often a read was saved because they had not changed, the weapons and maps it recognised, weapon
     names it could not match (the game's text), the shells, charges and guns you picked by hand,
     what it had read for them, your seat then and what its reading was based on, counts of loads, shots and seat menu reads, how the map data downloads
     went (how many files were missing, arrived or failed, how fast, how often and how long a connection stalled,
-    how much of a file failing part way was lost, whether a proxy was used), how it captures the Roblox window (directly, or
+    how much of a file failing part way was lost, how many chunked-download blocks arrived, were
+    retried or were reused from an earlier run, whether a proxy was used), how it captures the Roblox window (directly, or
     picked in Windows' capture picker, with the error code when capturing it directly failed), your settings, and how many times it crashed.
 - **When the Roblox window cannot be captured at all**, the message saying so asks whether to send this to the developers
   (when statistics are already shared it is sent without asking). Only if you choose to send it, one record goes: besides

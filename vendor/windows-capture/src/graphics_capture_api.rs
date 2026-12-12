@@ -427,9 +427,13 @@ impl GraphicsCaptureApi {
     }
 
     /// Checks if the Windows Graphics Capture API is supported.
+    ///
+    /// `GraphicsCaptureSession::IsSupported` and `Direct3D11CaptureFramePool::Create` are part of
+    /// `UniversalApiContract` v6 (Windows 10 1803); newer session properties check their own
+    /// `IsPropertyPresent` guards below.
     #[inline]
     pub fn is_supported() -> Result<bool, Error> {
-        Ok(ApiInformation::IsApiContractPresentByMajor(&HSTRING::from("Windows.Foundation.UniversalApiContract"), 8)?
+        Ok(ApiInformation::IsApiContractPresentByMajor(&HSTRING::from("Windows.Foundation.UniversalApiContract"), 6)?
             && GraphicsCaptureSession::IsSupported()?)
     }
 

@@ -7,7 +7,7 @@ use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::bar::BarReader;
 
-/// (session, vehicle, cells, has_grenade) from the recording log; one session can show two
+/// (session, vehicle, cells and whether one is the smoke launcher's) from the recording log; one session can show two
 /// layouts when an addon changes the ammo (PzH 2000 with and without SMArt 155).
 const EXPECTED: &[(&str, &str, &[(usize, bool)])] = &[
     ("20261117-013111", "M109A6", &[(5, false)]),
@@ -45,14 +45,14 @@ fn layout_matches_vehicle() {
             let view = FrameView::rgb(&image.data, image.width, image.height);
             let origin = meta.geometry.client_in_frame();
             let origin = (origin.x, origin.y);
-            let label_x = match aim.read(&view, origin) {
-                AimResult::Read(r) => r.label_x,
-                AimResult::Unreadable { label_x, .. } => label_x,
+            let anchor_x = match aim.read(&view, origin) {
+                AimResult::Read(r) => r.anchor_x,
+                AimResult::Unreadable { anchor_x, .. } => anchor_x,
                 AimResult::Absent => continue,
             };
-            let layout = found.time(|| bar.layout(&view, origin, label_x));
+            let layout = found.time(|| bar.layout(&view, origin, anchor_x));
             let case = format!("{}/{}", session.info.id, meta.file);
-            let ok = layout.is_none_or(|l| layouts.contains(&(l.cells, l.has_grenade)));
+            let ok = layout.is_none_or(|l| layouts.iter().any(|&(cells, smoke)| (l.cells, l.shell_slots) == (cells, cells - 1 - usize::from(smoke))));
             wrong.check(&case, ok, || format!("{vehicle}: {layout:?}"));
             found.check(&case, layout.is_some(), || "no layout".into());
         }

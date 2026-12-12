@@ -1,32 +1,35 @@
 //! The count under a slot of the gunner's ammo bar: how many rounds the slot holds (a rocket pod's
-//! rockets, a gun's stowed shells). The game writes it near the slot's bottom right in its light
-//! Montserrat, widely spaced and right-aligned; some weapons add a smaller "/N" after it.
+//! rockets, a gun's stowed shells). The game writes it near the slot's bottom right in its Regular
+//! Montserrat at size 16, widely spaced in fixed-width digit slots (9 or 10 logical gunner units
+//! depending on Windows display scaling) and right-aligned; some weapons add a smaller size-11
+//! "/N" after it.
 //!
 //! The light ink is cut into runs of columns; runs about a digit tall are the count's digits (the
-//! "/N" is shorter), each matched by correlation against a digit template cut from recorded
-//! frames (`assets/count_digits.json`, `tools/vision/make_count_digits.py`), bottom-aligned. The
-//! digits are the tall runs read leftwards from the rightmost, while they match and sit a digit's
-//! spacing apart.
-
-use serde::Deserialize;
+//! "/N" is shorter), each matched by correlation against digit templates rendered from
+//! [`GameFont`] at the configuration's screen line height and mapped to the reference geometry,
+//! bottom-aligned. The digits are the tall runs read leftwards from the rightmost, while they
+//! match and sit a digit slot's spacing apart.
 
 use crate::bar::BarLayout;
-use crate::map::raster::{Plane, resize};
+use crate::game_font::{Drawn, GameFont, Weight};
+use crate::layout::UiLayout;
 use crate::view::FrameView;
 
 /// The count's area at the reference (client px): from the cell's left edge plus these, and these rows.
 const AREA_X: (i32, i32) = (20, 104);
 const AREA_Y: (i32, i32) = (1288, 1318);
-/// A digit's height and spacing at the reference (px); ink this share of a digit's height or taller
-/// is a digit (the "/N" after some counts is about two thirds of it).
-const DIGIT_HEIGHT: f32 = 15.0;
-const DIGIT_PITCH: f32 = 16.5;
-const TALL_SHARE: f32 = 0.8;
-/// A run wider than this share of the pitch is not one digit (a digit run into the shell icon).
+/// The count's main font size (logical gunner HUD units).
+const COUNT_FONT_SIZE: f64 = 16.0;
+/// One logical gunner HUD unit in reference pixels (`gunner_scale * 1.5` at the reference).
+const GUNNER_UNIT: f32 = 1.595_556;
+/// Reference digit height (px), used to scale the suffix thresholds.
+const REF_DIGIT_HEIGHT: f32 = 15.0;
+/// Ink this share of the rendered digit height or taller is a digit (the "/N" after some counts is
+/// about two thirds of it).
+const TALL_SHARE: f32 = 0.78;
+/// A run wider than this share of the maximum slot pitch is not one digit (a digit run into the
+/// shell icon).
 const MAX_WIDTH_SHARE: f32 = 0.95;
-/// Neighbouring digits' centres are a pitch apart, give or take this (px at the reference; a 1's
-/// flag puts its centre a little left): a thin line of the shell icon beside the count is no 1.
-const PITCH_SLACK: f32 = 4.0;
 /// Ink: this share of the way from the area's median grey to its brightest; and the brightest must
 /// be this bright (the count is white, on the slot's dark backing).
 const INK_SHARE: f32 = 0.6;
@@ -43,13 +46,35 @@ const MAX_DIGITS: usize = 3;
 /// baseline is at 22) and at least this tall is the "/N" after a count, not a speck of the icon.
 const SUFFIX_BOTTOM: f32 = 14.0;
 const SUFFIX_HEIGHT: f32 = 4.0;
+/// Ink coverage cutoff when trimming a rendered digit glyph to its core inked rows/columns.
+const TEMPLATE_INK_CUT: f32 = 0.45;
+/// Extra columns of background around the widest digit so correlation sees the stroke edges.
+const TEMPLATE_PAD_X: usize = 1;
 
-#[derive(Deserialize)]
-struct DigitFile {
-    width: usize,
-    height: usize,
-    /// Two hex digits a pixel, row by row.
-    grey: String,
+/// Logical gunner HUD units per main-digit slot across the five Windows DPI scales (100–200 %):
+/// 9 at 100 %, 125 %, and 200 %; 10 at 150 % and 175 %.
+fn slot_width_units(dpi: u32) -> f32 {
+    if (132..=180).contains(&dpi) { 10.0 } else { 9.0 }
+}
+
+/// Bilinear sample of a [`Drawn`] glyph's ink plane (0 outside).
+fn sample_drawn(d: &Drawn, x: f32, y: f32) -> f32 {
+    if x < -1.0 || y < -1.0 || x > d.width as f32 || y > d.height as f32 {
+        return 0.0;
+    }
+    let at = |ix: i32, iy: i32| -> f32 {
+        if ix < 0 || iy < 0 || ix >= d.width as i32 || iy >= d.height as i32 {
+            0.0
+        } else {
+            d.ink[iy as usize * d.width + ix as usize]
+        }
+    };
+    let (fx, fy) = (x.floor(), y.floor());
+    let (ax, ay) = (x - fx, y - fy);
+    let (ix, iy) = (fx as i32, fy as i32);
+    let top = at(ix, iy) * (1.0 - ax) + at(ix + 1, iy) * ax;
+    let bottom = at(ix, iy + 1) * (1.0 - ax) + at(ix + 1, iy + 1) * ax;
+    top * (1.0 - ay) + bottom * ay
 }
 
 struct Template {
@@ -59,21 +84,63 @@ struct Template {
     norm: f32,
 }
 
-impl Template {
-    fn from(file: &DigitFile, scale: f32) -> Self {
-        let grey: Vec<f32> = (0..file.width * file.height).map(|i| f32::from(u8::from_str_radix(&file.grey[2 * i..2 * i + 2], 16).expect("hex grey"))).collect();
-        let plane = Plane { width: file.width, height: file.height, data: grey };
-        let (w, h) = (((file.width as f32 * scale).round() as usize).max(4), ((file.height as f32 * scale).round() as usize).max(4));
-        let scaled = resize(&plane, w, h);
-        let mean = scaled.data.iter().sum::<f32>() / scaled.data.len() as f32;
-        let values: Vec<f32> = scaled.data.iter().map(|v| v - mean).collect();
-        let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
-        Self { width: w as i32, height: h as i32, values, norm }
-    }
+/// Renders all ten count digits (`'0'..='9'`) from [`GameFont`] at `line` px and resamples them by
+/// `upscale` into a shared `(tw, th)` bottom-aligned template box.
+fn build_templates(line: i32, upscale: f32) -> (Vec<Template>, f32) {
+    let font = GameFont::get();
+    let drawn: Vec<Drawn> = ('0'..='9')
+        .map(|ch| font.glyph(Weight::Regular, ch, line, 0).expect("count digit in font"))
+        .collect();
+    // Resample each glyph by `upscale` using exact pixel-centre mapping into its own inked span.
+    let resample_one = |d: &Drawn| -> (i32, i32, usize, usize, Vec<f32>) {
+        let span = |from: i32, len: usize| {
+            ((from as f32 * upscale).floor() as i32 - 1, ((from + len as i32) as f32 * upscale).ceil() as i32 + 1)
+        };
+        let val = |i: i32, j: i32| {
+            let sx = (i as f32 + 0.5) / upscale - 0.5 - d.left as f32;
+            let sy = (j as f32 + 0.5) / upscale - 0.5 - d.top as f32;
+            sample_drawn(d, sx, sy)
+        };
+        let (xs, ys) = (span(d.left, d.width), span(d.top, d.height));
+        let cols: Vec<i32> = (xs.0..xs.1).filter(|&x| (ys.0..ys.1).any(|y| val(x, y) > TEMPLATE_INK_CUT)).collect();
+        let rows: Vec<i32> = (ys.0..ys.1).filter(|&y| (xs.0..xs.1).any(|x| val(x, y) > TEMPLATE_INK_CUT)).collect();
+        let (x0, x1) = (*cols.first().unwrap_or(&xs.0), *cols.last().unwrap_or(&xs.0));
+        let (y0, y1) = (*rows.first().unwrap_or(&ys.0), *rows.last().unwrap_or(&ys.0));
+        let (w, h) = ((x1 - x0 + 1).max(1) as usize, (y1 - y0 + 1).max(1) as usize);
+        let mut buf = Vec::with_capacity(w * h);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                buf.push(val(x, y));
+            }
+        }
+        (x0, y1, w, h, buf)
+    };
+    let glyphs: Vec<(i32, i32, usize, usize, Vec<f32>)> = drawn.iter().map(resample_one).collect();
+    let tw = (glyphs.iter().map(|g| g.2).max().unwrap_or(4) + 2 * TEMPLATE_PAD_X).max(4);
+    let th = glyphs[0].3.max(4);
+    let templates = glyphs
+        .into_iter()
+        .map(|(_, _, gw, gh, buf)| {
+            let mut box_ink = vec![0.0f32; tw * th];
+            let x_off = (tw.saturating_sub(gw)) / 2;
+            for r in 0..gh.min(th) {
+                // Bottom-align each glyph inside the shared box.
+                let src_r = gh.saturating_sub(th) + r;
+                let dst_r = th.saturating_sub(gh) + r;
+                for c in 0..gw.min(tw) {
+                    box_ink[dst_r * tw + x_off + c] = buf[src_r * gw + c];
+                }
+            }
+            let mean = box_ink.iter().sum::<f32>() / box_ink.len() as f32;
+            let values: Vec<f32> = box_ink.iter().map(|v| v - mean).collect();
+            let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
+            Template { width: tw as i32, height: th as i32, values, norm }
+        })
+        .collect();
+    (templates, th as f32)
 }
 
-/// A count read: its value, its weakest digit's score and its digits' scores summed (what tells
-/// a template size that reads every digit from one that loses some).
+/// A count read: its value, its weakest digit's score and its digits' scores summed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Count {
     pub value: u32,
@@ -86,6 +153,9 @@ pub struct Count {
 
 pub struct CountReader {
     digits: Vec<Template>,
+    digit_height: f32,
+    pitch: f32,
+    pitch_range: (f32, f32),
     scale: f32,
 }
 
@@ -97,24 +167,35 @@ impl Default for CountReader {
 
 impl CountReader {
     pub fn new() -> Self {
-        Self::with_scale(1.0)
+        Self::for_layout(&UiLayout::REFERENCE, 1.0)
     }
 
-    /// The size the templates are drawn at.
+    /// Builds a count reader for display configuration `layout` and Roblox text size multiple
+    /// `factor` (1.0: default), drawing digits from [`GameFont`] at the game's rule line height
+    /// (size 16) and accepting the 9–10 logical-unit digit slot widths across Windows DPI scales
+    /// (±1 unit slack for live DPI switches and per-machine rounding).
+    pub fn for_layout(layout: &UiLayout, factor: f64) -> Self {
+        let line = layout.text_line_at(COUNT_FONT_SIZE, factor) as i32;
+        let upscale = (1.0 / layout.hud_scale()) as f32;
+        let (digits, digit_height) = build_templates(line, upscale);
+        let scale = digit_height / REF_DIGIT_HEIGHT;
+        let f = factor as f32;
+        let pitch = slot_width_units(layout.dpi) * GUNNER_UNIT * f;
+        // Across the 5 DPI scales, the game creates main-digit slots 9 or 10 logical units wide
+        // (±1 unit difference from measurement, plus up to ~1.5 px centre shift on a narrow "1").
+        let pitch_min = (8.0 * GUNNER_UNIT - 1.5) * f;
+        let pitch_max = (11.0 * GUNNER_UNIT + 2.5) * f;
+        Self { digits, digit_height, pitch, pitch_range: (pitch_min, pitch_max), scale }
+    }
+
+    /// The size the templates are drawn at relative to the reference.
     pub fn scale(&self) -> f32 {
         self.scale
     }
 
-    /// The digits' spacing at this size (px).
+    /// The digits' expected slot spacing at this configuration (reference px).
     pub fn pitch(&self) -> f32 {
-        DIGIT_PITCH * self.scale
-    }
-
-    /// `scale`: the count's text size against the reference's in the geometry it is read in.
-    pub fn with_scale(scale: f32) -> Self {
-        let file: std::collections::BTreeMap<String, DigitFile> = serde_json::from_str(include_str!("../assets/count_digits.json")).expect("count digits asset");
-        let digits = (0..10).map(|d| Template::from(&file[&d.to_string()], scale)).collect();
-        Self { digits, scale }
+        self.pitch
     }
 
     /// The count under `slot` of the bar `layout` (`None`: no count read there).
@@ -165,12 +246,13 @@ impl CountReader {
                 (None, None) => {}
             }
         }
-        let tall = |run: &(usize, usize, usize, usize)| (run.3 - run.2 + 1) as f32 >= TALL_SHARE * DIGIT_HEIGHT * self.scale;
-        let pitch = DIGIT_PITCH * self.scale;
-        // From the rightmost tall run leftwards: the digits, each a pitch left of the one before.
-        // Shorter ink is skipped: the "/N" right of the count, specks of the shell icon's fire. Its
-        // slash is as tall as a digit: with the "/N" seen, the first tall run may be no digit and is
-        // skipped then (only that one: a units digit not made out must not leave its tens read).
+        let tall = |run: &(usize, usize, usize, usize)| (run.3 - run.2 + 1) as f32 >= TALL_SHARE * self.digit_height;
+        let (pitch_min, pitch_max) = self.pitch_range;
+        // From the rightmost tall run leftwards: the digits, each a slot width left of the one
+        // before. Shorter ink is skipped: the "/N" right of the count, specks of the shell icon's
+        // fire. Its slash is as tall as a digit: with the "/N" seen, the first tall run may be no
+        // digit and is skipped then (only that one: a units digit not made out must not leave its
+        // tens read).
         let mut digits: Vec<(u32, f32)> = Vec::new();
         let mut right_of: Option<f32> = None;
         let mut units_x = 0.0;
@@ -182,7 +264,7 @@ impl CountReader {
                 continue;
             }
             let slash = std::mem::replace(&mut first_tall, false) && suffix;
-            if (run.1 - run.0) as f32 > MAX_WIDTH_SHARE * pitch {
+            if (run.1 - run.0) as f32 > MAX_WIDTH_SHARE * pitch_max {
                 if slash {
                     continue;
                 }
@@ -196,10 +278,10 @@ impl CountReader {
             };
             if let Some(next) = right_of {
                 let step = next - centre;
-                if step > pitch + PITCH_SLACK * self.scale {
+                if step > pitch_max {
                     break;
                 }
-                if step < pitch - PITCH_SLACK * self.scale {
+                if step < pitch_min {
                     return None;
                 }
             }
@@ -259,5 +341,24 @@ impl CountReader {
         order.sort_by(|&a, &b| scores[b].0.total_cmp(&scores[a].0));
         let (best, next) = (scores[order[0]], scores[order[1]].0);
         (best.0 >= MIN_SCORE && best.0 - next >= MIN_LEAD).then_some((order[0] as u32, best.0, best.1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_render_at_rule_size_and_dpi_slot_widths() {
+        let r = CountReader::new();
+        assert_eq!(r.digits.len(), 10);
+        assert!((r.digit_height - 15.0).abs() <= 1.0, "ref digit height {}", r.digit_height);
+        assert!((r.pitch() - 10.0 * GUNNER_UNIT).abs() < 0.01);
+        for (dpi, units) in [(96, 9.0), (120, 9.0), (144, 10.0), (168, 10.0), (192, 9.0)] {
+            let l = UiLayout { width: 2560, height: 1440, dpi };
+            let c = CountReader::for_layout(&l, 1.0);
+            assert!((c.pitch() - units * GUNNER_UNIT).abs() < 0.01, "dpi {dpi}");
+            assert!(c.pitch_range.0 < 9.0 * GUNNER_UNIT && c.pitch_range.1 > 10.0 * GUNNER_UNIT);
+        }
     }
 }

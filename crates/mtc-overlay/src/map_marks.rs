@@ -4,8 +4,8 @@
 //!
 //! - The selected target, the calculator's red target point: a red diamond around the game's, with
 //!   its blast drawn at map scale underneath — the damage reach and the kill radius of the current
-//!   shell, and for a cluster shell the area its submunitions cover (dashed). A selected objective
-//!   gets the red diamond outside its icon.
+//!   shell, or for a cluster shell the outlines where nine tenths and half of its bomblets come down
+//!   (`Zone`). A selected objective gets the red diamond outside its icon.
 //! - A marker whose diamond or label an objective icon covers: a white diamond and its label where
 //!   the game's are.
 //! - Every marker: its location precision at the lower right, mirroring the game's label at the
@@ -46,6 +46,7 @@ use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT
 
 use crate::render::{CapMetrics, Graphics, Surface, rgba};
 use crate::window;
+use crate::zone::{self, Zone};
 
 /// Space around the container for text (px).
 pub const MARGIN: i32 = 60;
@@ -105,25 +106,13 @@ pub struct Blast {
     pub kill_px: f32,
     /// Damage reach in metres, written when the circle hides under the diamond.
     pub reach_m: f32,
-    /// A cluster shell's bomblets: how far to either side of the line of fire they come down
-    /// (drawn instead of the blast; how far along it they go is not known).
-    pub spread: Option<Spread>,
 }
 
-/// A cluster shell's bomblets' lateral reach at the map's scale.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spread {
-    /// To either side of the line of fire (screen px, and m for its label).
-    pub half_px: f32,
-    pub half_m: f32,
-    /// The line of fire on screen (unit vector, gun to target).
-    pub dir: (f32, f32),
-}
-
-/// A cluster shell's lateral reach is drawn as a rail each side, this many times the half-width
-/// long each way along the line of fire (at least `SPREAD_RAIL_MIN_PX`), fading out at its ends.
-const SPREAD_RAIL_SHARE: f32 = 1.25;
-const SPREAD_RAIL_MIN_PX: f32 = 16.0;
+/// A footprint's outlines are labelled with their shares when it is at least this wide or tall (px);
+/// a label's room.
+const ZONE_LABEL_MIN_PX: f32 = 60.0;
+const ZONE_LABEL_W: f32 = 36.0;
+const ZONE_LABEL_H: f32 = 18.0;
 
 /// The charges' colours, Low to High: muted (saturation 0.39-0.58; the game keeps saturated
 /// colour for meaning — teams, markers, selection), at least 5:1 on the label plate, and apart
@@ -199,6 +188,8 @@ pub struct Planning {
     pub hover: Option<Hover>,
     /// Where the ground stops an arc to the selected target short of it (screen px).
     pub stopped: Option<(f32, f32)>,
+    /// There something that can be knocked down may stop it, not surely: an open bar, no line.
+    pub stopped_maybe: bool,
 }
 
 /// The map being dragged on V1: the marks keep up with the cursor between the HUD's frames, moved
@@ -213,14 +204,30 @@ pub struct PanFollow {
     /// How far the marks may move (px, left, up, right, down) before the map stops at its edge.
     pub limits: (f32, f32, f32, f32),
     /// Where (screen px) and when the button went down: the game moves the map only once the
-    /// cursor is `DRAG_THRESHOLD_PX` from there, and trails it by that much after.
+    /// cursor is `start_px` from there, and it trails the cursor by `lost_px` after.
     pub press: (f64, f64),
     pub pressed_at: std::time::Instant,
+    /// Screen px, by the display scaling (as the HUD's canvas has them).
+    pub start_px: f64,
+    pub lost_px: f64,
 }
 
-/// How far the cursor goes from the press before the game drags the map (screen px); the HUD's
-/// canvas uses the same (`mtc_vision::map::canvas::DRAG_THRESHOLD_PX`, where it is measured).
-pub const DRAG_THRESHOLD_PX: f64 = 6.7;
+/// The V1 canvas state a drawing of the marks shows, so the overlay can apply wheel notches at
+/// the game's display pace between the HUD's frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoomFollow {
+    /// Moment of the newest canvas input folded into these marks.
+    pub at: std::time::Instant,
+    /// V1 container in screen px (left, top, size), un-nudged.
+    pub container: (f64, f64, f64),
+    /// Zoom factor (1..=5) and normalised origin (u0, v0).
+    pub zoom: f64,
+    pub origin: (f64, f64),
+    /// Zoom fixed-point offset from cursor pixel centre in screen px.
+    pub fixed_offset: (f64, f64),
+    /// Nudge already applied to these marks in screen px (removed when zooming away from this state).
+    pub nudge: (f32, f32),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapMarks {
@@ -235,10 +242,15 @@ pub struct MapMarks {
     pub coarse_m: f32,
     /// The selected target's blast, when the shell is known.
     pub blast: Option<Blast>,
+    /// Where the selected target's cluster shell's bomblets come down (screen px), instead of a
+    /// blast.
+    pub zone: Option<std::sync::Arc<Zone>>,
     /// The V1 planning layer; `None` on V2 and V3.
     pub planning: Option<Planning>,
     /// The map is being dragged: follow the cursor between frames.
     pub follow: Option<PanFollow>,
+    /// V1 canvas state for following wheel zoom between frames.
+    pub zoom: Option<ZoomFollow>,
     /// Where the loaded shell lands fired now (screen px).
     pub pred: Option<(f32, f32)>,
     /// The size the marks and their labels are drawn at (1 at the reference configuration; the
@@ -274,10 +286,8 @@ impl MapMarks {
         if let Some(b) = m.blast.as_mut() {
             b.reach_px /= k;
             b.kill_px /= k;
-            if let Some(sp) = b.spread.as_mut() {
-                sp.half_px /= k;
-            }
         }
+        m.zone = m.zone.map(|z| std::sync::Arc::new(z.through(at)));
         if let Some(p) = m.planning.as_mut() {
             if p.gun != NO_GUN {
                 p.gun = at(p.gun);
@@ -312,11 +322,91 @@ impl MapMarks {
                 *q = (q.0 + dx, q.1 + dy);
             }
         }
+        m.zone = m.zone.map(|z| std::sync::Arc::new(z.through(|(x, y)| (x + dx, y + dy))));
         if let Some(p) = m.pred.as_mut() {
             *p = (p.0 + dx, p.1 + dy);
         }
         m
     }
+
+    /// Reprojects marks drawn at `from` onto `(to_zoom, to_origin)`, removing `from.nudge` so
+    /// coordinates match the un-nudged canvas at the new zoom.
+    fn reprojected(&self, from: ZoomFollow, to_zoom: f64, to_origin: (f64, f64), at: std::time::Instant) -> MapMarks {
+        let (left, top, size) = from.container;
+        let k = to_zoom / from.zoom;
+        let s2 = size * to_zoom;
+        let du = (from.origin.0 - to_origin.0) * s2;
+        let dv = (from.origin.1 - to_origin.1) * s2;
+        let (nx, ny) = (f64::from(from.nudge.0), f64::from(from.nudge.1));
+        let pt = |(x, y): (f32, f32)| -> (f32, f32) {
+            (
+                (left + (f64::from(x) - left - nx) * k + du) as f32,
+                (top + (f64::from(y) - top - ny) * k + dv) as f32,
+            )
+        };
+        let kf = k as f32;
+        let mut m = self.clone();
+        for mark in &mut m.marks {
+            (mark.x, mark.y) = pt((mark.x, mark.y));
+        }
+        if let Some(b) = m.blast.as_mut() {
+            b.reach_px *= kf;
+            b.kill_px *= kf;
+        }
+        m.zone = m.zone.map(|z| std::sync::Arc::new(z.through(pt)));
+        if let Some(p) = m.planning.as_mut() {
+            if p.gun != NO_GUN {
+                p.gun = pt(p.gun);
+            }
+            if p.picture.0 > f32::MIN && p.picture.2 < f32::MAX {
+                let (a, b) = (pt((p.picture.0, p.picture.1)), pt((p.picture.2, p.picture.3)));
+                p.picture = (a.0, a.1, b.0, b.1);
+            }
+            for ring in &mut p.rings {
+                ring.radius_px *= kf;
+            }
+            p.stopped = p.stopped.map(pt);
+        }
+        m.pred = m.pred.map(pt);
+        m.zoom = Some(ZoomFollow { at, zoom: to_zoom, origin: to_origin, nudge: (0.0, 0.0), ..from });
+        m
+    }
+}
+
+/// Wheel step constants matching the game's V1 zoom rules.
+const ZOOM_STEP: f64 = 0.2;
+const ZOOM_MIN: f64 = 1.0;
+const ZOOM_MAX: f64 = 5.0;
+/// Recent wheel events kept so marks arriving from the HUD can replay newer notches.
+const ZOOM_HISTORY: std::time::Duration = std::time::Duration::from_millis(600);
+/// Keep the 1 ms follow pass alive this long after the latest wheel notch.
+const ZOOM_ACTIVE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug)]
+struct WheelStep {
+    notches: f32,
+    pos: (i32, i32),
+    at: std::time::Instant,
+}
+
+fn step_wheel(container: (f64, f64, f64), fixed_offset: (f64, f64), (zoom, origin): (f64, (f64, f64)), notches: f32, pos: (i32, i32)) -> (f64, (f64, f64)) {
+    let (left, top, size) = container;
+    let (cx, cy) = (f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5);
+    if cx < left || cx >= left + size || cy < top || cy >= top + size {
+        return (zoom, origin);
+    }
+    let next_zoom = (zoom + ZOOM_STEP * f64::from(notches)).clamp(ZOOM_MIN, ZOOM_MAX);
+    if (next_zoom - zoom).abs() < 1e-9 {
+        return (zoom, origin);
+    }
+    let (fx, fy) = (cx + fixed_offset.0, cy + fixed_offset.1);
+    let s0 = size * zoom;
+    let (pu, pv) = (origin.0 + (fx - left) / s0, origin.1 + (fy - top) / s0);
+    let s1 = size * next_zoom;
+    let max = (1.0 - 1.0 / next_zoom).max(0.0);
+    let nu = (pu - (fx - left) / s1).clamp(0.0, max);
+    let nv = (pv - (fy - top) / s1).clamp(0.0, max);
+    (next_zoom, (nu, nv))
 }
 
 /// What tells two drawings of the marks apart, when they are not the same marks moved with the
@@ -463,7 +553,7 @@ impl DragWindow {
         if self.shown.as_ref().map(|d| &d.mark) != Some(&drag.mark) {
             let mark = MapMark { x: DRAG_ANCHOR as f32, y: DRAG_ANCHOR as f32, ..drag.mark.clone() };
             // The map drawing with the container at the window's margin: the mark lands on the anchor.
-            self.window.draw(&MapMarks { left: MARGIN, top: MARGIN, size: DRAG_W, small: false, marks: vec![mark], coarse_m: drag.coarse_m, blast: None, planning: None, follow: None, pred: None, scale: drag.scale }, 0)?;
+            self.window.draw(&MapMarks { left: MARGIN, top: MARGIN, size: DRAG_W, small: false, marks: vec![mark], coarse_m: drag.coarse_m, blast: None, zone: None, planning: None, follow: None, zoom: None, pred: None, scale: drag.scale }, 0)?;
             self.window.surface.commit()?;
         }
         self.shown = Some(drag.clone());
@@ -527,6 +617,19 @@ pub struct MapWindow {
     placed: Option<(i32, i32, i32)>,
     /// A drag being followed.
     following: Option<Following>,
+    /// Recent wheel notches over the game (screen px, input timestamp), kept for `ZOOM_HISTORY`.
+    wheels: std::collections::VecDeque<WheelStep>,
+    /// Whether the left mouse button is down on the game (the game ignores the wheel then).
+    left_down: bool,
+    /// Base marks for wheel zoom following (at or before the displayed moment).
+    zoom_base: Option<MapMarks>,
+    /// Newer marks from the HUD whose wheel timestamp is still slightly ahead of the displayed
+    /// moment, held until the display moment catches up.
+    zoom_pending: Option<MapMarks>,
+    /// When the latest accepted V1 wheel notch arrived.
+    last_wheel: Option<std::time::Instant>,
+    /// Monotonic floor on `follow_zoom` target moments so stepped-cadence jitter cannot step zoom backward.
+    zoom_target: Option<std::time::Instant>,
     /// Drawings since the last `take_redraws`, by why.
     redraws: std::collections::BTreeMap<Redraw, u32>,
     /// Positions handed to the compositor while following a drag, so far.
@@ -567,7 +670,10 @@ fn translation(base: &MapMarks, new: &MapMarks) -> Result<(f32, f32), Change> {
     };
     let near = |a: f32, b: f32| (a - b).abs() <= SAME_PX;
     let moved = |(x, y): (f32, f32), (u, w): (f32, f32)| near(x + v.0, u) && near(y + v.1, w);
-    if (base.left, base.top, base.size, base.small) != (new.left, new.top, new.size, new.small) || base.planning.is_some() != new.planning.is_some() {
+    if (base.left, base.top, base.size, base.small) != (new.left, new.top, new.size, new.small)
+        || (base.scale - new.scale).abs() > 1e-4
+        || base.planning.is_some() != new.planning.is_some()
+    {
         return Err(Change::Container);
     }
     if base.marks.len() != new.marks.len() {
@@ -581,7 +687,20 @@ fn translation(base: &MapMarks, new: &MapMarks) -> Result<(f32, f32), Change> {
             return Err(Change::Position);
         }
     }
-    if base.blast != new.blast {
+    let zone_moved = match (&base.zone, &new.zone) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let loops = |z: &Zone| z.outer.iter().chain(&z.inner).map(Vec::len).collect::<Vec<_>>();
+            loops(a) == loops(b) && a.outer.iter().chain(&a.inner).flatten().zip(b.outer.iter().chain(&b.inner).flatten()).all(|(&p, &q)| moved(p, q))
+        }
+        _ => false,
+    };
+    let blast_same = match (base.blast, new.blast) {
+        (None, None) => true,
+        (Some(a), Some(b)) => near(a.reach_px, b.reach_px) && near(a.kill_px, b.kill_px) && a.reach_m == b.reach_m,
+        _ => false,
+    };
+    if !blast_same || !zone_moved {
         return Err(Change::Blast);
     }
     if base.coarse_m != new.coarse_m {
@@ -598,7 +717,7 @@ fn translation(base: &MapMarks, new: &MapMarks) -> Result<(f32, f32), Change> {
             return Err(Change::Gun);
         }
         match (p.stopped, q.stopped) {
-            (Some(a), Some(b)) if moved(a, b) => {}
+            (Some(a), Some(b)) if moved(a, b) && p.stopped_maybe == q.stopped_maybe => {}
             (None, None) => {}
             _ => return Err(Change::Terrain),
         }
@@ -606,7 +725,9 @@ fn translation(base: &MapMarks, new: &MapMarks) -> Result<(f32, f32), Change> {
         if !(moved((p.picture.0, p.picture.1), (q.picture.0, q.picture.1)) && moved((p.picture.2, p.picture.3), (q.picture.2, q.picture.3))) {
             return Err(Change::Picture);
         }
-        if p.rings != q.rings {
+        let rings_same = p.rings.len() == q.rings.len()
+            && p.rings.iter().zip(&q.rings).all(|(a, b)| near(a.radius_px, b.radius_px) && a.charge == b.charge && a.kind == b.kind && a.min == b.min);
+        if !rings_same {
             return Err(Change::Rings);
         }
         if p.labels != q.labels || p.fields != q.fields {
@@ -753,7 +874,7 @@ impl MapWindow {
         let tag_first = with_metrics(surface.map_label_format(16.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?)?;
         let tag = with_metrics(surface.map_label_format(15.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?)?;
         let tag_right = with_metrics(surface.map_label_format(15.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?)?;
-        Ok(Self { hwnd, surface, layered: false, side: MAX_SIDE, label, small, tag_first, tag, tag_right, slots: Default::default(), shown: None, drawn_in: crate::lang::Language::English, placed: None, following: None, redraws: Default::default(), commits: 0 })
+        Ok(Self { hwnd, surface, layered: false, side: MAX_SIDE, label, small, tag_first, tag, tag_right, slots: Default::default(), shown: None, drawn_in: crate::lang::Language::English, placed: None, following: None, wheels: Default::default(), left_down: false, zoom_base: None, zoom_pending: None, last_wheel: None, zoom_target: None, redraws: Default::default(), commits: 0 })
     }
 
     /// The drawings since the last call, by why.
@@ -769,10 +890,19 @@ impl MapWindow {
     pub fn rebuild(&mut self) -> windows::core::Result<()> {
         self.surface.rebuild()?;
         self.following = None;
+        self.clear_zoom();
         match self.shown.take() {
             Some(shown) => self.show(Some(&shown)).map(|_| ()),
             None => Ok(()),
         }
+    }
+
+    fn clear_zoom(&mut self) {
+        self.zoom_base = None;
+        self.zoom_pending = None;
+        self.last_wheel = None;
+        self.zoom_target = None;
+        self.wheels.clear();
     }
 
     /// Following a drag (the marks move with the cursor between the HUD's frames).
@@ -780,14 +910,84 @@ impl MapWindow {
         self.following.is_some()
     }
 
-    /// V1 is on screen (the planning layer shows): a drag may start any moment.
-    pub fn on_v1(&self) -> bool {
-        self.shown.as_ref().is_some_and(|m| m.planning.is_some())
+    /// Following wheel zoom on V1 (the overlay applies notches at the game's display pace).
+    pub fn zooming(&self) -> bool {
+        self.on_v1()
+            && self.following.is_none()
+            && (self.zoom_pending.is_some() || self.last_wheel.is_some_and(|t| t.elapsed() < ZOOM_ACTIVE))
     }
 
-    /// Where and when the button of the followed drag went down (screen px).
-    pub fn press(&self) -> Option<((f64, f64), std::time::Instant)> {
-        self.following.as_ref().map(|f| (f.newest.press, f.newest.pressed_at))
+    /// Tracks whether the left mouse button is held on the game (wheel does not zoom then).
+    pub fn set_left_down(&mut self, down: bool) {
+        self.left_down = down;
+    }
+
+    /// Records a raw wheel notch over the game (screen px, input timestamp) for V1 zoom follow.
+    pub fn wheel(&mut self, notches: f32, pos: (i32, i32), at: std::time::Instant) {
+        if !self.on_v1() || self.left_down {
+            return;
+        }
+        let in_map = self.zoom_base.as_ref().or(self.shown.as_ref()).is_some_and(|m| {
+            let (left, top, size) = m.zoom.map_or((f64::from(m.left), f64::from(m.top), f64::from(m.size)), |z| z.container);
+            let (cx, cy) = (f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5);
+            cx >= left && cx < left + size && cy >= top && cy < top + size
+        });
+        if !in_map {
+            return;
+        }
+        self.wheels.push_back(WheelStep { notches, pos, at });
+        while self.wheels.front().is_some_and(|w| at.saturating_duration_since(w.at) > ZOOM_HISTORY) {
+            self.wheels.pop_front();
+        }
+        self.last_wheel = Some(std::time::Instant::now());
+    }
+
+    /// V1 is on screen (the planning layer shows): a drag or zoom may start any moment.
+    pub fn on_v1(&self) -> bool {
+        self.shown.as_ref().is_some_and(|m| m.planning.is_some()) || self.zoom_base.as_ref().is_some_and(|m| m.planning.is_some())
+    }
+
+    /// Applies any pending HUD marks and wheel notches up to display moment `target`.
+    pub fn follow_zoom(&mut self, target: std::time::Instant) -> windows::core::Result<bool> {
+        if self.following.is_some() || !self.zooming() {
+            return Ok(false);
+        }
+        let target = match self.zoom_target {
+            Some(prev) => target.max(prev),
+            None => target,
+        };
+        self.zoom_target = Some(target);
+        if let Some(pending) = &self.zoom_pending {
+            let ready = match (self.zoom_base.as_ref().and_then(|b| b.zoom), pending.zoom) {
+                (Some(base), Some(p)) if base.container == p.container => p.at <= target || !self.wheels.iter().any(|w| w.at == p.at),
+                _ => true,
+            };
+            if ready {
+                self.zoom_base = self.zoom_pending.take();
+            }
+        }
+        let Some(base) = self.zoom_base.as_ref() else { return Ok(false) };
+        let Some(z) = base.zoom else { return Ok(false) };
+        let (mut zoom, mut origin) = (z.zoom, z.origin);
+        let mut latest = z.at;
+        let mut stepped = false;
+        for w in &self.wheels {
+            if w.at > z.at && w.at <= target {
+                let next = step_wheel(z.container, z.fixed_offset, (zoom, origin), w.notches, w.pos);
+                if (next.0 - zoom).abs() > 1e-9 || next.1 != origin {
+                    (zoom, origin) = next;
+                    latest = w.at;
+                    stepped = true;
+                }
+            }
+        }
+        let desired = if stepped { base.reprojected(z, zoom, origin, latest) } else { base.clone() };
+        self.draw_still(&desired)
+    }
+
+    /// The followed drag: where and when its button went down, and how the map starts to move.
+    pub fn drag(&self) -> Option<PanFollow> {
+        self.following.as_ref().map(|f| f.newest)
     }
 
     /// While following: folds in the marks that came, and moves the drawing to where the game's map
@@ -861,17 +1061,73 @@ impl MapWindow {
         self.commits
     }
 
+    /// Draws `marks` at rest (no pan follow), skipping redraws within `SAME_PX` of what is shown.
+    fn draw_still(&mut self, marks: &MapMarks) -> windows::core::Result<bool> {
+        if self.shown.as_ref() == Some(marks) && self.drawn_in == crate::lang::language() {
+            return Ok(false);
+        }
+        self.fit(marks.size)?;
+        // At rest, the drawn marks within `SAME_PX` of where they now are stay (a smoothed nudge
+        // onto the diamonds moves them by tenths of a pixel). Compared with what was drawn, so a
+        // slow drift is drawn once it adds up.
+        let why = match self.shown.as_ref() {
+            None => Redraw::Appeared,
+            Some(drawn) if self.drawn_in == crate::lang::language() => match translation(drawn, marks) {
+                Ok(v) if v.0.abs() <= SAME_PX && v.1.abs() <= SAME_PX => return Ok(false),
+                Ok(_) => Redraw::Moved,
+                Err(change) => Redraw::Still(change),
+            },
+            Some(_) => Redraw::Still(Change::MarkState),
+        };
+        self.count(why);
+        self.following = None;
+        self.draw(marks, 0)?;
+        self.surface.set_clip(None)?;
+        self.surface.set_pan((0.0, 0.0))?;
+        self.surface.commit()?;
+        let at = (marks.left - MARGIN, marks.top - MARGIN, marks.size + 2 * MARGIN);
+        if self.placed != Some(at) {
+            window::place_sized(self.hwnd, at.0, at.1, at.2, at.2);
+            self.placed = Some(at);
+        }
+        self.shown = Some(marks.clone());
+        self.drawn_in = crate::lang::language();
+        Ok(true)
+    }
+
     /// Shows `marks` (or hides the window); whether it drew.
     pub fn show(&mut self, marks: Option<&MapMarks>) -> windows::core::Result<bool> {
         let Some(marks) = marks else {
             self.following = None;
+            self.clear_zoom();
             if self.shown.take().is_some() {
                 window::hide(self.hwnd);
                 self.placed = None;
             }
             return Ok(false);
         };
+        // While wheel zoom is active, hold incoming V1 marks for `follow_zoom` so they apply at
+        // the game's display moment without jumping ahead of or behind the wheel stream.
+        if marks.follow.is_none() && marks.planning.is_some() && marks.zoom.is_some() && self.following.is_none() && self.zooming() {
+            self.zoom_pending = Some(marks.clone());
+            return Ok(false);
+        }
+        if marks.planning.is_none() || marks.zoom.is_none() {
+            self.clear_zoom();
+        } else if marks.follow.is_some() {
+            if self.left_down {
+                self.clear_zoom();
+            } else {
+                // Keep wheel notches queued right after a pan release so they replay once follow ends.
+                self.zoom_base = None;
+                self.zoom_pending = None;
+                self.zoom_target = None;
+            }
+        }
         if self.shown.as_ref() == Some(marks) && self.drawn_in == crate::lang::language() {
+            if marks.follow.is_none() && marks.planning.is_some() && marks.zoom.is_some() {
+                self.zoom_base = Some(marks.clone());
+            }
             return Ok(false);
         }
         self.fit(marks.size)?;
@@ -898,27 +1154,16 @@ impl MapWindow {
                 self.surface.set_clip(None)?;
                 self.surface.set_pan((0.0, 0.0))?;
                 self.surface.commit()?;
+                if marks.planning.is_some() && marks.zoom.is_some() {
+                    self.zoom_base = Some(marks.clone());
+                }
                 true
             }
             (None, None) => {
-                // At rest, the drawn marks within `SAME_PX` of where they now are stay (a smoothed
-                // nudge onto the diamonds moves them by tenths of a pixel). Compared with what was
-                // drawn, so a slow drift is drawn once it adds up.
-                let why = match self.shown.as_ref() {
-                    None => Redraw::Appeared,
-                    Some(drawn) => match translation(drawn, marks) {
-                        Ok(v) if v.0.abs() <= SAME_PX && v.1.abs() <= SAME_PX => return Ok(false),
-                        Ok(_) => Redraw::Moved,
-                        Err(change) => Redraw::Still(change),
-                    },
-                };
-                self.count(why);
-                self.following = None;
-                self.draw(marks, 0)?;
-                self.surface.set_clip(None)?;
-                self.surface.set_pan((0.0, 0.0))?;
-                self.surface.commit()?;
-                true
+                if marks.planning.is_some() && marks.zoom.is_some() {
+                    self.zoom_base = Some(marks.clone());
+                }
+                return self.draw_still(marks);
             }
         };
         let at = (marks.left - MARGIN, marks.top - MARGIN, marks.size + 2 * MARGIN);
@@ -955,101 +1200,114 @@ impl MapWindow {
         let inside = |x: f32, y: f32| x >= x0 && y >= y0 && x < x1 && y < y1;
         let (centre, half, selected_half) =
             if marks.small { (DIAMOND_CENTRE_SMALL, DIAMOND_HALF_SMALL, SELECTED_HALF_SMALL) } else { (DIAMOND_CENTRE, DIAMOND_HALF, SELECTED_HALF) };
-        s.start()?;
-        if let Some(planning) = &marks.planning {
-            self.draw_rings(planning, (ox, oy), (x0, y0, x1, y1))?;
-        }
-        if crate::PROBE_MARKER.load(std::sync::atomic::Ordering::Relaxed) && !marks.small {
-            s.fill_rect(D2D_RECT_F { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 }, rgba(255, 0, 255, 1.0));
-            // And on the selected marker's diamond centre: the drag probe finds it on screen beside
-            // the game's diamond.
-            if let Some(m) = marks.marks.iter().find(|m| m.selected && !m.objective) {
-                let (x, y) = (m.x - ox + centre.0, m.y - oy + centre.1);
-                s.fill_rect(D2D_RECT_F { left: x - 2.0, top: y - 2.0, right: x + 2.0, bottom: y + 2.0 }, rgba(255, 0, 255, 1.0));
+        s.started(|| {
+            if let Some(planning) = &marks.planning {
+                self.draw_rings(planning, (ox, oy), (x0, y0, x1, y1))?;
             }
-        }
-        // The selected target's blast first, under everything, clipped to the container.
-        if let (Some(blast), Some(m)) = (marks.blast, marks.marks.iter().find(|m| m.selected)) {
-            let (cx, cy) = (m.x - ox + if m.objective { 0.0 } else { centre.0 }, m.y - oy + if m.objective { 0.0 } else { centre.1 });
-            s.push_clip(D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 });
-            match blast.spread {
-                // A cluster shell: its bomblets' lateral reach, a rail each side of the line of
-                // fire, with the full width beside the right-hand one.
-                Some(sp) => {
-                    let (dx, dy) = sp.dir;
-                    let (rx, ry) = (-dy, dx);
-                    let len = (sp.half_px * SPREAD_RAIL_SHARE).max(SPREAD_RAIL_MIN_PX);
-                    let mids = [-1.0f32, 1.0].map(|k| (cx + k * rx * sp.half_px, cy + k * ry * sp.half_px));
-                    for (mx, my) in mids {
-                        s.rail((mx - dx * len, my - dy * len), (mx + dx * len, my + dy * len), amber, 2.0, outline)?;
-                    }
-                    let (lx, ly) = if mids[0].0 > mids[1].0 { mids[0] } else { mids[1] };
-                    let text = format!("{:.0} m", sp.half_m * 2.0);
-                    s.outlined_text(&text, &self.small, D2D_RECT_F { left: lx + 6.0, top: ly - 8.0, right: lx + 90.0, bottom: ly + 8.0 }, amber, outline);
+            if crate::PROBE_MARKER.load(std::sync::atomic::Ordering::Relaxed) && !marks.small {
+                s.fill_rect(D2D_RECT_F { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 }, rgba(255, 0, 255, 1.0));
+                // And on the selected marker's diamond centre: the drag probe finds it on screen beside
+                // the game's diamond.
+                if let Some(m) = marks.marks.iter().find(|m| m.selected && !m.objective) {
+                    let (x, y) = (m.x - ox + centre.0, m.y - oy + centre.1);
+                    s.fill_rect(D2D_RECT_F { left: x - 2.0, top: y - 2.0, right: x + 2.0, bottom: y + 2.0 }, rgba(255, 0, 255, 1.0));
                 }
-                None => {
+            }
+            // The selected target's blast first, under everything, clipped to the container.
+            if let (Some(blast), Some(m)) = (marks.blast, marks.marks.iter().find(|m| m.selected)) {
+                let (cx, cy) = (m.x - ox + if m.objective { 0.0 } else { centre.0 }, m.y - oy + if m.objective { 0.0 } else { centre.1 });
+                s.clipped(D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 }, || {
                     s.circle(cx, cy, blast.reach_px, rgba(232, 62, 50, 0.10));
                     s.ring(cx, cy, blast.reach_px, rgba(232, 62, 50, 0.55), 1.0);
                     s.circle(cx, cy, blast.kill_px, rgba(232, 62, 50, 0.20));
                     s.ring(cx, cy, blast.kill_px, rgba(232, 62, 50, 0.75), 1.0);
-                }
+                    Ok(())
+                })?;
             }
-            s.pop_clip();
-        }
-        // Selected last, so it draws over the others.
-        let mut order: Vec<&MapMark> = marks.marks.iter().filter(|m| inside(m.x - ox, m.y - oy)).collect();
-        order.sort_by_key(|m| m.selected);
-        for m in order {
-            let (px, py) = (m.x - ox, m.y - oy);
-            if m.objective {
+            if let Some(zone) = &marks.zone {
+                let on_surface = zone.through(|(x, y)| (x - ox, y - oy));
+                s.clipped(D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 }, || {
+                    zone::draw(s, &on_surface)?;
+                    if on_surface.bounds().is_some_and(|b| (b.2 - b.0).max(b.3 - b.1) >= ZONE_LABEL_MIN_PX) {
+                        // At the outlines' right; at their left where the target's precision is written at
+                        // its right (no planning layer).
+                        let left = marks.planning.is_none();
+                        let mut written: Option<(f32, f32)> = None;
+                        for (loops, share) in [(&on_surface.outer, "90%"), (&on_surface.inner, "50%")] {
+                            let Some((x, y)) = zone::label_at(loops, left) else { continue };
+                            // The two labels kept apart.
+                            if written.is_some_and(|(wx, wy)| (wx - x).abs() < ZONE_LABEL_W && (wy - y).abs() < ZONE_LABEL_H) {
+                                continue;
+                            }
+                            written = Some((x, y));
+                            let at = if left { x - 4.0 - ZONE_LABEL_W } else { x + 4.0 };
+                            let rect = D2D_RECT_F { left: at, top: y - ZONE_LABEL_H / 2.0, right: at + ZONE_LABEL_W, bottom: y + ZONE_LABEL_H / 2.0 };
+                            s.outlined_text(share, if left { &self.tag_right.0 } else { &self.tag.0 }, rect, amber, outline);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            // Selected last, so it draws over the others.
+            let mut order: Vec<&MapMark> = marks.marks.iter().filter(|m| inside(m.x - ox, m.y - oy)).collect();
+            order.sort_by_key(|m| m.selected);
+            for m in order {
+                let (px, py) = (m.x - ox, m.y - oy);
+                if m.objective {
+                    if m.selected {
+                        s.polygon(&diamond(px, py, OBJECTIVE_HALF), None, Some((red, STROKE)))?;
+                    }
+                    continue;
+                }
+                let (cx, cy) = (px + centre.0, py + centre.1);
+                if m.covered && !marks.small {
+                    s.polygon(&diamond(cx, cy, half), None, Some((white, STROKE)))?;
+                }
                 if m.selected {
-                    s.polygon(&diamond(px, py, OBJECTIVE_HALF), None, Some((red, STROKE)))?;
+                    s.polygon(&diamond(cx, cy, selected_half), None, Some((red, STROKE)))?;
                 }
-                continue;
+                if marks.small {
+                    // The minimap shows no labels: the label where the big maps put it.
+                    let color = if m.selected { red } else { white };
+                    s.outlined_text(&m.label, &self.small, D2D_RECT_F { left: px + 5.0, top: py - 17.0, right: px + 60.0, bottom: py - 3.0 }, color, outline);
+                    continue;
+                }
+                if m.covered {
+                    s.outlined_text(&m.label, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py + LABEL_TOP - 3.0, right: px + 120.0, bottom: py + LABEL_BOTTOM + 3.0 }, white, outline);
+                }
+                if let Some(p) = m.precision_m.filter(|_| marks.planning.is_none()) {
+                    let coarse = p > marks.coarse_m;
+                    let text = if coarse { crate::lang::tf("marks.coarse", &[&format!("{p:.1}")]) } else { format!("±{p:.1} m") };
+                    // Mirrors the game's label below the marker point.
+                    s.outlined_text(&text, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py - LABEL_BOTTOM - 3.0, right: px + 200.0, bottom: py - LABEL_TOP + 3.0 }, if coarse { amber } else { white }, outline);
+                }
+                // The blast circle hides under the diamonds: its size in words, a line lower.
+                if let Some(blast) = marks.blast.filter(|b| marks.planning.is_none() && m.selected && b.reach_px < selected_half + STROKE) {
+                    let line = 15.0;
+                    let text = crate::lang::tf("marks.blast", &[&format!("{:.1}", blast.reach_m)]);
+                    s.outlined_text(&text, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py - LABEL_BOTTOM - 3.0 + line, right: px + 200.0, bottom: py - LABEL_TOP + 3.0 + line }, white, outline);
+                }
             }
-            let (cx, cy) = (px + centre.0, py + centre.1);
-            if m.covered && !marks.small {
-                s.polygon(&diamond(cx, cy, half), None, Some((white, STROKE)))?;
+            if let Some(planning) = &marks.planning {
+                // Not over the selected target's diamond or icon (the panel says it then).
+                let target = marks.marks.iter().find(|m| m.selected).map(|m| if m.objective { (m.x - ox, m.y - oy) } else { (m.x - ox + centre.0, m.y - oy + centre.1) });
+                let clear = |(x, y): (f32, f32)| target.is_none_or(|(tx, ty)| (x - tx).hypot(y - ty) > STOP_CLEAR_PX);
+                if let Some((sx, sy)) = planning.stopped.map(|(x, y)| (x - ox, y - oy)).filter(|&(x, y)| inside(x, y) && clear((x, y))) {
+                    let gun = (planning.gun != NO_GUN).then_some((planning.gun.0 - ox, planning.gun.1 - oy));
+                    let p = planning.picture;
+                    let clip = (x0.max(p.0 - ox), y0.max(p.1 - oy), x1.min(p.2 - ox), y1.min(p.3 - oy));
+                    if clip.0 < clip.2 && clip.1 < clip.3 {
+                        s.clipped(D2D_RECT_F { left: clip.0, top: clip.1, right: clip.2, bottom: clip.3 }, || self.draw_stopped(sx, sy, gun, planning.stopped_maybe))?;
+                    }
+                }
+                self.draw_labels(marks, planning, (ox, oy), (x0, y0, x1, y1), centre)?;
             }
-            if m.selected {
-                s.polygon(&diamond(cx, cy, selected_half), None, Some((red, STROKE)))?;
+            // The predicted landing on top: it is what the player lays the gun by.
+            if let Some((px, py)) = marks.pred.map(|(x, y)| (x - ox, y - oy)).filter(|&(x, y)| inside(x, y)) {
+                s.clipped(D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 }, || self.draw_pred(px, py, marks.small))?;
             }
-            if marks.small {
-                // The minimap shows no labels: the label where the big maps put it.
-                let color = if m.selected { red } else { white };
-                s.outlined_text(&m.label, &self.small, D2D_RECT_F { left: px + 5.0, top: py - 17.0, right: px + 60.0, bottom: py - 3.0 }, color, outline);
-                continue;
-            }
-            if m.covered {
-                s.outlined_text(&m.label, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py + LABEL_TOP - 3.0, right: px + 120.0, bottom: py + LABEL_BOTTOM + 3.0 }, white, outline);
-            }
-            if let Some(p) = m.precision_m.filter(|_| marks.planning.is_none()) {
-                let coarse = p > marks.coarse_m;
-                let text = if coarse { crate::lang::tf("marks.coarse", &[&format!("{p:.1}")]) } else { format!("±{p:.1} m") };
-                // Mirrors the game's label below the marker point.
-                s.outlined_text(&text, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py - LABEL_BOTTOM - 3.0, right: px + 200.0, bottom: py - LABEL_TOP + 3.0 }, if coarse { amber } else { white }, outline);
-            }
-            // The blast circle hides under the diamonds: its size in words, a line lower.
-            if let Some(blast) = marks.blast.filter(|b| marks.planning.is_none() && m.selected && b.spread.is_none() && b.reach_px < selected_half + STROKE) {
-                let line = 15.0;
-                let text = crate::lang::tf("marks.blast", &[&format!("{:.1}", blast.reach_m)]);
-                s.outlined_text(&text, &self.label, D2D_RECT_F { left: px + LABEL_LEFT, top: py - LABEL_BOTTOM - 3.0 + line, right: px + 200.0, bottom: py - LABEL_TOP + 3.0 + line }, white, outline);
-            }
-        }
-        if let Some(planning) = &marks.planning {
-            // Not over the selected target's diamond or icon (the panel says it then).
-            let target = marks.marks.iter().find(|m| m.selected).map(|m| if m.objective { (m.x - ox, m.y - oy) } else { (m.x - ox + centre.0, m.y - oy + centre.1) });
-            let clear = |(x, y): (f32, f32)| target.is_none_or(|(tx, ty)| (x - tx).hypot(y - ty) > STOP_CLEAR_PX);
-            if let Some((sx, sy)) = planning.stopped.map(|(x, y)| (x - ox, y - oy)).filter(|&(x, y)| inside(x, y) && clear((x, y))) {
-                self.draw_stopped(sx, sy, (planning.gun.0 - ox, planning.gun.1 - oy))?;
-            }
-            self.draw_labels(marks, planning, (ox, oy), (x0, y0, x1, y1), centre)?;
-        }
-        // The predicted landing on top: it is what the player lays the gun by.
-        if let Some((px, py)) = marks.pred.map(|(x, y)| (x - ox, y - oy)).filter(|&(x, y)| inside(x, y)) {
-            self.draw_pred(px, py, marks.small)?;
-        }
-        s.end()
+            Ok(())
+        })
     }
 
     /// The predicted landing: a white sight ring with four ticks pointing in, the middle left clear
@@ -1074,17 +1332,32 @@ impl MapWindow {
 
     /// Where the ground stops an arc to the selected target: an amber bar across the line
     /// from the gun, over a dark edge, as the panel's terrain profile marks it.
-    fn draw_stopped(&self, x: f32, y: f32, gun: (f32, f32)) -> windows::core::Result<()> {
+    fn draw_stopped(&self, x: f32, y: f32, gun: Option<(f32, f32)>, maybe: bool) -> windows::core::Result<()> {
         let s = &self.surface;
-        let (dx, dy) = (x - gun.0, y - gun.1);
-        let len = dx.hypot(dy);
+        let line = gun.map(|g| {
+            let (dx, dy) = (x - g.0, y - g.1);
+            (g, dx, dy, dx.hypot(dy))
+        });
         // Across the line; upright without a gun to take it from.
-        let (nx, ny) = if len > 1.0 && gun != NO_GUN { (-dy / len, dx / len) } else { (1.0, 0.0) };
+        let (nx, ny) = match line {
+            Some((_, dx, dy, len)) if len > 1.0 => (-dy / len, dx / len),
+            _ => (1.0, 0.0),
+        };
         let half = STOP_HALF;
         let amber = rgba(226, 174, 70, 1.0);
+        if maybe {
+            let (ax, ay) = (ny * 2.5, -nx * 2.5);
+            let (a, b) = ((x - nx * (half - 1.0), y - ny * (half - 1.0)), (x + nx * (half - 1.0), y + ny * (half - 1.0)));
+            let open = [(a.0 + ax, a.1 + ay), (b.0 + ax, b.1 + ay), (b.0 - ax, b.1 - ay), (a.0 - ax, a.1 - ay)];
+            s.polygon(&open, None, Some((rgba(0, 0, 0, 0.75), 3.5)))?;
+            s.polygon(&open, None, Some((amber, 1.5)))?;
+            return Ok(());
+        }
         // The line of fire up to it, clear of the gun's arrow.
-        if len > STOP_LINE_FROM_PX + 4.0 && gun != NO_GUN {
-            let from = (gun.0 + dx / len * STOP_LINE_FROM_PX, gun.1 + dy / len * STOP_LINE_FROM_PX);
+        if let Some((g, dx, dy, len)) = line
+            && len > STOP_LINE_FROM_PX + 4.0
+        {
+            let from = (g.0 + dx / len * STOP_LINE_FROM_PX, g.1 + dy / len * STOP_LINE_FROM_PX);
             s.dashed_polyline(&[from, (x, y)], rgba(0, 0, 0, 0.6), 3.5, (6.0, 5.0))?;
             s.dashed_polyline(&[from, (x, y)], amber, 1.5, (6.0, 5.0))?;
         }
@@ -1103,26 +1376,26 @@ impl MapWindow {
         if clip.0 >= clip.2 || clip.1 >= clip.3 {
             return Ok(());
         }
-        s.push_clip(D2D_RECT_F { left: clip.0, top: clip.1, right: clip.2, bottom: clip.3 });
-        let (cx, cy) = (planning.gun.0 - ox, planning.gun.1 - oy);
-        for ring in &planning.rings {
-            if ring.radius_px < 6.0 {
-                continue;
+        let area = D2D_RECT_F { left: clip.0, top: clip.1, right: clip.2, bottom: clip.3 };
+        s.clipped(area, || {
+            let (cx, cy) = (planning.gun.0 - ox, planning.gun.1 - oy);
+            for ring in &planning.rings {
+                if ring.radius_px < 6.0 {
+                    continue;
+                }
+                let (r, g, b) = ring.charge.map_or(UNCHARGED_COLOR, |c| CHARGE_COLORS[usize::from(c.min(2))]);
+                let (width, dash, alpha) = match (ring.kind, ring.min) {
+                    (RingKind::Loaded, false) => (3.0, None, 1.0),
+                    (RingKind::Focus, false) => (3.0, Some((14.0, 10.0)), 1.0),
+                    (RingKind::Loaded | RingKind::Focus, true) => (2.0, Some((2.5, 3.5)), 0.9),
+                    (RingKind::Other, false) => (1.5, Some((8.0, 8.0)), 0.55),
+                    (RingKind::Other, true) => continue,
+                };
+                s.styled_ring_in(cx, cy, ring.radius_px, area, rgba(0, 0, 0, 0.43 * alpha), width + 3.0, dash)?;
+                s.styled_ring_in(cx, cy, ring.radius_px, area, rgba(r, g, b, 0.94 * alpha), width, dash)?;
             }
-            let (r, g, b) = ring.charge.map_or(UNCHARGED_COLOR, |c| CHARGE_COLORS[usize::from(c.min(2))]);
-            let (width, dash, alpha) = match (ring.kind, ring.min) {
-                (RingKind::Loaded, false) => (3.0, None, 1.0),
-                (RingKind::Focus, false) => (3.0, Some((14.0, 10.0)), 1.0),
-                (RingKind::Loaded | RingKind::Focus, true) => (2.0, Some((2.5, 3.5)), 0.9),
-                (RingKind::Other, false) => (1.5, Some((8.0, 8.0)), 0.55),
-                (RingKind::Other, true) => continue,
-            };
-            let area = D2D_RECT_F { left: clip.0, top: clip.1, right: clip.2, bottom: clip.3 };
-            s.styled_ring_in(cx, cy, ring.radius_px, area, rgba(0, 0, 0, 0.43 * alpha), width + 3.0, dash)?;
-            s.styled_ring_in(cx, cy, ring.radius_px, area, rgba(r, g, b, 0.94 * alpha), width, dash)?;
-        }
-        s.pop_clip();
-        Ok(())
+            Ok(())
+        })
     }
 
     /// One label per target, placed in order (the selected target, the hovered one, markers by
@@ -1384,8 +1657,10 @@ mod tests {
             marks: vec![mark("A1", 700.0, 500.0), mark("A2", 900.0, 650.0)],
             coarse_m: 10.0,
             blast: None,
+            zone: None,
             planning: None,
-            follow: Some(PanFollow { at, limits, press: (0.0, 0.0), pressed_at: at }),
+            follow: Some(PanFollow { at, limits, press: (0.0, 0.0), pressed_at: at, start_px: 7.5, lost_px: 6.7 }),
+            zoom: None,
             pred: None,
             scale: 1.0,
         }
@@ -1439,7 +1714,7 @@ mod tests {
     }
 
     fn planned(t: Instant, by: (f32, f32), gun: (f32, f32)) -> MapMarks {
-        let planning = Planning { gun, picture: (600.0 + by.0, 400.0 + by.1, 1400.0 + by.0, 1200.0 + by.1), rings: Vec::new(), labels: Vec::new(), fields: Default::default(), hover: None, stopped: None };
+        let planning = Planning { gun, picture: (600.0 + by.0, 400.0 + by.1, 1400.0 + by.0, 1200.0 + by.1), rings: Vec::new(), labels: Vec::new(), fields: Default::default(), hover: None, stopped: None, stopped_maybe: false };
         MapMarks { planning: Some(planning), ..marks(t, by, FREE) }
     }
 
@@ -1532,5 +1807,150 @@ mod tests {
         w.show(Some(&marks(t0 + ms(405), (405.0, -202.5), FREE))).expect("show");
         assert!(!w.follow(&c, t0 + ms(410)).expect("follow"));
         assert_eq!(pan(&w), (10.0, -5.0));
+    }
+
+    #[test]
+    fn stopped_line_is_clipped_to_map_container() {
+        let graphics = Graphics::new(std::path::Path::new("no-fonts")).expect("graphics");
+        let left = 400;
+        let top = 200;
+        let size = 400;
+        let planning = Planning {
+            gun: (left as f32 - 300.0, top as f32 + size as f32 + 300.0),
+            picture: (left as f32, top as f32, (left + size) as f32, (top + size) as f32),
+            rings: Vec::new(),
+            labels: Vec::new(),
+            fields: Default::default(),
+            hover: None,
+            stopped: Some((left as f32 + 120.0, top as f32 + size as f32 - 120.0)),
+            stopped_maybe: false,
+        };
+        let marks = MapMarks {
+            left,
+            top,
+            size,
+            small: false,
+            marks: Vec::new(),
+            coarse_m: 10.0,
+            blast: None,
+            zone: None,
+            planning: Some(planning),
+            follow: None,
+            zoom: None,
+            pred: Some((left as f32 + 2.0, top as f32 + 2.0)),
+            scale: 1.0,
+        };
+        let layer = MapWindow::render_offscreen(&graphics, &marks).expect("render");
+        let mut inside_lit = 0usize;
+        let mut outside_lit = 0usize;
+        for y in 0..layer.height as i32 {
+            for x in 0..layer.width as i32 {
+                let a = layer.bgra[((y as usize * layer.width as usize + x as usize) * 4) + 3];
+                if a == 0 {
+                    continue;
+                }
+                let in_box = x >= MARGIN && x < MARGIN + size && y >= MARGIN && y < MARGIN + size;
+                if in_box {
+                    inside_lit += 1;
+                } else {
+                    outside_lit += 1;
+                }
+            }
+        }
+        assert!(inside_lit > 100, "expected visible line and bar inside container, got {inside_lit}");
+        assert_eq!(outside_lit, 0, "stopped line or prediction leaked {outside_lit} px into margin");
+    }
+
+    #[test]
+    fn zoom_follow_applies_notches_at_target_moment_and_ignores_wheel_while_dragging() {
+        let t0 = Instant::now();
+        let container = (400.0, 200.0, 882.0);
+        let fixed_offset = (-0.4, -0.8);
+        let make = |at: Instant, zoom: f64, origin: (f64, f64), nudge: (f32, f32)| {
+            let s = container.2 * zoom;
+            let pt = |(u, v): (f64, f64)| ((container.0 + (u - origin.0) * s) as f32 + nudge.0, (container.1 + (v - origin.1) * s) as f32 + nudge.1);
+            let p1 = pt((0.40, 0.50));
+            let p2 = pt((0.60, 0.55));
+            let planning = Planning {
+                gun: pt((0.30, 0.70)),
+                picture: (pt((0.0, 0.0)).0, pt((0.0, 0.0)).1, pt((1.0, 1.0)).0, pt((1.0, 1.0)).1),
+                rings: vec![RangeRing { radius_px: (0.25 * s) as f32, charge: Some(0), kind: RingKind::Loaded, min: false }],
+                labels: Vec::new(),
+                fields: Default::default(),
+                hover: None,
+                stopped: Some(pt((0.35, 0.60))),
+                stopped_maybe: false,
+            };
+            MapMarks {
+                left: 400,
+                top: 200,
+                size: 882,
+                small: false,
+                marks: vec![
+                    MapMark { label: "A1".into(), x: p1.0, y: p1.1, selected: true, objective: false, precision_m: Some(1.0), covered: false },
+                    MapMark { label: "A2".into(), x: p2.0, y: p2.1, selected: false, objective: false, precision_m: Some(1.0), covered: false },
+                ],
+                coarse_m: 10.0,
+                blast: Some(Blast { reach_px: (0.05 * s) as f32, kill_px: (0.02 * s) as f32, reach_m: 50.0 }),
+                zone: None,
+                planning: Some(planning),
+                follow: None,
+                zoom: Some(ZoomFollow { at, container, zoom, origin, fixed_offset, nudge }),
+                pred: Some(pt((0.41, 0.51))),
+                scale: 1.0,
+            }
+        };
+        let mut w = window();
+        let base = make(t0, 1.0, (0.0, 0.0), (1.2, -0.8));
+        assert!(w.show(Some(&base)).expect("show base"));
+        // Wheel while left button is held is ignored.
+        w.set_left_down(true);
+        w.wheel(1.0, (800, 600), t0 + ms(10));
+        assert!(!w.zooming());
+        w.set_left_down(false);
+        // Wheel notch at t0 + 20 ms: held back while target is earlier.
+        let pos = (800, 600);
+        w.wheel(1.0, pos, t0 + ms(20));
+        assert!(w.zooming());
+        assert!(!w.follow_zoom(t0 + ms(18)).expect("before notch"));
+        // HUD frame stamped at t0 + 20 ms arrives before target reaches it: held, not drawn early.
+        let (z1, o1) = step_wheel(container, fixed_offset, (1.0, (0.0, 0.0)), 1.0, pos);
+        let hud_m1 = make(t0 + ms(20), z1, o1, (0.0, 0.0));
+        assert!(!w.show(Some(&hud_m1)).expect("hold ahead"));
+        assert!(!w.follow_zoom(t0 + ms(19)).expect("still before notch"));
+        // Target reaches t0 + 20 ms: drawn once, matching exact un-nudged 1.2x coordinates.
+        assert!(w.follow_zoom(t0 + ms(20)).expect("at notch"));
+        let shown = w.shown.as_ref().expect("shown");
+        assert!((shown.marks[0].x - hud_m1.marks[0].x).abs() < 1e-3 && (shown.marks[0].y - hud_m1.marks[0].y).abs() < 1e-3);
+        // Second notch at t0 + 30 ms applied before HUD sends it, then HUD's M2 causes no redraw.
+        w.wheel(1.0, pos, t0 + ms(30));
+        assert!(w.follow_zoom(t0 + ms(30)).expect("second notch"));
+        let (z2, o2) = step_wheel(container, fixed_offset, (z1, o1), 1.0, pos);
+        let hud_m2 = make(t0 + ms(30), z2, o2, (0.0, 0.0));
+        let shown = w.shown.as_ref().expect("shown2");
+        assert!((shown.marks[0].x - hud_m2.marks[0].x).abs() < 1e-3 && (shown.marks[0].y - hud_m2.marks[0].y).abs() < 1e-3);
+        assert!(!w.show(Some(&hud_m2)).expect("queue m2"));
+        assert!(!w.follow_zoom(t0 + ms(32)).expect("m2 matches drawn, no redraw"));
+        // Stepped-cadence jitter moving target backward must not revert zoom or increment drag commits.
+        let commits_before = w.commits();
+        assert!(!w.follow_zoom(t0 + ms(25)).expect("jittered earlier target"));
+        assert_eq!(w.commits(), commits_before);
+        let shown = w.shown.as_ref().expect("shown still m2");
+        assert!((shown.marks[0].x - hud_m2.marks[0].x).abs() < 1e-3 && (shown.marks[0].y - hud_m2.marks[0].y).abs() < 1e-3);
+        // Wheel right after pan button release (while DragEnd has not arrived yet) is kept and applied once pan ends.
+        let pan_marks = MapMarks { follow: Some(PanFollow { at: t0 + ms(40), limits: FREE, press: (800.0, 600.0), pressed_at: t0 + ms(35), start_px: 0.0, lost_px: 0.0 }), ..hud_m2.clone() };
+        w.set_left_down(true);
+        assert!(w.show(Some(&pan_marks)).expect("start pan"));
+        w.set_left_down(false);
+        w.wheel(1.0, pos, t0 + ms(50));
+        // Pan ends with follow: None at t0 + 45 ms: queued post-release wheel at t0 + 50 ms replays cleanly.
+        let pan_end = make(t0 + ms(45), z2, o2, (0.0, 0.0));
+        assert!(w.show(Some(&pan_end)).expect("end pan"));
+        assert!(w.zooming());
+        assert!(w.follow_zoom(t0 + ms(50)).expect("replay post-release wheel"));
+        let (z3, o3) = step_wheel(container, fixed_offset, (z2, o2), 1.0, pos);
+        let expected_m3 = make(t0 + ms(50), z3, o3, (0.0, 0.0));
+        let shown = w.shown.as_ref().expect("shown3");
+        assert!((shown.marks[0].x - expected_m3.marks[0].x).abs() < 1e-3 && (shown.marks[0].y - expected_m3.marks[0].y).abs() < 1e-3);
     }
 }

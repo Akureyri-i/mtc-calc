@@ -2,7 +2,10 @@
 //!
 //! Markers are recorded by their label ("A3") from V1/V2 sightings; each target keeps the
 //! position from its highest-resolution sighting (container size × zoom), averaging sightings of
-//! equal resolution. V3 and unlabelled sightings only refresh a matching target.
+//! equal resolution. The game puts every marker, placed or dragged, on a lattice of
+//! `LATTICE_M` counted from the map's centre: seen large enough to tell the lattice points apart
+//! (`LATTICE_MIN_PX`), a marker is on one exactly and stays there (`Target::pinned`). V3 and
+//! unlabelled sightings only refresh a matching target.
 //!
 //! Game rules this follows:
 //! - Each squad member's markers carry a letter by joining order: the squad's creator (or a
@@ -45,7 +48,10 @@
 //! marker is often seen once while it is placed in a zoomed view, then only after the view has
 //! moved on). Labelled sightings are handled before unlabelled ones, in number order. A label
 //! whose letter is cut by an icon (`?`) refreshes an own target with that number nearby, or, while
-//! no squad marker has been seen, adds the next number; anything else is ignored. A marker that
+//! no squad marker has been seen, adds the next number when the label sits where its letter can be
+//! cut (under an objective icon or past the container's top or right edge, as for hidden labels
+//! below); anything else is ignored. A squad's vehicle icons are marker green, and glyph-like
+//! pieces of them (a drone's rotor) read as such labels anywhere. A marker that
 //! has just appeared (its spot was in view and empty in the previous V1/V2 frame) with its label
 //! hidden under an objective icon gets the next number, likewise only without squad markers; a
 //! marker that was already there may be older, so it waits for its label. When its real label
@@ -64,15 +70,32 @@
 //! from its target moves the target there at once (`TargetEvent::Moved`), and nothing is removed.
 //! A hovered marker that goes missing is removed only with a right click seen
 //! (`MapFrame::right_click`); the hint itself shows before the click, while hovering.
+//!
+//! With the clicks themselves (`MapFrame::right_clicked`, `left_clicked`) the game's own rule
+//! decides at the click: a right click on V1 deletes the player's marker nearest to it among those
+//! whose hit area it is in (`HIT_RADIUS` of the point, or the label's box); another member's marker
+//! there takes the click and nothing happens. A left click on "Clear all" empties the map. Either
+//! is applied at the first V1 frame that shows it (the marker gone; no own marker), since a frame
+//! captured just after the click can still show the marker, or by the minimap when the map closes
+//! first. A click that is unclear (another marker about as near) or whose result never shows within
+//! `CLICK_SHOWS_MS` is left to the rules above.
 
-use crate::map::cues::CLEAR_ALL_BUTTON;
 use crate::map::geometry::{MapTransform, MapView};
 use crate::map::markers::{CUT_LETTER, MarkerSighting};
 
+/// The lattice markers sit on (m on the ground, from the map's centre).
+pub const LATTICE_M: f64 = 5.0;
+/// A whole diamond pins its target when a lattice step is at least this large on screen (frame px)
+/// and it is read within `LATTICE_MAX_OFF` steps of a point on both axes: diamonds are read 0.1–0.2
+/// steps off (median), up to 1.9 px, which where a step is only 4 px can be near the middle between
+/// two points.
+const LATTICE_MIN_PX: f64 = 4.0;
+const LATTICE_MAX_OFF: f64 = 0.3;
+
 /// Most markers a player can have on the map.
 pub const MAX_OWN: usize = 6;
-/// The squad's letters: one per member, by joining order.
-pub const LETTERS: [char; 6] = ['A', 'B', 'C', 'D', 'E', 'F'];
+/// The squad's letters: one per member, by joining order (the creator and up to ten more).
+pub const LETTERS: [char; 11] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'];
 /// Each letter's markers are counted over the V1/V2 frames of this long (ms): a label hidden in
 /// one frame (another label over it) still counts.
 const LETTERS_MS: u64 = 2000;
@@ -81,7 +104,8 @@ const DEFAULT_SERIES: char = 'A';
 /// A marker that appears within this long (ms) after the player placed one, at the clicked spot,
 /// is theirs.
 const PLACE_MS: u64 = 2000;
-/// … within this (view px) of the clicked spot (the marked point is the clicked point).
+/// … within this (view px) of the clicked spot (the marker goes to the nearest lattice point, up to
+/// half a step from the click on each axis).
 const PLACE_PX: f64 = 8.0;
 /// A labelled sighting this far (view px) from its target disagrees with it.
 const REUSE_PX: f64 = 8.0;
@@ -96,7 +120,7 @@ const EMPTIED_MS: u64 = 1000;
 const MISSING_MS: u64 = 1500;
 /// Label box of a marker relative to its point (frame px): x from, x to, y from, y to.
 const LABEL_BOX: (f64, f64, f64, f64) = (9.0, 36.0, -27.0, -16.0);
-/// Half-diagonal of an objective icon (frame px).
+/// Half-diagonal of an objective icon (frame px at the reference; `TargetBook::set_objective_scales`).
 const OBJECTIVE_HALF: f64 = 20.5;
 /// Frames a new label (or an unlabelled marker with a hidden label) must be seen in.
 const CONFIRM_FRAMES: u32 = 2;
@@ -116,13 +140,26 @@ const MISSING_FRAMES: u32 = 2;
 /// marker" (or Clear all for every target), and without (the HUD reads the minimap every 500 ms).
 const MINIMAP_CONFIRM: u32 = 2;
 const MINIMAP_UNSEEN: u32 = 5;
-/// Minimap spots this close (frame px) to an objective icon's centre are not judged.
+/// Minimap spots this close (frame px at the reference) to an objective icon's centre are not judged.
 const MINIMAP_OBJECTIVE_PX: f64 = 24.0;
 /// Sightings within this relative resolution count as equally good.
 const SAME_SCALE: f64 = 0.01;
 /// A same-resolution sighting this far (view px) from its target, held for `CONFIRM_FRAMES`
 /// frames, is the marker placed again close by: it replaces the position instead of averaging.
 const MOVED_PX: f64 = 1.5;
+/// The game's hit area of a marker, in the units it draws markers in (`TargetBook::set_marker_unit`):
+/// within `HIT_RADIUS` of its point, or in its label's box, which runs right from `HIT_LABEL.0` to
+/// the label's width plus `HIT_LABEL.1` (`HIT_CHAR` per character, at least `HIT_LABEL_MIN`) and
+/// down from `HIT_LABEL.2` to `HIT_LABEL.3`. A click takes the nearest marker whose area it is in.
+const HIT_RADIUS: f64 = 16.0;
+const HIT_LABEL: (f64, f64, f64, f64) = (4.5, 7.5, -30.5, -4.5);
+const HIT_CHAR: f64 = 10.0;
+const HIT_LABEL_MIN: f64 = 36.0;
+/// A click is put on one of the player's markers only when no other marker it is on is within
+/// this (frame px) of being as near: positions are read a pixel or two off.
+const HIT_CLEAR_PX: f64 = 3.0;
+/// What a click did (a marker deleted, the map emptied) must show within this long (ms).
+const CLICK_SHOWS_MS: u64 = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
@@ -134,6 +171,8 @@ pub struct Target {
     pub scale: f64,
     /// Sightings averaged at that resolution.
     pub sightings: u32,
+    /// `map` is the lattice point the marker is on, not a reading.
+    pub pinned: bool,
     /// Consecutive V1 frames in which it should have been visible but was not.
     pub missing_frames: u32,
     /// Since when it should have been visible (V1/V2) but was not.
@@ -150,11 +189,20 @@ pub struct Target {
 
 impl Target {
     fn new(label: String, map: (f64, f64), scale: f64, inferred: bool, first_seen: u64) -> Self {
-        Self { label, map, scale, sightings: 1, missing_frames: 0, missing_since: None, inferred, moved: None, first_seen, minimap_absent: 0 }
+        Self { label, map, scale, sightings: 1, pinned: false, missing_frames: 0, missing_since: None, inferred, moved: None, first_seen, minimap_absent: 0 }
     }
 
     fn number(&self) -> u32 {
         number_of(&self.label).unwrap_or(0)
+    }
+
+    /// The marker is seen somewhere else: at `at` by a reading at `scale`, or on lattice point `pin`.
+    fn place(&mut self, at: (f64, f64), scale: f64, pin: Option<(f64, f64)>) {
+        self.map = pin.unwrap_or(at);
+        self.pinned = pin.is_some();
+        self.scale = scale;
+        self.sightings = 1;
+        self.moved = None;
     }
 }
 
@@ -197,7 +245,16 @@ pub struct MapFrame<'a> {
     /// The latest right click on V1 away from any marker (the player placing one): when (ms, on
     /// the `t_ms` clock) and where (frame px). `None` without input.
     pub placed: Option<(u64, (f64, f64))>,
+    /// The latest right click on V1, whatever it did: when (ms) and where (frame px). `None`
+    /// without input.
+    pub right_clicked: Option<(u64, (f64, f64))>,
+    /// The latest left click on V1: when the button came up (ms), where it went down and where up
+    /// (frame px). `None` without input.
+    pub left_clicked: Option<LeftClick>,
 }
+
+/// A left click: when the button came up (ms), where it went down and where up (frame px).
+pub type LeftClick = (u64, (f64, f64), (f64, f64));
 
 /// Whose marker a sighting is.
 #[derive(Clone, Debug, PartialEq)]
@@ -243,9 +300,56 @@ struct Pending {
     first_seen: u64,
 }
 
+/// The "Clear all" button (x, y, width, height) from `MapFrame::client_origin`, in the geometry the
+/// frames' transforms and cursor are in; the reference's until told.
+#[derive(Clone, Copy)]
+struct ClearAll((f64, f64, f64, f64));
+
+impl Default for ClearAll {
+    fn default() -> Self {
+        Self(crate::layout::Placement::new((0, 0), crate::layout::UiLayout::REFERENCE).clear_all())
+    }
+}
+
+/// The objective icons' size per view against the reference's (`MapView::ALL` order); 1 until told.
+#[derive(Clone, Copy)]
+struct ObjectiveScales([f64; 3]);
+
+impl Default for ObjectiveScales {
+    fn default() -> Self {
+        Self([1.0; 3])
+    }
+}
+
+impl ObjectiveScales {
+    fn of(&self, view: MapView) -> f64 {
+        self.0[MapView::ALL.iter().position(|&v| v == view).unwrap_or(0)]
+    }
+}
+
+/// Frame px per unit the game draws markers in; the reference's until told.
+#[derive(Clone, Copy)]
+struct MarkerUnit(f64);
+
+impl Default for MarkerUnit {
+    fn default() -> Self {
+        let layout = crate::layout::UiLayout::REFERENCE;
+        Self(layout.game().map_scale() * f64::from(layout.dpi) / 96.0)
+    }
+}
+
 #[derive(Default)]
 pub struct TargetBook {
+    clear_all: ClearAll,
+    marker_unit: MarkerUnit,
+    objective_scales: ObjectiveScales,
     targets: Vec<Target>,
+    /// A right click on this target (the game deleted it), and when.
+    deleting: Option<(String, u64)>,
+    /// A left click on "Clear all", when.
+    clearing: Option<u64>,
+    /// The right and left click last taken up (their times).
+    clicks_seen: (Option<u64>, Option<u64>),
     /// Label under the cursor while "Remove marker" showed, and when.
     hovered: Option<(String, u64)>,
     /// Last time the cursor was on "Clear all".
@@ -266,6 +370,8 @@ pub struct TargetBook {
     squad_seen: bool,
     /// The previous V1/V2 frame: its transform and where it showed markers.
     previous: Option<(MapTransform, Vec<(f64, f64)>)>,
+    /// Lattice steps to the map's side.
+    lattice: Option<f64>,
     /// When a drag was last seen (ms).
     last_drag: Option<u64>,
     /// The letter followed: the player's (once a placement showed it) unless another was chosen.
@@ -273,7 +379,7 @@ pub struct TargetBook {
     /// The player's letter, once a placement showed it.
     own: Option<char>,
     /// Labels per letter in each recent V1/V2 frame (`LETTERS_MS`), by time.
-    letter_frames: std::collections::VecDeque<(u64, [u32; 6])>,
+    letter_frames: std::collections::VecDeque<(u64, [u32; LETTERS.len()])>,
     /// The labelled markers of the latest V1/V2 frame, every letter's: label, map position.
     labelled: Vec<(String, (f64, f64))>,
     /// A placement waiting for its marker.
@@ -305,10 +411,29 @@ impl TargetBook {
     /// Forget everything (new round or map) but the player's letter: the squad outlasts a round.
     /// The book follows the player's letter again.
     pub fn reset(&mut self) {
-        let own = self.own;
+        let (own, clear_all, marker_unit, objective_scales) = (self.own, self.clear_all, self.marker_unit, self.objective_scales);
         *self = Self::default();
+        self.clear_all = clear_all;
+        self.marker_unit = marker_unit;
+        self.objective_scales = objective_scales;
         self.own = own;
         self.series = own;
+    }
+
+    /// Where the "Clear all" button is drawn (`Placement::clear_all`).
+    pub fn set_clear_all(&mut self, button: (f64, f64, f64, f64)) {
+        self.clear_all = ClearAll(button);
+    }
+
+    /// Frame px per unit the game draws V1's markers in, in the geometry the frames are in.
+    pub fn set_marker_unit(&mut self, px: f64) {
+        self.marker_unit = MarkerUnit(px);
+    }
+
+    /// The objective icons' size per view against the reference's (`MapView::ALL` order,
+    /// `objectives::objective_icon_scale`).
+    pub fn set_objective_scales(&mut self, scales: [f64; 3]) {
+        self.objective_scales = ObjectiveScales(scales);
     }
 
     /// Follows another letter: the targets of the one followed now are reported removed and that
@@ -354,13 +479,15 @@ impl TargetBook {
         self.disagreeing.clear();
         self.hovered = None;
         self.clear_pressed = None;
+        self.deleting = None;
+        self.clearing = None;
         self.empty_since = None;
         self.minimap_empty = 0;
     }
 
     /// Counts each letter's labels in a V1/V2 frame and keeps the labelled markers.
     fn note_letters(&mut self, frame: &MapFrame) {
-        let mut counts = [0u32; 6];
+        let mut counts = [0u32; LETTERS.len()];
         self.labelled.clear();
         for m in frame.markers {
             let Some(label) = m.label.as_deref() else { continue };
@@ -419,6 +546,22 @@ impl TargetBook {
         self.objectives = objectives;
     }
 
+    /// The current map's side (m), for the lattice; `None` when it is not known exactly.
+    pub fn set_map_size(&mut self, size_m: Option<f64>) {
+        self.lattice = size_m.map(|m| m / LATTICE_M);
+    }
+
+    /// The lattice point of a marker read at `map` at `scale` (frame px per map unit), where that tells
+    /// which one it is.
+    fn lattice_point(&self, map: (f64, f64), scale: f64) -> Option<(f64, f64)> {
+        let steps = self.lattice.filter(|n| scale / n >= LATTICE_MIN_PX)?;
+        let axis = |v: f64| {
+            let at = (v - 0.5) * steps;
+            ((at - at.round()).abs() <= LATTICE_MAX_OFF).then(|| 0.5 + at.round() / steps)
+        };
+        Some((axis(map.0)?, axis(map.1)?))
+    }
+
     /// Whether a marker at `map` was not there in the previous V1/V2 frame although its spot was in
     /// view (placed just now).
     fn just_appeared(&self, map: (f64, f64)) -> bool {
@@ -445,7 +588,7 @@ impl TargetBook {
             // L1 distance from the icon centre to the nearest point of the label box.
             let dx = (point.0 + bx0 - ox).max(ox - (point.0 + bx1)).max(0.0);
             let dy = (point.1 + by0 - oy).max(oy - (point.1 + by1)).max(0.0);
-            dx + dy <= OBJECTIVE_HALF
+            dx + dy <= OBJECTIVE_HALF * self.objective_scales.of(t.view)
         })
     }
 
@@ -485,15 +628,16 @@ impl TargetBook {
         }
         let series = self.series();
         // Own targets whose spot is in view with no diamond on it in this frame.
-        let vacated: Vec<usize> = if t.view == MapView::Mini {
+        let vacated: Vec<String> = if t.view == MapView::Mini {
             Vec::new()
         } else {
-            (0..self.targets.len())
-                .filter(|&i| {
-                    let x = &self.targets[i];
+            self.targets
+                .iter()
+                .filter(|x| {
                     let (fx, fy) = t.to_frame(x.map.0, x.map.1);
                     x.label.starts_with(series) && t.contains_frame(fx, fy) && frame.markers.iter().all(|m| px(m.map, x.map) > MATCH_PX)
                 })
+                .map(|x| x.label.clone())
                 .collect()
         };
 
@@ -509,10 +653,12 @@ impl TargetBook {
             .map(|(o, m)| match o {
                 Owner::Cut(n) => {
                     // A cut letter's leftover can read as a digit, so only an own target with that
-                    // number right there, or (no squad) exactly the next number, is trusted.
+                    // number right there, or (no squad) exactly the next number where a letter can
+                    // be cut, is trusted: pieces of a squad's green icons read as such labels
+                    // anywhere on the map.
                     let label = format!("{series}{n}");
                     let nearby = self.targets.iter().any(|x| x.label == label && px(x.map, m.map) <= REUSE_PX);
-                    let next = !self.squad_seen && n == self.largest_number() + 1;
+                    let next = !self.squad_seen && n == self.largest_number() + 1 && self.label_hidden(t, m.frame);
                     if nearby || next { Owner::Own(label) } else { Owner::Squad }
                 }
                 o => o,
@@ -537,12 +683,10 @@ impl TargetBook {
         // Dragging: a single label away from its target is that marker being moved.
         if frame.dragging
             && let [(label, pos, _)] = away.as_slice()
+            && let pin = self.lattice_point(*pos, scale)
             && let Some(target) = self.targets.iter_mut().find(|x| &x.label == label)
         {
-            target.map = *pos;
-            target.scale = scale;
-            target.sightings = 1;
-            target.moved = None;
+            target.place(*pos, scale, pin);
             self.disagreeing.retain(|d| &d.0 != label);
             events.push(TargetEvent::Moved(label.clone()));
             away.clear();
@@ -596,13 +740,29 @@ impl TargetBook {
                     .map(|(i, _)| i),
                 Owner::Squad | Owner::Cut(_) => continue,
             };
+            let pin = if sighting.complete && !sighting.from_label { self.lattice_point(sighting.map, scale) } else { None };
             if let Some(i) = index {
                 own_seen = true;
                 let target = &mut self.targets[i];
                 if matches!(o, Owner::Own(_)) {
                     target.inferred = false;
                 }
-                if sighting.complete {
+                if let Some(at) = pin.filter(|_| !target.pinned) {
+                    target.place(at, scale.max(target.scale), pin);
+                } else if target.pinned {
+                    // It stays on its point until it shows on another one and holds (placed again
+                    // close by); readings too coarse to tell say nothing.
+                    target.scale = if pin.is_some() { scale.max(target.scale) } else { target.scale };
+                    target.moved = match (pin, target.moved) {
+                        (Some(at), _) if px(at, target.map) < 0.5 * LATTICE_MIN_PX => None,
+                        (Some(at), Some((m, k))) if px(at, m) < 0.5 * LATTICE_MIN_PX => Some((m, k + 1)),
+                        (Some(at), _) => Some((at, 1)),
+                        (None, moved) => moved,
+                    };
+                    if let Some((at, _)) = target.moved.filter(|m| m.1 >= CONFIRM_FRAMES) {
+                        target.place(at, scale, Some(at));
+                    }
+                } else if sighting.complete {
                     if scale > target.scale * (1.0 + SAME_SCALE) {
                         target.map = sighting.map;
                         target.scale = scale;
@@ -670,7 +830,9 @@ impl TargetBook {
                                 self.add(Target::new(p.label, p.map, p.scale, false, p.first_seen), None, &mut events);
                             }
                         }
-                        self.add(Target::new(label.clone(), sighting.map, resolution, false, first_seen), None, &mut events);
+                        let mut target = Target::new(label.clone(), sighting.map, resolution, false, first_seen);
+                        target.place(sighting.map, resolution, pin);
+                        self.add(target, None, &mut events);
                     }
                 }
                 Owner::Unlabelled
@@ -680,13 +842,11 @@ impl TargetBook {
                         && self.label_hidden(t, sighting.frame) =>
                 {
                     // Dragged where its label is hidden (to the map's edge): the target moves.
-                    let target = &mut self.targets[vacated[0]];
-                    target.map = sighting.map;
-                    target.scale = scale;
-                    target.sightings = 1;
-                    target.moved = None;
-                    own_seen = true;
-                    events.push(TargetEvent::Moved(target.label.clone()));
+                    if let Some(target) = self.targets.iter_mut().find(|x| x.label == vacated[0]) {
+                        target.place(sighting.map, scale, pin);
+                        own_seen = true;
+                        events.push(TargetEvent::Moved(target.label.clone()));
+                    }
                 }
                 Owner::Unlabelled
                     if !self.squad_seen
@@ -727,6 +887,7 @@ impl TargetBook {
             self.unnamed.retain(|u| unnamed_seen.iter().any(|&m| px(u.0, m) <= MATCH_PX) || !in_view(u.0));
             self.previous = Some((*t, frame.markers.iter().map(|m| m.map).collect()));
         }
+        self.take_clicks(frame, &owners);
         // `matched` follows `targets` after additions and removals inside `add`.
         let matched: Vec<bool> = self
             .targets
@@ -750,6 +911,77 @@ impl TargetBook {
         events
     }
 
+    /// The clicks a V1 frame brings (input): a right click on one of the player's markers deletes
+    /// it, a left click on "Clear all" (pressed and released on it) empties the map. Each is
+    /// applied once a frame shows it (`track_removals`), or the minimap does.
+    fn take_clicks(&mut self, frame: &MapFrame, owners: &[Owner]) {
+        let t = &frame.transform;
+        if t.view != MapView::Full {
+            return;
+        }
+        let series = self.series();
+        // Following another member: their markers are not the player's to delete or clear.
+        let own = self.own.is_none_or(|o| o == series);
+        let fresh = |at: u64, seen: Option<u64>| seen != Some(at) && frame.t_ms.saturating_sub(at) <= CLICK_SHOWS_MS;
+        if let Some((at, click)) = frame.right_clicked
+            && fresh(at, self.clicks_seen.0)
+        {
+            self.clicks_seen.0 = Some(at);
+            // Holding the left button the player may be dragging a marker, and then the game
+            // deletes nothing.
+            if own
+                && !frame.dragging
+                && t.contains_frame(click.0, click.1)
+                && let Some(label) = self.hit(frame, owners, click)
+            {
+                self.hovered = Some((label.clone(), at));
+                self.deleting = Some((label, at));
+            }
+        }
+        if let Some((at, down, up)) = frame.left_clicked
+            && fresh(at, self.clicks_seen.1)
+        {
+            self.clicks_seen.1 = Some(at);
+            let ClearAll((bx, by, bw, bh)) = self.clear_all;
+            let (bx, by) = (bx + f64::from(frame.client_origin.0), by + f64::from(frame.client_origin.1));
+            let on = |(x, y): (f64, f64)| x >= bx && y >= by && x < bx + bw && y < by + bh;
+            if own && on(down) && on(up) && !self.targets.is_empty() {
+                self.clear_pressed = Some(at);
+                self.clearing = Some(at);
+            }
+        }
+    }
+
+    /// The target a click at `click` (frame px) deletes by the game's rule: the player's marker
+    /// nearest to it among those whose hit area it is in, when no other marker it is on (another
+    /// member's, an own one not yet taken, a diamond no target accounts for) is about as near.
+    fn hit(&self, frame: &MapFrame, owners: &[Owner], click: (f64, f64)) -> Option<String> {
+        let t = &frame.transform;
+        let unit = self.marker_unit.0;
+        let reach = |point: (f64, f64), chars: usize| {
+            let (dx, dy) = (click.0 - point.0, click.1 - point.1);
+            let width = (HIT_CHAR * chars as f64).max(HIT_LABEL_MIN);
+            let (lx, ly) = (dx / unit, dy / unit);
+            let on_label = (HIT_LABEL.0..=width + HIT_LABEL.1).contains(&lx) && (HIT_LABEL.2..=HIT_LABEL.3).contains(&ly);
+            let d = dx.hypot(dy);
+            (t.contains_frame(point.0, point.1) && (d <= HIT_RADIUS * unit || on_label)).then_some(d)
+        };
+        let at = |x: &Target| t.to_frame(x.map.0, x.map.1);
+        let mut own: Vec<(f64, &str)> = self.targets.iter().filter_map(|x| reach(at(x), x.label.len()).map(|d| (d, x.label.as_str()))).collect();
+        own.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let &(nearest, label) = own.first()?;
+        let others = frame.markers.iter().zip(owners).filter_map(|(m, o)| {
+            let taken = match o {
+                Owner::Own(l) => self.target(l).is_some(),
+                Owner::Unlabelled => self.targets.iter().any(|x| (at(x).0 - m.frame.0).hypot(at(x).1 - m.frame.1) <= MATCH_PX),
+                _ => false,
+            };
+            if taken { None } else { reach(m.frame, m.label.as_ref().map_or(2, String::len)) }
+        });
+        let rival = own.iter().skip(1).map(|o| o.0).chain(others).fold(f64::INFINITY, f64::min);
+        (rival > nearest + HIT_CLEAR_PX).then(|| label.to_owned())
+    }
+
     /// Deletions and emptying confirmed on the minimap (the map closed right after them).
     fn track_minimap(&mut self, frame: &MapFrame, matched: &[bool], events: &mut Vec<TargetEvent>) {
         let Some(spot_clear) = frame.spot_clear else { return };
@@ -763,7 +995,7 @@ impl TargetBook {
                 let (fx, fy) = t.to_frame(x.map.0, x.map.1);
                 e && !self.objectives.iter().any(|&(u, v)| {
                     let (ox, oy) = t.to_frame(u, v);
-                    (ox - fx).hypot(oy - fy) <= MINIMAP_OBJECTIVE_PX
+                    (ox - fx).hypot(oy - fy) <= MINIMAP_OBJECTIVE_PX * self.objective_scales.of(t.view)
                 })
             })
             .collect();
@@ -811,6 +1043,8 @@ impl TargetBook {
         self.targets.clear();
         self.hovered = None;
         self.clear_pressed = None;
+        self.deleting = None;
+        self.clearing = None;
         self.disagreeing.clear();
         self.empty_since = None;
         self.minimap_empty = 0;
@@ -838,6 +1072,30 @@ impl TargetBook {
             }
             target.missing_since = if missing { target.missing_since.or(Some(frame.t_ms)) } else { None };
         }
+        // What a click did, once a V1 frame shows it: a frame captured just after the click can
+        // still show the marker. One that never shows was not the click's.
+        if let Some((label, at)) = self.deleting.clone() {
+            match self.targets.iter().position(|x| x.label == label) {
+                Some(i) if t.view == MapView::Full && !matched[i] => {
+                    self.targets.remove(i);
+                    self.deleting = None;
+                    self.hovered = None;
+                    events.push(TargetEvent::Removed(label));
+                    return;
+                }
+                Some(_) if frame.t_ms.saturating_sub(at) <= CLICK_SHOWS_MS => {}
+                _ => self.deleting = None,
+            }
+        }
+        if let Some(at) = self.clearing {
+            if t.view == MapView::Full && !own_seen && !self.targets.is_empty() {
+                self.clear(events);
+                return;
+            }
+            if frame.t_ms.saturating_sub(at) > CLICK_SHOWS_MS {
+                self.clearing = None;
+            }
+        }
         // Operation side (V1).
         if t.view == MapView::Full
             && let Some(cursor) = frame.cursor
@@ -863,9 +1121,9 @@ impl TargetBook {
                     self.hovered = Some((label, frame.t_ms));
                 }
             }
-            let (bx, by, bw, bh) = CLEAR_ALL_BUTTON;
-            let (bx, by) = (f64::from(bx + frame.client_origin.0), f64::from(by + frame.client_origin.1));
-            if cursor.0 >= bx && cursor.1 >= by && cursor.0 < bx + f64::from(bw) && cursor.1 < by + f64::from(bh) && !self.targets.is_empty() {
+            let ClearAll((bx, by, bw, bh)) = self.clear_all;
+            let (bx, by) = (bx + f64::from(frame.client_origin.0), by + f64::from(frame.client_origin.1));
+            if cursor.0 >= bx && cursor.1 >= by && cursor.0 < bx + bw && cursor.1 < by + bh && !self.targets.is_empty() {
                 self.clear_pressed = Some(frame.t_ms);
             }
         }
@@ -920,7 +1178,7 @@ mod tests {
     }
 
     fn observe(book: &mut TargetBook, t: MapTransform, t_ms: u64, markers: &[MarkerSighting]) -> Vec<TargetEvent> {
-        book.observe(&MapFrame { t_ms, transform: t, markers, remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None })
+        book.observe(&MapFrame { t_ms, transform: t, markers, remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None })
     }
 
     fn view() -> MapTransform {
@@ -1025,7 +1283,7 @@ mod tests {
         // The click, then the marker a few frames later.
         let click = (now, spot(5));
         let frame = |book: &mut TargetBook, t_ms: u64, markers: &[MarkerSighting]| {
-            book.observe(&MapFrame { t_ms, transform: t, markers, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(5)), client_origin: (0, 34), spot_clear: None, placed: Some(click) })
+            book.observe(&MapFrame { t_ms, transform: t, markers, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(5)), client_origin: (0, 34), spot_clear: None, placed: Some(click), right_clicked: None, left_clicked: None })
         };
         let mut events = frame(&mut book, now, &others);
         let mut with_c1 = others.clone();
@@ -1059,7 +1317,7 @@ mod tests {
         let click = (now, spot(1));
         for k in 0..3 {
             let markers = if k == 0 { &squad[2..] } else { &squad[..] };
-            book.observe(&MapFrame { t_ms: now + 100 * k, transform: t, markers, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(1)), client_origin: (0, 34), spot_clear: None, placed: Some(click) });
+            book.observe(&MapFrame { t_ms: now + 100 * k, transform: t, markers, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(1)), client_origin: (0, 34), spot_clear: None, placed: Some(click), right_clicked: None, left_clicked: None });
         }
         now += 300;
         show(&mut book, &mut now, &squad);
@@ -1089,7 +1347,7 @@ mod tests {
         let mut events = Vec::new();
         for k in 0..4 {
             let markers = if k == 0 { &squad[..] } else { &with_c3[..] };
-            events.extend(book.observe(&MapFrame { t_ms: now + 100 * k, transform: t, markers, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(6)), client_origin: (0, 34), spot_clear: None, placed: Some(click) }));
+            events.extend(book.observe(&MapFrame { t_ms: now + 100 * k, transform: t, markers, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(6)), client_origin: (0, 34), spot_clear: None, placed: Some(click), right_clicked: None, left_clicked: None }));
         }
         assert!(events.contains(&TargetEvent::Series('C')), "{events:?}");
         assert_eq!(book.series(), 'C');
@@ -1122,7 +1380,7 @@ mod tests {
         show(&mut book, &mut now, &others);
         let click = (now, spot(5));
         for k in 0..3 {
-            book.observe(&MapFrame { t_ms: now + 100 * k, transform: t, markers: &others, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(5)), client_origin: (0, 34), spot_clear: None, placed: Some(click) });
+            book.observe(&MapFrame { t_ms: now + 100 * k, transform: t, markers: &others, remove_hint: false, dragging: false, right_click: Some(true), cursor: Some(spot(5)), client_origin: (0, 34), spot_clear: None, placed: Some(click), right_clicked: None, left_clicked: None });
         }
         assert_eq!(book.series(), 'A');
         assert_eq!(labels(&book), ["A1"]);
@@ -1134,13 +1392,13 @@ mod tests {
         let t = MapTransform::fixed(MapView::Full, (0, 34));
         let at = |u: f64, v: f64, label: &str| sighting(&t, t.to_frame(u, v), Some(label));
         for k in 0..3 {
-            book.observe(&MapFrame { t_ms: 100 * k, transform: t, markers: &[at(0.3, 0.3, "A1"), at(0.6, 0.6, "A2")], remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None });
+            book.observe(&MapFrame { t_ms: 100 * k, transform: t, markers: &[at(0.3, 0.3, "A1"), at(0.6, 0.6, "A2")], remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
         }
         // The drag: "Remove marker" over A2, A2 gone from its spot, then its label further on.
         let cursor = Some(t.to_frame(0.6, 0.6));
-        let e1 = book.observe(&MapFrame { t_ms: 400, transform: t, markers: &[at(0.3, 0.3, "A1")], remove_hint: true, dragging: true, right_click: None, cursor, client_origin: (0, 34), spot_clear: None, placed: None });
-        let e2 = book.observe(&MapFrame { t_ms: 500, transform: t, markers: &[at(0.3, 0.3, "A1"), at(0.7, 0.62, "A2")], remove_hint: true, dragging: true, right_click: None, cursor, client_origin: (0, 34), spot_clear: None, placed: None });
-        let e3 = book.observe(&MapFrame { t_ms: 3000, transform: t, markers: &[at(0.3, 0.3, "A1"), at(0.7, 0.62, "A2")], remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None });
+        let e1 = book.observe(&MapFrame { t_ms: 400, transform: t, markers: &[at(0.3, 0.3, "A1")], remove_hint: true, dragging: true, right_click: None, cursor, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
+        let e2 = book.observe(&MapFrame { t_ms: 500, transform: t, markers: &[at(0.3, 0.3, "A1"), at(0.7, 0.62, "A2")], remove_hint: true, dragging: true, right_click: None, cursor, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
+        let e3 = book.observe(&MapFrame { t_ms: 3000, transform: t, markers: &[at(0.3, 0.3, "A1"), at(0.7, 0.62, "A2")], remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
         assert!(e1.is_empty(), "{e1:?}");
         assert_eq!(e2, vec![TargetEvent::Moved("A2".into())]);
         assert!(e3.is_empty(), "{e3:?}");
@@ -1155,7 +1413,7 @@ mod tests {
         let at = |u: f64, v: f64, label: &str| sighting(&t, t.to_frame(u, v), Some(label));
         let cursor = Some(t.to_frame(0.6, 0.6));
         let mut observe = |t_ms: u64, markers: &[MarkerSighting], remove_hint: bool, right_click: bool| {
-            book.observe(&MapFrame { t_ms, transform: t, markers, remove_hint, dragging: false, right_click: Some(right_click), cursor, client_origin: (0, 34), spot_clear: None, placed: None })
+            book.observe(&MapFrame { t_ms, transform: t, markers, remove_hint, dragging: false, right_click: Some(right_click), cursor, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None })
         };
         let both = [at(0.3, 0.3, "A1"), at(0.6, 0.6, "A2")];
         let one = [at(0.3, 0.3, "A1")];
@@ -1229,7 +1487,7 @@ mod tests {
         let (a1, a2) = (sighting(&t, (1000.0, 600.0), Some("A1")), sighting(&t, (1300.0, 700.0), Some("A2")));
         show(&mut book, &mut now, &[a1.clone(), a2]);
         let edge = sighting(&t, (1250.0, t.top + 18.0), None);
-        let dragged = book.observe(&MapFrame { t_ms: now, transform: t, markers: &[a1.clone(), edge.clone()], remove_hint: false, dragging: true, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None });
+        let dragged = book.observe(&MapFrame { t_ms: now, transform: t, markers: &[a1.clone(), edge.clone()], remove_hint: false, dragging: true, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
         assert_eq!(dragged, vec![TargetEvent::Moved("A2".into())]);
         // Released: it stays, nothing is removed or added.
         for k in 1..30 {
@@ -1251,6 +1509,23 @@ mod tests {
         assert!(book.targets().is_empty());
     }
 
+    /// A label with its letter cut ("?1", as a drone's rotor in squad green reads) adds the next
+    /// number only where a letter can be cut: in the open it is ignored, under an objective icon it
+    /// is the player's next marker.
+    #[test]
+    fn cut_letter_adds_a_target_only_under_a_cover() {
+        let t = view();
+        let (mut book, mut now) = (TargetBook::default(), 0);
+        book.set_objectives(vec![t.to_map(1300.0, 700.0)]);
+        let open = MarkerSighting { from_label: true, ..sighting(&t, (1000.0, 900.0), Some("?1")) };
+        for _ in 0..5 {
+            assert!(show(&mut book, &mut now, std::slice::from_ref(&open)).is_empty());
+        }
+        assert!(book.targets().is_empty());
+        let covered = MarkerSighting { from_label: true, ..sighting(&t, (1280.0, 722.0), Some("?1")) };
+        assert_eq!(show(&mut book, &mut now, &[covered]), vec![TargetEvent::Added("A1".into())]);
+    }
+
     /// One minimap frame: the given labelled targets' spots show diamonds; `clear` says whether a
     /// spot without one shows plain map.
     fn minimap(book: &mut TargetBook, t_ms: u64, shown: &[&str], clear: bool) -> Vec<TargetEvent> {
@@ -1262,7 +1537,7 @@ mod tests {
             .map(|x| MarkerSighting { frame: mini.to_frame(x.map.0, x.map.1), map: x.map, label: None, complete: true, from_label: false })
             .collect();
         let spot = |_: (f64, f64)| clear;
-        book.observe(&MapFrame { t_ms, transform: mini, markers: &markers, remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: Some(&spot), placed: None })
+        book.observe(&MapFrame { t_ms, transform: mini, markers: &markers, remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: Some(&spot), placed: None, right_clicked: None, left_clicked: None })
     }
 
     fn two_targets() -> (TargetBook, u64) {
@@ -1274,13 +1549,62 @@ mod tests {
 
     /// A2 hovered with "Remove marker", then the map closed: the minimap confirms the deletion
     /// after two frames.
+    /// Zoomed in far enough, a marker is on the lattice point nearest to where it is read and stays
+    /// there; a reading between two points, or too coarse, pins nothing.
+    #[test]
+    fn a_marker_seen_large_is_on_its_lattice_point() {
+        let size_m = 2151.36;
+        let point = |i: f64, j: f64| (0.5 + i * LATTICE_M / size_m, 0.5 + j * LATTICE_M / size_m);
+        // 5×: a step is 10.25 px.
+        let zoomed = MapTransform::zoomed(MapView::Full, (0, 34), 5.0, (0.4, 0.4));
+        let at = |t: &MapTransform, p: (f64, f64), off: (f64, f64)| {
+            let (x, y) = t.to_frame(p.0, p.1);
+            sighting(t, (x + off.0, y + off.1), Some("A1"))
+        };
+        let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12;
+        let mut book = TargetBook::default();
+        book.set_map_size(Some(size_m));
+        let p = point(7.0, -3.0);
+        // First at 1× (a step is 2 px): the reading itself.
+        let whole = view();
+        for k in 0..3 {
+            observe(&mut book, whole, 100 * k, &[at(&whole, p, (0.6, -0.5))]);
+        }
+        assert!(!book.target("A1").expect("A1").pinned);
+        // At 5×, read half way between two points: not pinned; then 1.2 px off: on the point.
+        observe(&mut book, zoomed, 400, &[at(&zoomed, p, (5.0, 0.0))]);
+        assert!(!book.target("A1").expect("A1").pinned);
+        observe(&mut book, zoomed, 500, &[at(&zoomed, p, (1.2, -0.9))]);
+        let a1 = book.target("A1").expect("A1");
+        assert!(a1.pinned && same(a1.map, p), "{a1:?}");
+        // Readings off by a pixel or two, or at 1×, change nothing.
+        for (k, (t, off)) in [(&zoomed, (-2.0, 1.5)), (&whole, (0.9, 0.9)), (&zoomed, (2.4, 0.0)), (&whole, (-1.0, 0.0))].into_iter().enumerate() {
+            observe(&mut book, *t, 600 + 100 * k as u64, &[at(t, p, off)]);
+            assert!(same(book.target("A1").expect("A1").map, p));
+        }
+        // Placed again on the next point: there once it holds.
+        let q = point(7.0, -2.0);
+        let t = MapTransform::zoomed(MapView::Full, (0, 34), 2.4, (0.3, 0.3));
+        observe(&mut book, t, 1200, &[at(&t, q, (0.3, 0.2))]);
+        assert!(same(book.target("A1").expect("A1").map, p));
+        observe(&mut book, t, 1300, &[at(&t, q, (-0.4, 0.5))]);
+        assert!(same(book.target("A1").expect("A1").map, q));
+        // A map whose size is not known exactly has no lattice.
+        book.reset();
+        book.set_map_size(None);
+        for k in 0..3 {
+            observe(&mut book, zoomed, 2000 + 100 * k, &[at(&zoomed, p, (0.2, 0.2))]);
+        }
+        assert!(!book.target("A1").expect("A1").pinned);
+    }
+
     #[test]
     fn minimap_confirms_a_hovered_deletion() {
         let (mut book, now) = two_targets();
         let t = view();
         let a = sighting(&t, spot(1), Some("A1"));
         let b = sighting(&t, spot(2), Some("A2"));
-        book.observe(&MapFrame { t_ms: now, transform: t, markers: &[a, b], remove_hint: true, dragging: false, right_click: None, cursor: Some(spot(2)), client_origin: (0, 34), spot_clear: None, placed: None });
+        book.observe(&MapFrame { t_ms: now, transform: t, markers: &[a, b], remove_hint: true, dragging: false, right_click: None, cursor: Some(spot(2)), client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
         assert!(minimap(&mut book, now + 500, &["A1"], true).is_empty());
         assert_eq!(minimap(&mut book, now + 1000, &["A1"], true), vec![TargetEvent::Removed("A2".into())]);
     }
@@ -1302,17 +1626,17 @@ mod tests {
     #[test]
     fn minimap_confirms_clear_all() {
         let (mut book, now) = two_targets();
-        let (bx, by, bw, bh) = CLEAR_ALL_BUTTON;
-        let cursor = (f64::from(bx) + f64::from(bw) / 2.0, f64::from(by + 34) + f64::from(bh) / 2.0);
+        let ClearAll((bx, by, bw, bh)) = ClearAll::default();
+        let cursor = (bx + bw / 2.0, by + 34.0 + bh / 2.0);
         let t = view();
         let shown = [sighting(&t, spot(1), Some("A1")), sighting(&t, spot(2), Some("A2"))];
-        book.observe(&MapFrame { t_ms: now, transform: t, markers: &shown, remove_hint: false, dragging: false, right_click: None, cursor: Some(cursor), client_origin: (0, 34), spot_clear: None, placed: None });
+        book.observe(&MapFrame { t_ms: now, transform: t, markers: &shown, remove_hint: false, dragging: false, right_click: None, cursor: Some(cursor), client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
         // A2's spot covered: A1's plain spot shows it gone, nothing is seen.
         let mini = MapTransform::fixed(MapView::Mini, (0, 34));
         let a2 = book.target("A2").expect("A2").map;
         let spot = move |m: (f64, f64)| m != a2;
         for k in 1..=2 {
-            let events = book.observe(&MapFrame { t_ms: now + 500 * k, transform: mini, markers: &[], remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: Some(&spot), placed: None });
+            let events = book.observe(&MapFrame { t_ms: now + 500 * k, transform: mini, markers: &[], remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: Some(&spot), placed: None, right_clicked: None, left_clicked: None });
             assert_eq!(events, if k == 2 { vec![TargetEvent::Cleared] } else { vec![] });
         }
     }
@@ -1326,5 +1650,91 @@ mod tests {
             assert!(minimap(&mut book, now + 500 * k, &["A1"], false).is_empty());
         }
         assert_eq!(book.targets().len(), 2);
+    }
+
+    /// A frame with the clicks given (no hint, no cursor: the click alone decides).
+    fn clicked(book: &mut TargetBook, t_ms: u64, markers: &[MarkerSighting], right: Option<(u64, (f64, f64))>, left: Option<LeftClick>) -> Vec<TargetEvent> {
+        book.observe(&MapFrame { t_ms, transform: view(), markers, remove_hint: false, dragging: false, right_click: Some(right.is_some()), cursor: None, client_origin: (0, 34), spot_clear: None, placed: None, right_clicked: right, left_clicked: left })
+    }
+
+    #[test]
+    fn the_hit_area_is_the_games_at_the_reference() {
+        // 16 units of the marker drawing: 23.6 px at the reference.
+        assert!((HIT_RADIUS * MarkerUnit::default().0 - 23.64).abs() < 0.05, "{}", MarkerUnit::default().0);
+    }
+
+    /// A right click on A2 deletes it at the first frame that no longer shows it; the frame
+    /// captured just after the click still does.
+    #[test]
+    fn a_right_click_on_a_marker_deletes_it_once_a_frame_shows_it_gone() {
+        let (mut book, now) = two_targets();
+        let t = view();
+        let (a1, a2) = (sighting(&t, spot(1), Some("A1")), sighting(&t, spot(2), Some("A2")));
+        let click = Some((now + 10, (spot(2).0 + 5.0, spot(2).1 - 3.0)));
+        assert!(clicked(&mut book, now + 20, &[a1.clone(), a2], click, None).is_empty());
+        assert_eq!(clicked(&mut book, now + 60, &[a1], click, None), vec![TargetEvent::Removed("A2".into())]);
+        assert_eq!(labels(&book), ["A1"]);
+    }
+
+    /// The label's box is part of the hit area: a click on "A2" away from the diamond deletes it.
+    #[test]
+    fn a_right_click_on_the_label_deletes_the_marker() {
+        let (mut book, now) = two_targets();
+        let t = view();
+        let u = MarkerUnit::default().0;
+        let click = Some((now + 10, (spot(2).0 + 30.0 * u, spot(2).1 - 15.0 * u)));
+        assert_eq!(clicked(&mut book, now + 60, &[sighting(&t, spot(1), Some("A1"))], click, None), vec![TargetEvent::Removed("A2".into())]);
+    }
+
+    /// Another member's marker nearer to the click takes it: nothing is deleted at the click.
+    #[test]
+    fn a_squad_marker_nearer_to_the_click_takes_it() {
+        let (mut book, now) = two_targets();
+        let t = view();
+        let b1 = sighting(&t, (spot(2).0 + 12.0, spot(2).1), Some("B1"));
+        let click = Some((now + 10, (spot(2).0 + 10.0, spot(2).1)));
+        assert!(clicked(&mut book, now + 60, &[sighting(&t, spot(1), Some("A1")), b1], click, None).is_empty());
+        assert_eq!(labels(&book), ["A1", "A2"]);
+    }
+
+    /// A click whose deletion never shows within `CLICK_SHOWS_MS` is dropped: the marker going
+    /// missing later is not the click's.
+    #[test]
+    fn a_click_that_deletes_nothing_is_dropped() {
+        let (mut book, now) = two_targets();
+        let t = view();
+        let (a1, a2) = (sighting(&t, spot(1), Some("A1")), sighting(&t, spot(2), Some("A2")));
+        let click = Some((now + 10, spot(2)));
+        for k in 0..12 {
+            assert!(clicked(&mut book, now + 20 + 100 * k, &[a1.clone(), a2.clone()], click, None).is_empty());
+        }
+        assert!(clicked(&mut book, now + 1300, &[a1], click, None).is_empty());
+        assert_eq!(labels(&book), ["A1", "A2"]);
+    }
+
+    /// A left click on "Clear all" empties the map at the first frame showing no own marker.
+    #[test]
+    fn clear_all_clicked_empties_the_map_once_no_marker_shows() {
+        let (mut book, now) = two_targets();
+        let t = view();
+        let ClearAll((bx, by, bw, bh)) = ClearAll::default();
+        let on = (bx + bw / 2.0, by + 34.0 + bh / 2.0);
+        let click = Some((now + 10, on, (on.0 + 2.0, on.1)));
+        let shown = [sighting(&t, spot(1), Some("A1")), sighting(&t, spot(2), Some("A2"))];
+        assert!(clicked(&mut book, now + 20, &shown, None, click).is_empty());
+        assert_eq!(clicked(&mut book, now + 60, &[], None, click), vec![TargetEvent::Cleared]);
+    }
+
+    /// Following another member, "Clear all" clears the player's markers, not the ones followed;
+    /// a press elsewhere released on the button is no click on it either.
+    #[test]
+    fn clear_all_leaves_a_followed_members_markers() {
+        let ClearAll((bx, by, bw, bh)) = ClearAll::default();
+        let on = (bx + bw / 2.0, by + 34.0 + bh / 2.0);
+        let (mut book, now) = two_targets();
+        assert!(clicked(&mut book, now + 60, &[], None, Some((now + 10, (on.0 - 200.0, on.1), on))).is_empty());
+        book.own = Some('B');
+        assert!(clicked(&mut book, now + 160, &[], None, Some((now + 110, on, on))).is_empty());
+        assert_eq!(labels(&book), ["A1", "A2"]);
     }
 }

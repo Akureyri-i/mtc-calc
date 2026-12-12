@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use mtc_overlay::{
-    AimRow, AimStrip, Axis, Blast, ChargeDot, ChargeMarks, MapMark, MapMarks, PanelArc, Spread, PanelLoad, PanelSolution, PanelState, PanelTarget, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState,
+    AimRow, AimStrip, Axis, Blast, ChargeDot, ChargeMarks, MapMark, MapMarks, PanelArc, PanelLoad, PanelSolution, PanelState, PanelTarget, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, Zone,
     render_charge_marks, render_offscreen, render_plan, render_text_sample,
 };
 
@@ -34,8 +34,8 @@ fn panels() -> Vec<(&'static str, PanelState)> {
             distance_m: 2069.4,
             height_m: 42.7,
             azimuth: 297.77,
-            low: Some(PanelArc { elevation: 12.98, time_of_flight: 9.1, active: true, beyond_reach: false }),
-            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: false, beyond_reach: true }),
+            low: Some(PanelArc { elevation: 12.98, time_of_flight: 9.1, active: true, beyond_reach: false, airburst_short: false }),
+            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: false, beyond_reach: true, airburst_short: false }),
         }),
         shell: Some("M107".into()),
         load: PanelLoad::Loaded,
@@ -53,6 +53,7 @@ fn panels() -> Vec<(&'static str, PanelState)> {
         shell_kind: None,
         charge_menu: None,
         arc_auto: None,
+        no_disperse: false,
     };
     let empty = PanelState {
         targets: vec![target("A", true, true), target("B", true, true), target("C", true, true)],
@@ -78,11 +79,42 @@ fn panels() -> Vec<(&'static str, PanelState)> {
                 distance_m: 812.0,
                 height_m: -35.6,
                 azimuth: 264.78,
-                low: Some(PanelArc { elevation: 3.5, time_of_flight: 3.0, active: false, beyond_reach: true }),
-                high: Some(PanelArc { elevation: 84.2, time_of_flight: 61.3, active: true, beyond_reach: false }),
+                low: Some(PanelArc { elevation: 3.5, time_of_flight: 3.0, active: false, beyond_reach: true, airburst_short: false }),
+                high: Some(PanelArc { elevation: 84.2, time_of_flight: 61.3, active: true, beyond_reach: false, airburst_short: false }),
             }),
             recommended: None,
             precision: Some((12.4, false)),
+            ..full.clone()
+        }),
+        ("panel_airburst", PanelState {
+            solution: Some(PanelSolution {
+                distance_m: 2980.0,
+                height_m: 12.4,
+                azimuth: 297.77,
+                low: Some(PanelArc { elevation: 10.85, time_of_flight: 10.6, active: true, beyond_reach: false, airburst_short: true }),
+                high: Some(PanelArc { elevation: 76.20, time_of_flight: 42.1, active: false, beyond_reach: true, airburst_short: true }),
+            }),
+            shell: Some("M107 VT".into()),
+            shell_kind: Some("TIME FUZE".into()),
+            charge: Some(("Medium".into(), 1)),
+            recommended: None,
+            precision: Some((3.1, false)),
+            arc_auto: Some(true),
+            ..full.clone()
+        }),
+        ("panel_airburst_compact", PanelState {
+            solution: Some(PanelSolution {
+                distance_m: 2980.0,
+                height_m: 12.4,
+                azimuth: 297.77,
+                low: Some(PanelArc { elevation: 10.85, time_of_flight: 10.6, active: true, beyond_reach: false, airburst_short: true }),
+                high: Some(PanelArc { elevation: 76.20, time_of_flight: 42.1, active: false, beyond_reach: true, airburst_short: true }),
+            }),
+            shell: Some("M107 VT".into()),
+            shell_kind: Some("TIME FUZE".into()),
+            charge: Some(("Medium".into(), 1)),
+            recommended: None,
+            compact: true,
             ..full
         }),
     ]
@@ -103,6 +135,21 @@ fn strips() -> Vec<(&'static str, AimStrip)> {
     ]
 }
 
+/// A made-up footprint about `centre`, a drop drawn out down the screen and its dense half, at
+/// `k` times the size of a map view's.
+fn zone_about(centre: (f32, f32), k: f32) -> std::sync::Arc<Zone> {
+    let drop = |scale: f32, shift: f32| -> Vec<(f32, f32)> {
+        (0..72)
+            .map(|i| {
+                let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                let (x, y) = (a.cos() * 70.0 * (1.0 - 0.35 * a.sin().max(0.0)), a.sin() * if a.sin() > 0.0 { 190.0 } else { 80.0 });
+                (centre.0 + (x * scale + y * 0.35 * scale) * k, centre.1 + (y * scale + shift) * k)
+            })
+            .collect()
+    };
+    std::sync::Arc::new(Zone { outer: vec![drop(1.0, 0.0)], inner: vec![drop(0.55, -8.0)], length_m: 166.0, width_m: 164.0 })
+}
+
 fn maps() -> Vec<(&'static str, MapMarks)> {
     let mark = |label: &str, x: f32, y: f32, selected: bool, objective: bool, precision: Option<f32>, covered: bool| MapMark { label: label.into(), x, y, selected, objective, precision_m: precision, covered };
     let big = MapMarks {
@@ -118,16 +165,18 @@ fn maps() -> Vec<(&'static str, MapMarks)> {
             mark("B", 1000.0, 900.0, false, true, None, false),
         ],
         coarse_m: 5.0,
-        blast: Some(Blast { reach_px: 33.1, kill_px: 13.8, reach_m: 49.7, spread: None }),
+        blast: Some(Blast { reach_px: 33.1, kill_px: 13.8, reach_m: 49.7 }),
+        zone: None,
         planning: None,
         follow: None,
+        zoom: None,
         pred: None,
         scale: 1.0,
     };
     vec![
         ("map_v1", big.clone()),
-        ("map_v1_cluster", MapMarks { blast: Some(Blast { reach_px: 12.0, kill_px: 5.0, reach_m: 18.0, spread: Some(Spread { half_px: 70.5, half_m: 104.0, dir: (-0.355, 0.935) }) }), ..big.clone() }),
-        ("map_v1_small_blast", MapMarks { blast: Some(Blast { reach_px: 15.0, kill_px: 6.0, reach_m: 9.8, spread: None }), ..big.clone() }),
+        ("map_v1_cluster", MapMarks { blast: None, zone: Some(zone_about((1100.4, 520.7), 0.5)), ..big.clone() }),
+        ("map_v1_small_blast", MapMarks { blast: Some(Blast { reach_px: 15.0, kill_px: 6.0, reach_m: 9.8 }), ..big.clone() }),
         ("map_v1_objective_selected", MapMarks {
             marks: big.marks.iter().map(|m| MapMark { selected: m.label == "B", ..m.clone() }).collect(),
             ..big.clone()
@@ -138,7 +187,7 @@ fn maps() -> Vec<(&'static str, MapMarks)> {
             size: 354,
             small: true,
             marks: vec![mark("A1", 2300.0, 200.0, true, false, Some(6.4), false), mark("A2", 2400.5, 300.5, false, false, Some(6.4), false)],
-            blast: Some(Blast { reach_px: 7.8, kill_px: 3.2, reach_m: 49.7, spread: None }),
+            blast: Some(Blast { reach_px: 7.8, kill_px: 3.2, reach_m: 49.7 }),
             ..big
         }),
     ]
@@ -221,9 +270,9 @@ fn main() {
             height_m: 42.7,
             azimuth: 297.81,
             precision: Some((2.4, true)),
-            blast_m: Some((49.7, 20.7)), width_m: None,
+            blast_m: Some((49.7, 20.7)), zone_m: None, no_disperse: false,
             low: None,
-            high: Some(PlanArc { elevation: 71.4, time_s: 30.2, beyond_reach: true, blocked_m: None, hint_m: None }),
+            high: Some(PlanArc { elevation: 71.4, time_s: 30.2, beyond_reach: true, blocked_m: None, hint_m: None, airburst_short: false, no_disperse: false }),
             high_chosen: true,
             auto: true,
             arc_switch: false,
@@ -243,7 +292,34 @@ fn main() {
         scale: 1.0,
     };
     let admin = PlanState { notice: Some(mtc_overlay::lang::t("notice.admin_line").into()), ..plan.clone() };
-    for (name, state) in [("plan", plan.clone()), ("plan_admin", admin), ("plan_notice", PlanState { rows: Vec::new(), shell: None, loaded_charge: None, detail: None, next: PlanNext::Nothing, notice: Some("Load a shell for charges and flight times".into()), gun_set: false, gun_source: None, ..plan })] {
+    let airburst_plan = PlanState {
+        shell: Some("M107 VT".into()),
+        shell_kind: Some("TIME FUZE".into()),
+        loaded_charge: Some(("Medium".into(), 1)),
+        next: PlanNext::Ready,
+        detail: Some(PlanDetail {
+            label: "A2".into(),
+            height_m: 12.4,
+            azimuth: 297.81,
+            precision: Some((2.4, false)),
+            blast_m: Some((49.7, 20.7)),
+            zone_m: None,
+            no_disperse: false,
+            low: Some(PlanArc { elevation: 10.85, time_s: 10.6, beyond_reach: false, blocked_m: None, hint_m: None, airburst_short: true, no_disperse: false }),
+            high: Some(PlanArc { elevation: 76.20, time_s: 42.1, beyond_reach: true, blocked_m: None, hint_m: None, airburst_short: true, no_disperse: false }),
+            high_chosen: false,
+            auto: true,
+            arc_switch: true,
+            charges: vec![
+                PlanChargeBox { name: "Low".into(), index: 0, band_km: Some((0.1, 2.4)), time_s: None, loaded: false, planned: false },
+                PlanChargeBox { name: "Medium".into(), index: 1, band_km: Some((0.2, 6.4)), time_s: Some(10.6), loaded: true, planned: true },
+                PlanChargeBox { name: "High".into(), index: 2, band_km: Some((0.4, 9.8)), time_s: Some(5.2), loaded: false, planned: false },
+            ],
+            terrain: None,
+        }),
+        ..plan.clone()
+    };
+    for (name, state) in [("plan", plan.clone()), ("plan_airburst", airburst_plan), ("plan_admin", admin), ("plan_notice", PlanState { rows: Vec::new(), shell: None, loaded_charge: None, detail: None, next: PlanNext::Nothing, notice: Some("Load a shell for charges and flight times".into()), gun_set: false, gun_source: None, ..plan })] {
         let layer = render_plan(&fonts, &state).expect("plan");
         write(&dir, name, layer.width, layer.height, &layer.bgra);
         n += 1;

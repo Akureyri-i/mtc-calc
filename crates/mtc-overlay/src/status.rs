@@ -175,6 +175,7 @@ impl StatusWindow {
                 window::hide(self.hwnd);
                 self.placed = None;
                 self.hover = None;
+                self.pressed = None;
             }
             return Ok(());
         };
@@ -199,6 +200,11 @@ impl StatusWindow {
 
     pub fn press(&mut self, at: (i32, i32)) {
         self.pressed = Some(self.unscaled(at));
+    }
+
+    /// Capture was lost or cancelled: drop any pending click.
+    pub fn cancel(&mut self) {
+        self.pressed = None;
     }
 
     /// The button came up: the click where it went down.

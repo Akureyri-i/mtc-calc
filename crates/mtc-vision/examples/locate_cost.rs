@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::{UiLayout, picture_shift, shift_probes};
 use mtc_vision::locate;
@@ -16,7 +16,7 @@ fn main() {
     // (dpi, w, h, view) -> (tries, found boxes, microseconds)
     let mut seen: BTreeMap<(u32, u32, u32, &str), (usize, Vec<(f64, f64, f64)>, Vec<f64>)> = BTreeMap::new();
     for id in std::env::args().skip(1) {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut shift = (0, 0);
         for meta in &session.frames {
             let g = &meta.geometry;

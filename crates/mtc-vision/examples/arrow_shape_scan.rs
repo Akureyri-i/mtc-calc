@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use mtc_dataset::image::RgbImage;
 use mtc_dataset::labels::FrameLabel;
-use mtc_dataset::{Session, datasets_dir, labels};
+use mtc_dataset::{Session, raw_dir, labels};
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::{ARROW_AREA, ARROW_SIDE, WhiteBlob, template, white_blobs_sized};
 use mtc_vision::map::{CueReader, MapTransform, MapView};
@@ -61,7 +61,7 @@ fn main() {
     let mut positives: Vec<(f32, String)> = Vec::new();
     let mut negatives: Vec<(f32, String)> = Vec::new();
     for id in SESSIONS {
-        let session = Session::open(datasets_dir().join("raw").join(id)).expect("session");
+        let session = Session::open(raw_dir().join(id)).expect("session");
         let labels: HashMap<String, FrameLabel> = labels(id).expect("labels").into_iter().map(|l| (l.file.clone(), l)).collect();
         for meta in &session.frames {
             let Some(truth) = labels.get(&meta.file).and_then(|l| l.player) else { continue };

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir, labels};
+use mtc_dataset::{Session, raw_dir, labels};
 use mtc_vision::FrameView;
 use mtc_vision::map::markers::{MarkerReader, minimap_spot_clear};
 use mtc_vision::map::targets::{MapFrame, TargetBook};
@@ -13,7 +13,7 @@ use mtc_vision::map::{CueReader, MapReference, MapTransform, MapView};
 
 fn main() {
     let id = std::env::args().nth(1).expect("session id");
-    let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+    let session = Session::open(raw_dir().join(&id)).expect("session");
     let labelled: HashMap<String, String> =
         labels(&id).expect("labels").into_iter().filter_map(|l| l.map.map(|m| (l.file, m.id))).collect();
     let cues = CueReader::new();
@@ -76,6 +76,8 @@ fn main() {
             client_origin: origin,
             spot_clear: (transform.view == MapView::Mini).then_some(&spot as &dyn Fn((f64, f64)) -> bool),
             placed: None,
+            right_clicked: None,
+            left_clicked: None,
         });
         for e in events {
             println!("[{map_id}] {:7.1}s {e:?}", meta.t_ms as f64 / 1000.0);

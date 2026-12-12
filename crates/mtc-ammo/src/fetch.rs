@@ -120,8 +120,12 @@ fn refresh(file: &str, check: impl Fn(&str) -> Result<(), String>) -> io::Result
 
 /// Writes `bytes` to `path` through a temporary file, so a reader never sees half a file.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(path.parent().expect("cache folder"))?;
-    let partial = path.with_extension(format!("{}.part", std::process::id()));
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{n}.part", std::process::id()));
+    let partial = path.with_file_name(name);
     std::fs::write(&partial, bytes)?;
     std::fs::rename(&partial, path)
 }

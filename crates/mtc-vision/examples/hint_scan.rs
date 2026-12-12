@@ -1,12 +1,12 @@
 //! V1 marker hint over a session: t_ms,cursor_x,cursor_y,remove_lead,remove
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::{CueReader, MapView};
 
 fn main() {
     let id = std::env::args().nth(1).expect("session id");
-    let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+    let session = Session::open(raw_dir().join(&id)).expect("session");
     let cues = CueReader::new();
     let mut frames: Vec<_> = session.frames.iter().collect();
     frames.sort_by_key(|m| m.t_ms);

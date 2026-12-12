@@ -18,10 +18,10 @@ fn line(name: &str, layout: &UiLayout, view: &FrameView, origin: (i32, i32)) {
     let views = std::slice::from_ref(view);
     let here = reader.read_views(views, origin).ping_score;
     let t = Instant::now();
-    let found = reader.find_ping(views, origin);
+    let (score, (dx, dy)) = reader.find_ping(views, origin);
     let ms = t.elapsed().as_secs_f64() * 1000.0;
-    let (score, (dx, dy)) = found.unwrap_or((-1.0, (0, 0)));
-    let hints = reader.hint_offsets(views, origin).map_or(String::from(",,,,,"), |[a, r]| format!("{:.3},{},{},{:.3},{},{}", a.0, a.1, a.2, r.0, r.1, r.2));
+    let [a, r] = reader.hint_offsets(views, origin);
+    let hints = format!("{:.3},{},{},{:.3},{},{}", a.0, a.1, a.2, r.0, r.1, r.2);
     // The marker hints' scores where they are read, with the row moved to where the band found
     // the icon when that was not at its rule.
     if score >= 0.7 {

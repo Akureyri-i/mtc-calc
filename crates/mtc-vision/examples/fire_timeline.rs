@@ -14,7 +14,7 @@ fn main() {
     let id = args.first().expect("session id");
     let from = args.get(1).and_then(|v| v.parse::<f64>().ok()).map_or(0, |s| (s * 1000.0) as u64);
     let to = args.get(2).and_then(|v| v.parse::<f64>().ok()).map_or(u64::MAX, |s| (s * 1000.0) as u64);
-    let session = mtc_dataset::Session::open(mtc_dataset::datasets_dir().join("raw").join(id)).expect("session");
+    let session = mtc_dataset::Session::open(mtc_dataset::raw_dir().join(id)).expect("session");
     let mut metas: Vec<_> = session.frames.to_vec();
     metas.sort_by_key(|m| m.t_ms);
     let keys: Vec<(u64, char)> = session
@@ -35,8 +35,8 @@ fn main() {
         let (rx, ry, rw, rh) = LOADING_REGION;
         let view = full.sub(origin.0 + rx, origin.1 + ry, rw as u32, rh as u32);
         label_x = match aim.read(&full, origin) {
-            AimResult::Read(r) => Some(r.label_x),
-            AimResult::Unreadable { label_x, .. } => Some(label_x),
+            AimResult::Read(r) => Some(r.anchor_x),
+            AimResult::Unreadable { anchor_x, .. } => Some(anchor_x),
             AimResult::Absent => label_x,
         };
         let menu = read_menu(&view, origin);

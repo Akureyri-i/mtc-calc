@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir, sessions};
+use mtc_dataset::{Session, raw_dir, sessions};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::bar::BarReader;
@@ -18,7 +18,7 @@ fn main() {
     let mut seen: HashMap<u32, u32> = HashMap::new();
     for info in sessions().expect("sessions") {
         let id = info.info.id.clone();
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut metas: Vec<_> = session.frames.iter().collect();
         metas.sort_by_key(|m| m.t_ms);
         let mut charges: HashMap<usize, Charge> = HashMap::new();
@@ -36,8 +36,8 @@ fn main() {
                 continue;
             }
             let label_x = match aim.read(&view, origin) {
-                AimResult::Read(r) => r.label_x,
-                AimResult::Unreadable { label_x, .. } => label_x,
+                AimResult::Read(r) => r.anchor_x,
+                AimResult::Unreadable { anchor_x, .. } => anchor_x,
                 AimResult::Absent => continue,
             };
             let Some(layout) = bar.layout(&view, origin, label_x) else { continue };

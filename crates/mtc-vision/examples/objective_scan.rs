@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::{Placement, UiLayout, picture_shift, shift_probes};
 use mtc_vision::map::objectives::ObjectiveReader;
@@ -17,7 +17,7 @@ fn main() {
     let reader = ObjectiveReader::new();
     let mut cue_readers: BTreeMap<(u32, u32, u32), CueReader> = BTreeMap::new();
     for id in std::env::args().skip(1) {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut shift = (0, 0);
         for meta in &session.frames {
             let g = &meta.geometry;

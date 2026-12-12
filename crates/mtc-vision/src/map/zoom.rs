@@ -1,8 +1,9 @@
 //! V1 zoom registration: the transform of the full map when it is zoomed.
 //!
 //! Measured game behaviour this relies on:
-//! - Zoom levels are discrete, 1.0 to 5.0 in steps of 0.2; no rotation; zooming keeps the map
-//!   point under the cursor fixed and the view persists when V1 is closed and reopened.
+//! - Wheel notches zoom in steps of 0.2 from 1.0 to 5.0; no rotation; zooming keeps the map point
+//!   under the cursor fixed, and the view is back at 1.0 (the whole map) when V1 is closed and
+//!   reopened, and when the game loses focus or its window changes size with V1 open.
 //! - The game draws a lettered grid of square cells (100 m on every rotation map except Rohkstov,
 //!   200 m), an odd number per axis, centred on the map: the map centre is a cell centre and
 //!   column A / row 1 is the partial cell at the left / top edge. Lines are drawn at every zoom,
@@ -18,6 +19,7 @@
 //! [`V1Registrar`] keeps the last registration so featureless high-zoom views stay registered
 //! while the grid phase moves continuously.
 
+use crate::map::canvas::clamp_origin;
 use crate::map::geometry::{MapTransform, MapView};
 use crate::map::labels::LabelReader;
 use crate::map::raster::{Plane, area_resample};
@@ -32,6 +34,11 @@ pub const CELL_SIZES_M: [f64; 2] = [100.0, 200.0];
 /// Zoom of level `k` (0 = unzoomed).
 pub fn zoom_level(k: usize) -> f64 {
     1.0 + ZOOM_STEP * k as f64
+}
+
+/// The zoom level nearest to `zoom`.
+fn nearest_level(zoom: f64) -> usize {
+    ((zoom - 1.0) / ZOOM_STEP).round().clamp(0.0, (ZOOM_LEVELS - 1) as f64) as usize
 }
 
 /// Map coordinate of the left/top edge of grid column/row 0 (A / 1), in metres from the canvas
@@ -66,12 +73,19 @@ const HARMONIC_TOLERANCE: f64 = 0.02;
 const HARMONIC_MIN_SHARE: f32 = 0.7;
 /// Line response: a pixel darker than the mean of the pixels two to either side.
 const LINE_OFFSET: i32 = 2;
+/// A grid looked for where the input puts it (`GridFit::near`): its lines this near the predicted
+/// ones (px), and every this many pixels along them.
+const NEAR_REACH_PX: f64 = 5.0;
+/// Lines this close (px) are still looked for there: where they are is known, so the search for
+/// the period that needs `GRID_MIN_PERIOD` does not come in.
+const NEAR_MIN_PERIOD: f64 = 24.0;
+const NEAR_STEP: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridFit {
     /// Cell side in metres.
     pub cell_m: f64,
-    /// Zoom level index.
+    /// Zoom level index (the nearest, for a zoom between two).
     pub level: usize,
     pub zoom: f64,
     /// Grid period in frame pixels.
@@ -229,6 +243,78 @@ impl GridFit {
         (best.score >= GRID_MIN_SCORE && lead >= GRID_MIN_LEAD).then_some(best)
     }
 
+    /// The grid at `zoom` (any, a step or between two) with its lines within `NEAR_REACH_PX` of
+    /// where a view whose top-left corner shows `origin` puts them; `None` without a clear grid there. Only the
+    /// columns and rows around those lines are read, every `NEAR_STEP`th pixel of them.
+    fn near(view: &FrameView, t: &MapTransform, map_size_m: f64, cell_m: f64, zoom: f64, origin: (f64, f64)) -> Option<GridFit> {
+        let (x0, y0) = (t.left.round() as i32, t.top.round() as i32);
+        let n = t.size.round() as i32;
+        let level = nearest_level(zoom);
+        let period = cell_m / map_size_m * t.size * zoom;
+        if !view.covers(x0, y0, n, n) || period < NEAR_MIN_PERIOD || period > t.size / 2.0 {
+            return None;
+        }
+        let first = grid_origin_m(map_size_m, cell_m) / map_size_m;
+        let margin = NEAR_REACH_PX + f64::from(LINE_OFFSET) + 2.0;
+        let mut values = Vec::with_capacity((n / NEAR_STEP + 1) as usize);
+        // Per axis: the offset from the predicted lines whose comb leads, with its score and hits.
+        let mut axis = |origin: f64, edge: f64, start: i32, response: &dyn Fn(i32, i32) -> f32| -> Option<(f64, f32)> {
+            // The first line's pixel index (as `phase`: lines drawn on whole pixels, centre − 0.5).
+            let at = (first - origin) * t.size * zoom + edge - f64::from(start) - 0.5;
+            let phase = at.rem_euclid(period);
+            let lines: Vec<f64> = (0..).map(|k| phase + f64::from(k) * period).take_while(|x| *x < f64::from(n) - margin).filter(|x| *x >= margin).collect();
+            if (lines.len() as u32) < MIN_HITS {
+                return None;
+            }
+            let reach = NEAR_REACH_PX as i32 + 1;
+            let width = (2 * reach + 2) as usize;
+            // Per line, the responses of the pixels from `floor(line) − reach` on.
+            let strips: Vec<(f64, Vec<f32>)> = lines
+                .iter()
+                .map(|&x| {
+                    let from = x.floor() as i32 - reach;
+                    let strip = (0..width as i32)
+                        .map(|i| {
+                            values.clear();
+                            values.extend((0..n).step_by(NEAR_STEP as usize).map(|j| response(from + i, j)));
+                            let mid = values.len() / 2;
+                            values.select_nth_unstable_by(mid, f32::total_cmp).1.min(TOOTH_CAP)
+                        })
+                        .collect();
+                    (x - f64::from(from), strip)
+                })
+                .collect();
+            let sample = |(x, strip): &(f64, Vec<f32>), d: f64| {
+                let x = x + d;
+                let (i, f) = (x.floor() as usize, (x - x.floor()) as f32);
+                strip[i] * (1.0 - f) + strip[i + 1] * f
+            };
+            let steps = (2.0 * NEAR_REACH_PX / GRID_PHASE_STEP) as usize + 1;
+            let offset = |s: f64| s * GRID_PHASE_STEP - NEAR_REACH_PX;
+            let scores: Vec<f32> = (0..steps).map(|s| strips.iter().map(|l| sample(l, offset(s as f64))).sum::<f32>() / strips.len() as f32).collect();
+            let best = (0..steps).max_by(|&a, &b| scores[a].total_cmp(&scores[b]))?;
+            // At the end of the reach: the line is further off, not here.
+            if best == 0 || best + 1 == steps {
+                return None;
+            }
+            let hits = strips.iter().filter(|l| sample(l, offset(best as f64)) >= TOOTH_HIT).count() as u32;
+            if hits < MIN_HITS || (hits as f32) < MIN_HIT_SHARE * strips.len() as f32 {
+                return None;
+            }
+            let mut sorted = scores.clone();
+            let mid = sorted.len() / 2;
+            let median = *sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
+            let d = offset(best as f64 + parabola(scores[best - 1], scores[best], scores[best + 1]));
+            Some(((phase + d).rem_euclid(period), scores[best] - median))
+        };
+        let line = |a: f32, b: f32, c: f32| (a + b) / 2.0 - c;
+        let columns = |x: i32, j: i32| line(view.luma(x0 + x - LINE_OFFSET, y0 + j), view.luma(x0 + x + LINE_OFFSET, y0 + j), view.luma(x0 + x, y0 + j));
+        let rows = |y: i32, j: i32| line(view.luma(x0 + j, y0 + y - LINE_OFFSET), view.luma(x0 + j, y0 + y + LINE_OFFSET), view.luma(x0 + j, y0 + y));
+        let (px, sx) = axis(origin.0, t.left, x0, &columns)?;
+        let (py, sy) = axis(origin.1, t.top, y0, &rows)?;
+        (sx + sy >= GRID_MIN_SCORE).then_some(GridFit { cell_m, level, zoom, period, phase: (px, py), first_line: (f64::from(x0) + px + 0.5, f64::from(y0) + py + 0.5), score: sx + sy })
+    }
+
     /// Container origins (map coordinates of the container's top-left corner) consistent with
     /// the grid, one per whole-cell shift, limited to views inside the canvas.
     pub fn origins(&self, t: &MapTransform, map_size_m: f64) -> (Vec<f64>, Vec<f64>) {
@@ -367,9 +453,17 @@ impl ReferenceMatcher {
     /// Gradient of the visible window sampled at pyramid size `size`: an n×n patch whose pixel
     /// (i, j) is reference pixel (origin*size + i, origin*size + j).
     fn patch(view: &FrameView, t: &MapTransform, zoom: f64, size: usize) -> Plane {
-        let n = (size as f64 / zoom).floor() as usize;
+        let n = ((size as f64 / zoom).floor() as usize).max(1);
         let span = n as f64 * t.size * zoom / size as f64;
-        area_resample(|x, y| view.luma(x, y), (t.left, t.top), (span, span), (n, n)).gradient()
+        let max_x = view.origin.0 + view.width as i32 - 1;
+        let max_y = view.origin.1 + view.height as i32 - 1;
+        area_resample(
+            |x, y| view.luma(x.clamp(view.origin.0, max_x), y.clamp(view.origin.1, max_y)),
+            (t.left, t.top),
+            (span, span),
+            (n, n),
+        )
+        .gradient()
     }
 
     /// Correlation of the unzoomed hypothesis (the container shows the whole canvas).
@@ -384,6 +478,22 @@ impl ReferenceMatcher {
         let l = &self.levels[li];
         let size = l.size as f64;
         window_ncc(l, &Self::patch(view, t, zoom, l.size), (origin.0 * size).round() as i64, (origin.1 * size).round() as i64)
+    }
+
+    /// The correlation at `origin` and the best of the eight origins one `cell` from it, at the
+    /// coarsest level where the window spans MIN_PATCH pixels.
+    fn scores_around(&self, view: &FrameView, t: &MapTransform, zoom: f64, origin: (f64, f64), cell: f64) -> Option<(f32, f32)> {
+        let l = self.levels.iter().rfind(|l| (l.size as f64 / zoom) >= MIN_PATCH as f64)?;
+        let size = l.size as f64;
+        let patch = Self::patch(view, t, zoom, l.size);
+        let at = |u: f64, v: f64| window_ncc(l, &patch, (u * size).round() as i64, (v * size).round() as i64);
+        let here = at(origin.0, origin.1)?;
+        let around = (-1..=1i32)
+            .flat_map(|dv| (-1..=1i32).map(move |du| (f64::from(du), f64::from(dv))))
+            .filter(|&d| d != (0.0, 0.0))
+            .filter_map(|(du, dv)| at(origin.0 + du * cell, origin.1 + dv * cell))
+            .fold(f32::MIN, f32::max);
+        Some((here, around))
     }
 
     /// Pyramid index of a level size.
@@ -579,6 +689,11 @@ const GRID_REF_MIN_SCORE: f32 = 0.3;
 const PRIOR_TICKS: i64 = 1;
 const PRIOR_RADIUS: f64 = 0.04;
 const FULL_SEARCH_INTERVAL_S: f64 = 30.0;
+/// A view the input has followed throughout (`register_tracked`) that neither the check around it
+/// nor the whole registration finds: the whole registration is tried again after this long (s),
+/// twice as long each time, up to `FULL_SEARCH_INTERVAL_S`. It takes 25–110 ms, and run on every
+/// read of a full map it did not find it came to 0.1–0.9 core (Zone 11).
+const RETRY_FIRST_S: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -616,6 +731,8 @@ pub struct V1Registrar {
     unzoomed_score: Option<f32>,
     /// When the whole-canvas search last ran with a prior given.
     full_search_at: Option<std::time::Instant>,
+    /// A tracked view not found: when the whole registration may run again, and the wait after that.
+    retry: Option<(std::time::Instant, f64)>,
     /// A replay's frame time (`set_clock`); live, the wall clock.
     clock: Option<std::time::Instant>,
 }
@@ -636,6 +753,7 @@ impl V1Registrar {
             last: None,
             unzoomed_score: None,
             full_search_at: None,
+            retry: None,
             clock: None,
         }
     }
@@ -665,8 +783,20 @@ impl V1Registrar {
         self.last = None;
     }
 
+    /// Development: the previous registration as given (examples that set the scene).
+    #[doc(hidden)]
+    pub fn set_last(&mut self, last: Option<Registration>) {
+        self.last = last;
+    }
+
     /// Registers the full map in `view`; `cursor` is the frame-space cursor position at capture
     /// (zooming keeps the map point under it fixed).
+    /// Grid labels drawn `k` times their reference size on the views registered
+    /// (`LabelReader::set_grid_scale`).
+    pub fn set_grid_label_scale(&mut self, k: f64) {
+        self.labels.set_grid_scale(k);
+    }
+
     /// The time of the frames registered from here on (a replay's timeline), for the pacing of the
     /// whole-map searches; without it the wall clock.
     pub fn set_clock(&mut self, now: std::time::Instant) {
@@ -675,6 +805,57 @@ impl V1Registrar {
 
     pub fn register(&mut self, view: &FrameView, client_origin: (i32, i32), cursor: Option<(f64, f64)>) -> Option<Registration> {
         self.register_with_prior(view, client_origin, cursor, None)
+    }
+
+    /// As `register_with_prior`, with every wheel notch and drag since `prior` was last known seen,
+    /// so that the view is there unless the game reset it unseen or took an input otherwise: a
+    /// zoomed prior is checked where it puts the grid, then a notch to either side about the
+    /// cursor; a prior at 1× needs only a picture that looks unzoomed. The whole registration runs
+    /// when none of them fits, and less and less often while it finds nothing either.
+    pub fn register_tracked(&mut self, view: &FrameView, client_origin: (i32, i32), cursor: Option<(f64, f64)>, prior: MapTransform) -> Option<Registration> {
+        let base = MapTransform::fixed(MapView::Full, client_origin);
+        let found = if prior.zoom > 1.0 + 1e-6 {
+            self.check_prior(view, client_origin, &prior).or_else(|| {
+                let about = cursor.filter(|c| prior.contains_frame(c.0, c.1)).unwrap_or((base.left + base.size / 2.0, base.top + base.size / 2.0));
+                let (u, v) = prior.to_map(about.0, about.1);
+                [-PRIOR_TICKS, PRIOR_TICKS].into_iter().find_map(|d| {
+                    let zoom = prior.zoom + d as f64 * ZOOM_STEP;
+                    let s = base.size * zoom;
+                    let origin = clamp_origin((u - (about.0 - base.left) / s, v - (about.1 - base.top) / s), zoom);
+                    self.check_prior(view, client_origin, &MapTransform { zoom, origin, ..base })
+                })
+            })
+        } else {
+            None
+        };
+        if found.is_some() {
+            self.unzoomed_score = None;
+            self.retry = None;
+            self.last = found;
+            return found;
+        }
+        let now = self.clock.unwrap_or_else(std::time::Instant::now);
+        if self.retry.is_some_and(|(at, _)| now < at) || prior.zoom <= 1.0 + 1e-6 {
+            let score = self.matcher.fixed_score(view, &base);
+            self.unzoomed_score = score;
+            let bar = if prior.zoom <= 1.0 + 1e-6 { UNZOOMED_HINT } else { FIXED_MIN_SCORE };
+            if let Some(score) = score.filter(|s| *s >= bar) {
+                self.retry = None;
+                self.last = Some(Registration { transform: base, method: Method::Reference, score, grid: None });
+                return self.last;
+            }
+            if self.retry.is_some_and(|(at, _)| now < at) {
+                return None;
+            }
+        }
+        let found = self.register_with_prior(view, client_origin, cursor, Some(prior));
+        self.retry = if found.is_some() {
+            None
+        } else {
+            let wait = self.retry.map_or(RETRY_FIRST_S, |(_, w)| (2.0 * w).min(FULL_SEARCH_INTERVAL_S));
+            Some((now + std::time::Duration::from_secs_f64(wait), wait))
+        };
+        found
     }
 
     /// As `register`, with `prior`: where the view is expected to be (the canvas the wheel and
@@ -773,6 +954,35 @@ impl V1Registrar {
             score: grid.score,
             grid: Some(grid),
         })
+    }
+
+    /// Whether the view is where `prior` says, at little cost: the grid within a few px of where
+    /// the prior puts its lines, and its cell from the labels, or from the reference, which has to
+    /// fit there better than one cell to any side. `None` when that does not settle it.
+    pub fn check_prior(&self, view: &FrameView, client_origin: (i32, i32), prior: &MapTransform) -> Option<Registration> {
+        let base = MapTransform::fixed(MapView::Full, client_origin);
+        // A step exactly (notches add up to it within rounding), or between two.
+        let step = zoom_level(nearest_level(prior.zoom));
+        let zoom = if (step - prior.zoom).abs() < 1e-6 { step } else { prior.zoom };
+        if !(1.0 + 1e-6..=zoom_level(ZOOM_LEVELS - 1) + 1e-6).contains(&zoom) {
+            return None;
+        }
+        let &[cell_m] = self.cells_m.as_slice() else { return None };
+        let grid = GridFit::near(view, &base, self.map_size_m, cell_m, zoom, prior.origin)?;
+        let cell = cell_m / self.map_size_m;
+        let (us, vs) = grid.origins(&base, self.map_size_m);
+        let (u, v) = (nearest_any(&us, prior.origin.0), nearest_any(&vs, prior.origin.1));
+        let found = |method, score| Registration { transform: MapTransform::zoomed(MapView::Full, origin_of(&base), grid.zoom, (u, v)), method, score, grid: Some(grid) };
+        let first = grid_origin_m(self.map_size_m, cell_m) / self.map_size_m;
+        let index = |origin: f64, line: f64, edge: f64| ((origin + (line - edge) / (base.size * grid.zoom) - first) / cell).round() as i64;
+        let (column, row) = (index(u, grid.first_line.0, base.left), index(v, grid.first_line.1, base.top));
+        match self.labels.confirms(view, &base, &grid, column, row, LABEL_MIN_VOTES) {
+            Some(true) => return Some(found(Method::GridLabels, grid.score)),
+            Some(false) => return None,
+            None => {}
+        }
+        let scores = self.zoom_matcher().scores_around(view, &base, grid.zoom, (u, v), cell)?;
+        (scores.0 >= GRID_TRACK_MIN_SCORE && scores.0 - scores.1 >= TRACK_NEIGHBOUR_MARGIN).then(|| found(Method::GridTracked, scores.0))
     }
 
     /// Development: the fallback used when no grid is found, from a given previous registration.

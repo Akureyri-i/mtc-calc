@@ -13,7 +13,7 @@
 use mtc_dataset::eval::{Tally, labelled_frames};
 use mtc_dataset::image::RgbImage;
 use mtc_dataset::labels::MapView as LabelView;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::markers::MarkerReader;
 use mtc_vision::map::{MapTransform, MapView};
@@ -31,7 +31,7 @@ const ICONS: [(&str, &str, &str); 2] = [("orange icon", "20261117-014241", "fram
 
 /// The icon pixels and mask, cut from a real frame around objective A of Fulvia Gap.
 fn objective_icon(session_id: &str, file: &str) -> (Vec<u8>, Vec<bool>) {
-    let session = Session::open(datasets_dir().join("raw").join(session_id)).expect("session");
+    let session = Session::open(raw_dir().join(session_id)).expect("session");
     let meta = session.frames.iter().find(|m| m.file == file).expect("frame");
     let image = RgbImage::load_png(&session.frame_path(meta)).expect("png");
     let a = mtc_maps::objectives("fulvia_gap").iter().find(|o| o.letter == "A").expect("objective A");

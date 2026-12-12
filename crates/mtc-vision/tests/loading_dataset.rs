@@ -45,8 +45,8 @@ fn loading_ui_matches_labels() {
         let case = frame.id();
         if truth.collapsed_bar_slot.is_none() {
             let label_x = match aim.read(&full, origin) {
-                AimResult::Read(r) => Some(r.label_x),
-                AimResult::Unreadable { label_x, .. } => Some(label_x),
+                AimResult::Read(r) => Some(r.anchor_x),
+                AimResult::Unreadable { anchor_x, .. } => Some(anchor_x),
                 AimResult::Absent => None,
             };
             let layout = label_x.and_then(|x| bar.layout(&view, origin, x));

@@ -640,10 +640,11 @@ dependencies = [
 
 [[package]]
 name = "mtc-hud"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "ctrlc",
  "embed-resource",
+ "flate2",
  "log",
  "mtc-ammo",
  "mtc-ballistics",
@@ -671,6 +672,7 @@ dependencies = [
 name = "mtc-maps"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "log",
  "memmap2",
  "png",

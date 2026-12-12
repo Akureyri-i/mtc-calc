@@ -1,23 +1,25 @@
 //! The notification-area icon. Outside the game the calculator has no window of its own, so the
 //! icon shows it is running and its menu makes a problem report, opens the log folder and the
-//! licenses, or quits.
+//! licenses, or quits. While map data downloads, the icon's tip and the menu say how far it is.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
 /// The message the icon's mouse events come back as.
 const CALLBACK: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
+/// How often the tip is brought up to date (ms).
+const TIP_MS: u32 = 1000;
 const ID_LOGS: usize = 1;
 const ID_LICENSES: usize = 2;
 const ID_QUIT: usize = 3;
@@ -46,6 +48,7 @@ pub fn spawn(stop: Arc<AtomicBool>) -> Tray {
             let Some(window) = create_window() else { return };
             shared.store(window.0 as isize, Ordering::Relaxed);
             add_icon(window);
+            unsafe { SetTimer(Some(window), 1, TIP_MS, None) };
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 unsafe {
@@ -94,12 +97,43 @@ fn add_icon(hwnd: HWND) {
         hIcon: icon,
         ..Default::default()
     };
-    for (slot, c) in data.szTip.iter_mut().zip("MTC Calculator".encode_utf16()) {
-        *slot = c;
-    }
+    set_tip(&mut data, &tip());
     if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
         log::warn!("Notification area icon could not be added");
     }
+}
+
+/// How far the map data downloads are, while any runs.
+fn downloading() -> Option<String> {
+    let p = mtc_maps::progress()?;
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / 1e6);
+    Some(mtc_overlay::lang::tf("tray.downloading", &[&mb(p.bytes), &mb(p.of)]))
+}
+
+/// The icon's tip: the program's name, and the downloads' progress under it.
+fn tip() -> String {
+    downloading().map_or_else(|| "MTC Calculator".to_owned(), |d| format!("MTC Calculator\n{d}"))
+}
+
+fn set_tip(data: &mut NOTIFYICONDATAW, text: &str) {
+    let room = data.szTip.len() - 1;
+    for (slot, c) in data.szTip.iter_mut().zip(text.encode_utf16().take(room).chain([0])) {
+        *slot = c;
+    }
+}
+
+/// Brings the icon's tip up to date when it would say something else.
+fn refresh_tip(hwnd: HWND) {
+    static SHOWN: Mutex<String> = Mutex::new(String::new());
+    let text = tip();
+    let mut shown = SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *shown == text {
+        return;
+    }
+    let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: ICON_ID, uFlags: NIF_TIP, ..Default::default() };
+    set_tip(&mut data, &text);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    *shown = text;
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -108,6 +142,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         if event == WM_RBUTTONUP || event == WM_LBUTTONUP || event == WM_CONTEXTMENU {
             menu(hwnd);
         }
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER {
+        refresh_tip(hwnd);
         return LRESULT(0);
     }
     if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
@@ -123,6 +161,10 @@ fn menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(title.as_ptr()));
+        if let Some(text) = downloading() {
+            let text = wide(&text);
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(text.as_ptr()));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         use mtc_overlay::lang::t;
         for (id, text) in [(ID_REPORT, t("tray.report")), (ID_REPORT_SHOTS, t("tray.report_shots")), (ID_LOGS, t("tray.logs")), (ID_LICENSES, t("tray.licenses"))] {

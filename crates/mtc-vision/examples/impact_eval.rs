@@ -6,14 +6,14 @@
 
 use std::time::Instant;
 
-use mtc_dataset::{Session, datasets_dir, image::RgbImage};
+use mtc_dataset::{Session, raw_dir, image::RgbImage};
 use mtc_vision::FrameView;
 use mtc_vision::map::impacts::read_impacts;
 use mtc_vision::map::{MapTransform, MapView};
 
 fn main() {
     let wanted: Vec<String> = std::env::args().skip(1).collect();
-    let raw = datasets_dir().join("raw");
+    let raw = raw_dir();
     let mut sessions: Vec<_> = std::fs::read_dir(&raw).expect("raw").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     sessions.sort();
     let (mut frames, mut reads, mut false_hits) = (0usize, 0usize, 0usize);

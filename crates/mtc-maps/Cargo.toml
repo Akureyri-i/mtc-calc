@@ -8,6 +8,7 @@ description = "Map configuration (from the upstream calculator) and the local re
 [dependencies]
 log = "0.4"
 memmap2 = "0.9"
+flate2 = "1"
 png = "0.18.1"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

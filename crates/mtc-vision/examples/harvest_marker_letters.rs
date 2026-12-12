@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::markers::MarkerReader;
 use mtc_vision::map::{MapTransform, MapView};
@@ -40,7 +40,7 @@ const FIND_PX: f64 = 3.0;
 const HEIGHT: usize = 11;
 
 fn main() {
-    let session = Session::open(datasets_dir().join("raw").join(SESSION)).expect("session");
+    let session = Session::open(raw_dir().join(SESSION)).expect("session");
     let reader = MarkerReader::new();
     let mut samples: BTreeMap<char, Vec<(usize, Vec<f32>)>> = BTreeMap::new();
     let mut frames = 0;

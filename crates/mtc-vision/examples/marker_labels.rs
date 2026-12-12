@@ -5,7 +5,7 @@
 //! only frames with the map unzoomed and centred give meaningful positions.
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::markers::MarkerReader;
 use mtc_vision::map::{CueReader, MapTransform, MapView};
@@ -15,7 +15,7 @@ fn main() {
     let id = args.get(1).expect("session id");
     let from = args.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) * 1000.0;
     let to = args.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::INFINITY) * 1000.0;
-    let session = Session::open(datasets_dir().join("raw").join(id)).expect("session");
+    let session = Session::open(raw_dir().join(id)).expect("session");
     let reader = MarkerReader::new();
     let cues = CueReader::new();
     for meta in &session.frames {

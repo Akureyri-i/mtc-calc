@@ -4,8 +4,8 @@
 //! whose rule is off, or of a game whose text size setting was raised.
 //!   cargo run --release -p mtc-vision --example readout_scale_sweep -- <session> [from_s to_s] [lo hi step]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
-use mtc_vision::aim::{AimReader, AimResult, TextScale};
+use mtc_dataset::{Session, raw_dir};
+use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::layout::{Placement, UiLayout, remap};
 use mtc_vision::FrameView;
 
@@ -15,7 +15,7 @@ const AREA: (i32, i32, i32, i32) = (330, 1150, 1340, 184);
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let session = Session::open(datasets_dir().join("raw").join(&a[0])).expect("session");
+    let session = Session::open(raw_dir().join(&a[0])).expect("session");
     let (from, to) = if a.len() >= 3 { (a[1].parse::<f64>().unwrap() * 1000.0, a[2].parse::<f64>().unwrap() * 1000.0) } else { (0.0, f64::MAX) };
     let (lo, hi, step) = if a.len() >= 6 { (a[3].parse::<f32>().unwrap(), a[4].parse::<f32>().unwrap(), a[5].parse::<f32>().unwrap()) } else { (0.85, 1.6, 0.025) };
     let virtual_origin = Placement::VIRTUAL_ORIGIN;
@@ -42,7 +42,7 @@ fn main() {
     println!("factor,read,unreadable,absent,mean_cost,mean_label_score,read_best_dy,mean_cost_best_dy,dy_counts");
     let mut f = lo;
     while f <= hi + 1e-4 {
-        let scale = TextScale { label: (base.label.0 * f, base.label.1 * f), digits: (base.digits.0 * f, base.digits.1 * f) };
+        let scale = base.times(f);
         let mut reader = AimReader::with_scale(scale);
         let (mut read, mut unread, mut absent, mut cost, mut score, mut scored) = (0, 0, 0, 0u64, 0.0f32, 0);
         let (mut best_read, mut best_cost, mut dys) = (0, 0u64, std::collections::BTreeMap::new());

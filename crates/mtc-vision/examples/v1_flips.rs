@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use mtc_dataset::eval::labelled_frames;
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::zoom::V1Registrar;
 use mtc_vision::map::{CueReader, MapReference, MapView};
@@ -29,7 +29,7 @@ fn main() {
     for id in sessions.into_iter().filter(|s| wanted.is_empty() || wanted.contains(s)) {
         let mut labels = maps[&id].clone();
         labels.sort();
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut metas: Vec<_> = session.frames.iter().collect();
         metas.sort_by_key(|m| m.t_ms);
         let mut registrars: HashMap<String, V1Registrar> = HashMap::new();

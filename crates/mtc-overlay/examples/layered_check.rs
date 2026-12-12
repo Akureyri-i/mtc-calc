@@ -66,8 +66,10 @@ fn main() {
         marks: vec![mark("A1", point.0, point.1, true), mark("A2", 900.0, 650.0, false)],
         coarse_m: 10.0,
         blast: None,
+        zone: None,
         planning: None,
         follow: None,
+        zoom: None,
         pred: None,
         scale: 1.0,
     };
@@ -77,7 +79,7 @@ fn main() {
     std::thread::sleep(Duration::from_millis(700));
     let still = red_centre(point.0 as i32, point.1 as i32);
     let now = Instant::now();
-    overlay.show_map(Some(MapMarks { follow: Some(PanFollow { at: now, limits: (-5000.0, -5000.0, 5000.0, 5000.0), press: (0.0, 0.0), pressed_at: now }), ..marks.clone() }));
+    overlay.show_map(Some(MapMarks { follow: Some(PanFollow { at: now, limits: (-5000.0, -5000.0, 5000.0, 5000.0), press: (0.0, 0.0), pressed_at: now, start_px: 7.5, lost_px: 6.7 }), ..marks.clone() }));
     std::thread::sleep(Duration::from_millis(500));
     let following = red_centre(point.0 as i32, point.1 as i32);
     overlay.show_map(None);

@@ -12,16 +12,14 @@
 //!
 //! The letter tells whose marker it is (one letter per squad member, by joining order). A letter
 //! narrower than its template or not right before the first digit (`MAX_LETTER_GAP`), or missing,
-//! is cut by an icon and reported as `?`. Letters differ in width (A 9 px, B and C 7 px), so where
-//! the first digit starts depends on the letter (`DIGIT_LEFT` is measured on A labels). On the
-//! squad recording's labelled frames (`examples/marker_label_offset.rs`) the first digit sits at
-//! +18.76 (A11–A16), +19.19 (B21–B26), +18.45 (C1–C4): B and C within 0.45 px of A, inside the
-//! label placement's tolerance, so one table serves every letter.
+//! is cut by an icon and reported as `?`. Letters differ in width (A 9 px, I 2 px), so where the
+//! first digit starts depends on the letter: `DIGIT_LEFT` is measured on A labels, `LETTER_SHIFT` is
+//! what the others differ by.
 
 use crate::map::geometry::{MapTransform, MapView};
-use crate::map::labels::LabelReader;
+use crate::map::labels::{LEARNED_GLYPH_HEIGHT, LabelReader, MIN_CUT_DIGIT_SCORE, MIN_DIGIT_SCORE, MIN_SPLIT_DIGIT_SCORE};
 use crate::map::raster::area_resample;
-use crate::view::FrameView;
+use crate::view::{FrameView, PixelFormat};
 
 /// Marker green: hue 100–140°, saturation and value well up (measured H≈118°, S≥0.87).
 const MIN_SATURATION: f32 = 0.6;
@@ -35,8 +33,31 @@ const FULL_SIZE: (u32, u32) = (25, 33);
 const MINI_SIZE: (u32, u32) = (10, 15);
 const FULL_NOMINAL: (u32, u32) = (28, 31);
 const MINI_NOMINAL: (u32, u32) = (11, 13);
-/// The outline covers at most this share of its bounding box (filled objective icons cover more).
-const MAX_FILL: f32 = 0.5;
+/// In a squad the vehicle icons, the player's own included, are marker green; one turned to fit a
+/// diamond's box, a piece of the player's own icon cut off by the arrow, or the thin frame of a
+/// helicopter or drone icon must not pass for a marker. Two tests keep them out: how much of its
+/// box the outline covers, and whether its middle is empty.
+///
+/// V1/V2: the outline covers at most this share of its bounding box. Whole and partly covered
+/// outlines cover 0.10–0.17 at every display scale recorded (0.20 with another marker's label
+/// across it); green vehicle icons 0.38–0.5, the own icon around the arrow 0.31–0.33.
+const MAX_FILL_FULL: f32 = 0.25;
+/// V3: the 2 px outline of the 12 px diamond covers 0.25–0.4 of its box, as much as the pieces of
+/// vehicle icons, so the box test only keeps out filled objective icons.
+const MAX_FILL_MINI: f32 = 0.5;
+/// The outline is hollow: at most `MAX_CORE_SHARE_*` of its pixels lie in the core of its box,
+/// where |dx| / half-width + |dy| / half-height < `CORE` (the outline sits at 0.8–1.0).
+/// V1/V2 outlines put up to 0.02 there (0.15 with another marker's label across it); helicopter
+/// and drone icons, whose rotor and arm lines cross the middle, 0.31–0.52. V3 outlines up to 0.1,
+/// pieces of vehicle icons 0.14–0.45.
+const CORE: f64 = 0.55;
+const MAX_CORE_SHARE_FULL: f64 = 0.25;
+const MAX_CORE_SHARE_MINI: f64 = 0.1;
+/// ...and a diamond: at most `MAX_OUTSIDE_SHARE` of its pixels lie outside the diamond through the
+/// middles of its box's sides (the same sum above `OUTSIDE`). A ring, what is left of a green ping's
+/// disc with an icon over its middle, has four fifths of them there.
+const OUTSIDE: f64 = 1.12;
+const MAX_OUTSIDE_SHARE: f64 = 0.4;
 /// Fewest over most pixels among the four edges of a whole outline: median 0.90, 1st percentile
 /// 0.47 over 2042 sightings; Sokolovka's A1 in V2, one edge under objective A's icon, is 0.47.
 const MIN_EDGE_BALANCE: f64 = 0.55;
@@ -67,10 +88,12 @@ pub const LABEL_INK_OFFSET: (f64, f64) = (9.32, -26.96);
 /// First digit's left edge relative to the marked point (frame px), per digit 1–9, measured on
 /// complete sightings (`examples/marker_label_offset.rs`; 7–9 not yet seen, set to the mean).
 const DIGIT_LEFT: [f64; 9] = [19.46, 19.43, 19.24, 19.26, 18.91, 19.52, 19.30, 19.30, 19.30];
+/// How much further right the first digit starts after each letter A–K than after an A (frame px),
+/// on reference labels rendered with the game's font metrics (`tools/vision/make_marker_glyphs.py`);
+/// on recorded labels B and C differ by less than 0.5.
+const LETTER_SHIFT: [f64; 11] = [0.0, 0.0, -0.5, 0.0, -1.0, -1.0, 0.4, 1.0, -5.6, -4.8, 0.0];
 /// Glyph bottom edges (the baseline) relative to the marked point: −15.98 ± 0.2.
 const LABEL_BASELINE: f64 = -15.98;
-/// Most columns between a whole letter's right edge and the first digit (A and C: 1, B: 2).
-const MAX_LETTER_GAP: f64 = 2.5;
 /// Stands for a letter cut by an icon.
 pub const CUT_LETTER: char = '?';
 /// A label glyph has ink in at least this many rows (slivers of the diamond outline have fewer).
@@ -105,10 +128,27 @@ pub struct MarkerSighting {
     pub from_label: bool,
 }
 
+/// A marker label as the game draws it at some configuration (to learn templates from): its text,
+/// the picture (`width` x `height`, row by row: colour and opacity, the green text and its dark
+/// outline) and the marked point in that picture (px).
+#[derive(Clone, Debug)]
+pub struct DrawnLabel {
+    pub text: String,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<[f32; 4]>,
+    pub point: (f64, f64),
+}
+
+/// The plain map labels are laid on to learn their templates (grass).
+const LEARN_GROUND: [f32; 3] = [80.0, 95.0, 60.0];
+
 pub struct MarkerReader {
     glyphs: LabelReader,
     /// V1/V2 sizes and offsets at this configuration's icon scale.
     full: FullGeometry,
+    /// The objective icons' size against the reference's.
+    objective_scale: f64,
 }
 
 /// The V1/V2 marker's sizes and offsets (frame px) at an icon scale `k`: the markers and their
@@ -132,12 +172,14 @@ struct FullGeometry {
     ink_offset: (f64, f64),
     digit_left: [f64; 9],
     baseline: f64,
-    letter_gap: f64,
     glyph_rows: (usize, usize),
     glyph_cols: (usize, usize),
-    /// Labels drawn smaller than the reference (`k` < 1): a glyph blob wider than `glyph_cols.1` is
-    /// touching glyphs, split no nearer than `split_cols` to its ends (`split_touching`). At the
-    /// reference the gap stays and wide blobs are other things (icons, outlines).
+    /// Labels looked for over the whole map at another display configuration (`k` != 1): bilinear
+    /// remapping onto the reference container blurs the narrow gap between glyphs, so blobs wider
+    /// than `glyph_cols.1` are touching glyphs split no nearer than `split_cols` to their ends
+    /// (`split_touching`). At the reference the gap stays, and wide blobs are other things (icons,
+    /// outlines). Beside a whole diamond they are its label, and are split at any scale ("K2",
+    /// "A46", "A88" touch at the reference).
     split: bool,
     split_cols: usize,
     word_top: usize,
@@ -169,10 +211,9 @@ impl FullGeometry {
             ink_offset: (LABEL_INK_OFFSET.0 * k, LABEL_INK_OFFSET.1 * k),
             digit_left: DIGIT_LEFT.map(|d| d * k),
             baseline: LABEL_BASELINE * k,
-            letter_gap: MAX_LETTER_GAP * k,
-            glyph_rows: (u(GLYPH_ROWS.0), u(GLYPH_ROWS.1)),
+            glyph_rows: (u(GLYPH_ROWS.0), u(GLYPH_ROWS.1) + if k == 1.0 { 0 } else { 2 }),
             glyph_cols: (u(GLYPH_COLS.0).max(1), u(GLYPH_COLS.1)),
-            split: k < 1.0,
+            split: k != 1.0,
             split_cols: u(SPLIT_COLS).max(2),
             word_top: u(WORD_TOP_TOLERANCE),
             word_gap: u(WORD_MAX_GAP),
@@ -265,14 +306,100 @@ impl MarkerReader {
     /// `icon_scale`: V1/V2 icons against their 150 % size in the reference geometry (see
     /// `FullGeometry`), measured per configuration in development.
     pub fn with_icon_scale(icon_scale: f64) -> Self {
-        Self { glyphs: LabelReader::new(), full: FullGeometry::at(icon_scale) }
+        Self { glyphs: LabelReader::new(), full: FullGeometry::at(icon_scale), objective_scale: 1.0 }
+    }
+
+    /// With the objective icons drawn `scale` times their reference size
+    /// (`objectives::objective_icon_scale`): a label that near one may have a digit cut by it.
+    pub fn with_objective_scale(mut self, scale: f64) -> Self {
+        self.objective_scale = scale;
+        self
+    }
+
+    /// Takes the label templates from labels drawn as the game draws them at the configuration
+    /// `placement` is for: laid on plain map where V1 shows them, resampled onto the reference
+    /// container as frames are, and cut into glyphs as labels are read. A label whose glyphs do not
+    /// come out one per character teaches nothing. Returns the templates kept.
+    pub fn learn_labels(&mut self, placement: &crate::layout::Placement, labels: &[DrawnLabel]) -> usize {
+        self.learn_labels_for(placement, MapView::Full, labels)
+    }
+
+    /// As `learn_labels`, for a given map view (`Full` or `Scope`): batches across the view's
+    /// container when `labels` does not fit in one pass.
+    pub fn learn_labels_for(&mut self, placement: &crate::layout::Placement, view: MapView, labels: &[DrawnLabel]) -> usize {
+        if labels.is_empty() {
+            return 0;
+        }
+        let (cx, cy, side) = placement.map_container(view);
+        let (ox, oy) = placement.origin;
+        let (pitch_x, pitch_y) = labels.iter().fold((0, 0), |(w, h), l| (w.max(l.width + 4), h.max(l.height + 4)));
+        let (left, top) = ((ox as f64 + cx).ceil() as usize + 2, (oy as f64 + cy).ceil() as usize + 2);
+        let avail_w = (side as usize).saturating_sub(4);
+        let avail_h = (side as usize).saturating_sub(4);
+        let per_row = (avail_w / pitch_x.max(1)).max(1);
+        let max_rows = (avail_h / pitch_y.max(1)).max(1);
+        let batch_cap = (per_row * max_rows).max(1);
+        let rect = view.frame_rect(crate::layout::Placement::VIRTUAL_ORIGIN);
+        let similarity = placement.map_similarity(view);
+        let (vx, vy) = crate::layout::Placement::VIRTUAL_ORIGIN;
+        let (fw, fh) = ((ox as f64 + cx + side).ceil() as u32 + 2, (oy as f64 + cy + side).ceil() as u32 + 2);
+        let (sx, sy, sw, sh) = placement.map_source(view, rect, (fw, fh));
+        if sw <= 0 || sh <= 0 {
+            return 0;
+        }
+        let (sw_u, sh_u) = (sw as usize, sh as usize);
+        let mut frame = vec![0u8; sw_u * sh_u * 3];
+        let mut shapes = Vec::new();
+        for batch in labels.chunks(batch_cap) {
+            for px in frame.chunks_exact_mut(3) {
+                px[0] = LEARN_GROUND[0] as u8;
+                px[1] = LEARN_GROUND[1] as u8;
+                px[2] = LEARN_GROUND[2] as u8;
+            }
+            let mut points = Vec::with_capacity(batch.len());
+            for (i, label) in batch.iter().enumerate() {
+                let (x0, y0) = (left + (i % per_row) * pitch_x, top + (i / per_row) * pitch_y);
+                let (lx0, ly0) = (x0 as i32 - sx, y0 as i32 - sy);
+                if lx0 < 0 || ly0 < 0 || (lx0 as usize) + label.width > sw_u || (ly0 as usize) + label.height > sh_u {
+                    continue;
+                }
+                let (lx0, ly0) = (lx0 as usize, ly0 as usize);
+                for y in 0..label.height {
+                    for x in 0..label.width {
+                        let [r, g, b, a] = label.rgba[y * label.width + x];
+                        let a = a.clamp(0.0, 1.0);
+                        let p = &mut frame[((ly0 + y) * sw_u + lx0 + x) * 3..][..3];
+                        for (c, (&ink, &ground)) in p.iter_mut().zip([r, g, b].iter().zip(&LEARN_GROUND)) {
+                            *c = (ink * a + ground * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                points.push((x0 as f64 + label.point.0, y0 as f64 + label.point.1));
+            }
+            let source = FrameView { data: &frame, format: PixelFormat::Rgb, origin: (sx, sy), width: sw as u32, height: sh as u32, stride: sw_u * 3 };
+            let remapped = placement.map_remap(view, &source, rect);
+            for (label, &(px, py)) in batch.iter().zip(&points) {
+                let (rx, ry) = similarity.to_reference((px - f64::from(ox), py - f64::from(oy)));
+                let Some(glyphs) = self.label_glyphs_at(&remapped.view(), (rx + f64::from(vx), ry + f64::from(vy)), LEARNED_GLYPH_HEIGHT) else { continue };
+                if glyphs.len() == label.text.chars().count() {
+                    shapes.extend(label.text.chars().zip(glyphs).map(|(ch, (w, data))| (ch, w, data)));
+                }
+            }
+        }
+        self.glyphs.learn_marker_glyphs(shapes)
     }
 
     /// All markers inside the transform's container.
     pub fn read(&self, view: &FrameView, t: &MapTransform) -> Vec<MarkerSighting> {
+        self.read_among(view, t, &[])
+    }
+
+    /// As `read`, with the objective icons drawn at `icons` (frame px centres): a label beside one may
+    /// have a digit cut by it.
+    pub fn read_among(&self, view: &FrameView, t: &MapTransform, icons: &[(f64, f64)]) -> Vec<MarkerSighting> {
         let mut out = self.read_diamonds(view, t);
         if t.view != MapView::Mini {
-            self.place_by_labels(view, t, &mut out);
+            self.place_by_labels(view, t, icons, &mut out);
         }
         out
     }
@@ -289,14 +416,12 @@ impl MarkerReader {
         }
         let (w, h) = (n as usize, n as usize);
         let mut green = vec![false; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                green[y * w + x] = is_marker_green(view.px(x0 + x as i32, y0 + y as i32));
-            }
+        for (y, row) in green.chunks_exact_mut(w).enumerate() {
+            view.row(x0, y0 + y as i32, w, |x, p| row[x] = is_marker_green(p));
         }
-        let (size, nominal) = match t.view {
-            MapView::Mini => (MINI_SIZE, MINI_NOMINAL),
-            MapView::Full | MapView::Scope => (self.full.size, self.full.nominal),
+        let (size, nominal, max_fill, max_core) = match t.view {
+            MapView::Mini => (MINI_SIZE, MINI_NOMINAL, MAX_FILL_MINI, MAX_CORE_SHARE_MINI),
+            MapView::Full | MapView::Scope => (self.full.size, self.full.nominal, MAX_FILL_FULL, MAX_CORE_SHARE_FULL),
         };
         let mut seen = vec![false; w * h];
         let mut stack = Vec::new();
@@ -337,7 +462,17 @@ impl MarkerReader {
             }
             let (bw, bh) = ((maxx - minx + 1) as u32, (maxy - miny + 1) as u32);
             let in_range = |v: u32, r: (u32, u32)| v >= r.0 && v <= r.1;
-            if !in_range(bw, size) || !in_range(bh, size) || count as f32 > MAX_FILL * (bw * bh) as f32 {
+            if !in_range(bw, size) || !in_range(bh, size) || count as f32 > max_fill * (bw * bh) as f32 {
+                continue;
+            }
+            let (hw, hh) = (f64::from(bw) / 2.0, f64::from(bh) / 2.0);
+            let (mut core, mut outside) = (0u32, 0u32);
+            for &(x, y) in &pixels {
+                let d = ((x - minx) as f64 + 0.5 - hw).abs() / hw + ((y - miny) as f64 + 0.5 - hh).abs() / hh;
+                core += u32::from(d < CORE);
+                outside += u32::from(d > OUTSIDE);
+            }
+            if f64::from(core) > max_core * f64::from(count) || f64::from(outside) > MAX_OUTSIDE_SHARE * f64::from(count) {
                 continue;
             }
             let touches_edge = minx == 0 || miny == 0 || maxx == w - 1 || maxy == h - 1;
@@ -356,13 +491,7 @@ impl MarkerReader {
             let centroid = (f64::from(x0) + mean.0 + 0.5, f64::from(y0) + mean.1 + 0.5);
             let (offset, label) = match t.view {
                 MapView::Mini => (ICON_OFFSET_MINI, None),
-                MapView::Full | MapView::Scope => {
-                    let label = self.read_label(view, centroid, x0 + n).map(|l| {
-                        let boxes: Vec<(f64, f64)> = self.label_glyph_boxes(view, centroid).iter().map(|b| (f64::from(b.0), f64::from(b.0 + b.2))).collect();
-                        self.letter_checked(&l, &boxes)
-                    });
-                    (self.full.icon_offset, label)
-                }
+                MapView::Full | MapView::Scope => (self.full.icon_offset, self.read_label(view, centroid, x0 + n)),
             };
             let frame = (centroid.0 - offset.0, centroid.1 - offset.1);
             out.push(MarkerSighting {
@@ -377,12 +506,18 @@ impl MarkerReader {
     }
 
     /// Labels whose diamond is not seen whole: the label places the marker.
-    fn place_by_labels(&self, view: &FrameView, t: &MapTransform, out: &mut Vec<MarkerSighting>) {
+    fn place_by_labels(&self, view: &FrameView, t: &MapTransform, icons: &[(f64, f64)], out: &mut Vec<MarkerSighting>) {
         let g = &self.full;
         let x0 = t.left.floor() as i32;
         let y0 = t.top.floor() as i32;
         let n = t.size.ceil() as usize;
-        let ink: Vec<bool> = (0..n * n).map(|i| is_label_ink(view.px(x0 + (i % n) as i32, y0 + (i / n) as i32))).collect();
+        if n == 0 || !view.covers(x0, y0, n as i32, n as i32) {
+            return;
+        }
+        let mut ink = vec![false; n * n];
+        for (y, row) in ink.chunks_exact_mut(n).enumerate() {
+            view.row(x0, y0 + y as i32, n, |x, p| row[x] = is_label_ink(p));
+        }
         // Glyph-sized ink blobs: (min x, min y, max x, max y) in container px.
         let mut seen = vec![false; n * n];
         let mut glyphs = Vec::new();
@@ -443,18 +578,29 @@ impl MarkerReader {
             if word[0].0 == 0 {
                 continue;
             }
-            let Some(label) = self.read_label_at(view, (ink_left as i32 - g.ink_margin, ink_top as i32 - g.ink_margin), Some(ink_right), x0 + n as i32) else { continue };
+            let ink_bottom = f64::from(y0) + word.iter().map(|g| g.3 + 1).max().expect("word") as f64;
+            let beside = icons.iter().any(|&(cx, cy)| {
+                let (dx, dy) = ((ink_left - cx).max(cx - f64::from(ink_right)).max(0.0), (ink_top - cy).max(cy - ink_bottom).max(0.0));
+                dx + dy <= OBJECTIVE_ICON_REACH * self.objective_scale
+            });
+            let min_digit = if beside { MIN_CUT_DIGIT_SCORE } else { MIN_DIGIT_SCORE };
+            let box_at = (ink_left as i32 - g.ink_margin, ink_top as i32 - g.ink_margin);
+            let Some((label, first_digit_col)) = self.read_label_at(view, box_at, Some(ink_right), x0 + n as i32, (g.split, min_digit)) else { continue };
             let digits = label.len() - 1;
-            if word.len() < digits || label[1..].parse::<u32>().is_err() {
+            if label[1..].parse::<u32>().is_err() {
                 continue;
             }
-            let boxes: Vec<(f64, f64)> = word.iter().map(|g| (f64::from(x0) + g.0 as f64, f64::from(x0) + (g.2 + 1) as f64)).collect();
-            let label = self.letter_checked(&label, &boxes);
-            let digit = word[word.len() - digits];
             let first = label.as_bytes()[1] - b'0';
-            let digit_left = f64::from(x0) + digit.0 as f64;
-            let baseline = f64::from(y0) + (digit.3 + 1) as f64;
-            let point = (digit_left - g.digit_left[usize::from(first.max(1)) - 1], baseline - g.baseline);
+            let expected_glyphs = digits + usize::from(!label.starts_with(CUT_LETTER));
+            let (digit_left, baseline) = if word.len() >= digits && (g.k == 1.0 || word.len() == expected_glyphs) {
+                let digit = word[word.len() - digits];
+                (f64::from(x0) + digit.0 as f64, f64::from(y0) + (digit.3 + 1) as f64)
+            } else {
+                (f64::from(box_at.0) + first_digit_col as f64 * g.k, ink_bottom)
+            };
+            // A cut letter is an unknown one, most often the player's own A.
+            let shift = LETTER_SHIFT.get(usize::from(label.as_bytes()[0].wrapping_sub(b'A'))).map_or(0.0, |s| s * g.k);
+            let point = (digit_left - g.digit_left[usize::from(first.max(1)) - 1] - shift, baseline - g.baseline);
             // Already explained by a whole diamond.
             if out.iter().any(|m| m.complete && !m.from_label && (m.frame.0 - point.0).hypot(m.frame.1 - point.1) <= g.label_match) {
                 continue;
@@ -477,16 +623,19 @@ impl MarkerReader {
     /// The label above-right of a diamond centred at `centre`; `edge`: the container's right edge
     /// (frame x, exclusive).
     fn read_label(&self, view: &FrameView, centre: (f64, f64), edge: i32) -> Option<String> {
-        self.read_label_at(view, (centre.0.floor() as i32 + self.full.label_dx, centre.1.floor() as i32 + self.full.label_dy), None, edge)
+        let at = (centre.0.floor() as i32 + self.full.label_dx, centre.1.floor() as i32 + self.full.label_dy);
+        let read = |split, min_digit| self.read_label_at(view, at, None, edge, (split, min_digit)).map(|(l, _)| l);
+        read(self.full.split, MIN_CUT_DIGIT_SCORE).or_else(|| if !self.full.split { read(true, MIN_SPLIT_DIGIT_SCORE) } else { None })
     }
 
-    /// The label in the label box whose top-left corner is `(bx, by)`. Ink right of `word_right`
-    /// (frame x, exclusive) is ignored; a label that reaches the container's right edge `edge` is
-    /// cut there and not read.
-    fn read_label_at(&self, view: &FrameView, at: (i32, i32), word_right: Option<i32>, edge: i32) -> Option<String> {
+    /// The label in the label box whose top-left corner is `(bx, by)`, with the first digit's left
+    /// column in the reference ink box. Ink right of `word_right` (frame x, exclusive) is ignored;
+    /// a label that reaches the container's right edge `edge` is cut there and not read. Touching
+    /// glyphs split or not and the digits' bar: see `LabelReader::read_marker_text`.
+    fn read_label_at(&self, view: &FrameView, at: (i32, i32), word_right: Option<i32>, edge: i32, (split, min_digit): (bool, f32)) -> Option<(String, usize)> {
         let ink = self.label_ink(view, at, word_right, edge)?;
-        let (letter, number) = self.glyphs.read_marker_text(&ink, LABEL_W, self.full.ref_h, self.full.split)?;
-        Some(format!("{}{number}", letter.unwrap_or(CUT_LETTER)))
+        let (letter, number, digit_col) = self.glyphs.read_marker_text(&ink, LABEL_W, self.full.ref_h, split, (self.full.k == 1.0 || self.glyphs.learned()).then_some(min_digit))?;
+        Some((format!("{}{number}", letter.unwrap_or(CUT_LETTER)), digit_col))
     }
 
     /// The glyphs (width, ink rows) of the label of a marker at `point` (the marked point, frame
@@ -497,19 +646,11 @@ impl MarkerReader {
         self.glyphs.marker_glyphs(&ink, LABEL_W, self.full.ref_h, self.full.split)
     }
 
-    /// The label with its letter replaced by `CUT_LETTER` when the glyph boxes (left, right;
-    /// frame px, left to right) show the letter missing, narrower than its template, or not right
-    /// before the first digit.
-    fn letter_checked(&self, label: &str, boxes: &[(f64, f64)]) -> String {
-        let digits = label.len() - 1;
-        let width = label.chars().next().and_then(|c| self.glyphs.marker_letter_width(c));
-        let whole = boxes.len() > digits
-            && width.is_some_and(|w| {
-                let (left, right) = boxes[boxes.len() - digits - 1];
-                let gap = boxes[boxes.len() - digits].0 - right;
-                (0.0..=self.full.letter_gap).contains(&gap) && right - left >= w as f64 * self.full.k - 1.0
-            });
-        if whole { label.to_owned() } else { format!("{CUT_LETTER}{}", &label[1..]) }
+    /// As `label_glyphs`, keeping `rows` rows per glyph (`learn_labels_for`).
+    fn label_glyphs_at(&self, view: &FrameView, point: (f64, f64), rows: usize) -> Option<Vec<(usize, Vec<f32>)>> {
+        let centre = (point.0 + self.full.icon_offset.0, point.1 + self.full.icon_offset.1);
+        let ink = self.label_ink(view, (centre.0.floor() as i32 + self.full.label_dx, centre.1.floor() as i32 + self.full.label_dy), None, i32::MAX)?;
+        self.glyphs.marker_glyphs_at(&ink, LABEL_W, self.full.ref_h, self.full.split, rows)
     }
 
     /// Label ink strength in the label box whose top-left corner is `(bx, by)`, resampled to the
@@ -608,7 +749,7 @@ impl MarkerReader {
                     }
                 }
             }
-            for (cx0, cy0, cx1, cy1) in split_touching(&ink, lw, (cx0, cy0, cx1, cy1), if g.split { g.glyph_cols.1 } else { usize::MAX }, g.split_cols) {
+            for (cx0, cy0, cx1, cy1) in split_touching(&ink, lw, (cx0, cy0, cx1, cy1), g.glyph_cols.1.saturating_sub(1), g.split_cols) {
                 if cy1 - cy0 + 1 >= g.min_glyph_rows {
                     boxes.push((bx + cx0 as i32, by + cy0 as i32, (cx1 - cx0 + 1) as i32, (cy1 - cy0 + 1) as i32));
                 }
@@ -628,6 +769,10 @@ impl MarkerReader {
         Some((x0, y0, x1 - x0, y1 - y0))
     }
 }
+
+/// How far an objective icon reaches from its centre (|dx| + |dy|, frame px at the
+/// reference): its 41 px diamond and a ring that can be around it.
+const OBJECTIVE_ICON_REACH: f64 = 26.0;
 
 /// Farthest a vehicle icon reaches from its centre (frame px, any heading): the icon is ~22 × 33 px
 /// drawn at screen size.
@@ -673,8 +818,8 @@ fn edge_centre(pixels: &[(usize, usize)], (minx, miny, maxx, maxy): (usize, usiz
 #[inline]
 fn label_ink_strength(p: [u8; 3]) -> f32 {
     let [r, g, b] = p;
-    if g > r && g > b && b <= r.saturating_add(MAX_BLUE_OVER_RED) && f32::from(g - r.min(b)) / f32::from(g) >= 0.4 {
-        (f32::from(g) - LABEL_INK_FLOOR).max(0.0)
+    if f32::from(g) > LABEL_INK_FLOOR && g > r && g > b && b <= r.saturating_add(MAX_BLUE_OVER_RED) && f32::from(g - r.min(b)) / f32::from(g) >= 0.4 {
+        f32::from(g) - LABEL_INK_FLOOR
     } else {
         0.0
     }
@@ -708,6 +853,66 @@ mod tests {
         assert_eq!(pieces.len(), 2, "{pieces:?}");
         assert!(pieces[0].2 < pieces[1].0);
         assert_eq!(super::split_touching(&ink, n, (0, 0, 6, h - 1), 9, 3), vec![(0, 0, 6, h - 1)]);
+    }
+
+    /// The markers `read_diamonds` finds in a frame holding, inside `view`'s container, a hollow
+    /// diamond of half-diagonal `r` (2 px outline) and a solid green rectangle `half` turned 45°
+    /// beside it (a squad's vehicle icon, or a piece of one): the diamond's centre only.
+    fn diamond_and_icon(view: MapView, r: f64, half: (f64, f64)) -> (Vec<MarkerSighting>, (f64, f64)) {
+        let (w, h) = (2560u32, 1368u32);
+        let t = MapTransform::fixed(view, (0, 34));
+        let mut data = vec![90u8; (w * h * 3) as usize];
+        let diamond = (t.left + 100.0, t.top + 100.0);
+        let icon = (t.left + 200.0, t.top + 100.0);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let thickness = 2.0 / s;
+        for y in 0..h {
+            for x in 0..w {
+                let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let d = (px - diamond.0).abs() + (py - diamond.1).abs();
+                let (dx, dy) = (px - icon.0, py - icon.1);
+                let (u, v) = ((dx + dy) * s, (dy - dx) * s);
+                if (r - thickness..=r).contains(&d) || (u.abs() <= half.0 && v.abs() <= half.1) {
+                    let i = ((y * w + x) * 3) as usize;
+                    data[i..i + 3].copy_from_slice(&[8, 214, 7]);
+                }
+            }
+        }
+        (MarkerReader::new().read_diamonds(&FrameView::rgb(&data, w, h), &t), diamond)
+    }
+
+    /// A hollow diamond is a marker; a solid green icon that fits the same box is not: a 30 px
+    /// diamond in V1 beside a 16 × 26 icon, a 12 px one in V3 beside a 5 × 9 piece.
+    #[test]
+    fn a_solid_green_icon_is_not_a_marker() {
+        for (view, r, half) in [(MapView::Full, 15.0, (8.0, 13.0)), (MapView::Mini, 6.0, (2.5, 4.5))] {
+            let (found, diamond) = diamond_and_icon(view, r, half);
+            assert_eq!(found.len(), 1, "{view:?}: {found:?}");
+            assert!((found[0].frame.0 - diamond.0).abs() < 3.0 && (found[0].frame.1 - diamond.1).abs() < 3.0, "{view:?}: {found:?}");
+        }
+    }
+
+    /// A green ring as large as a marker's diamond (a ping's disc with an icon over its middle) is
+    /// not a marker.
+    #[test]
+    fn a_ring_is_not_a_marker() {
+        for (view, r) in [(MapView::Full, 15.0), (MapView::Mini, 6.0)] {
+            let t = MapTransform::fixed(view, (0, 34));
+            let (w, h) = (2560u32, 1368u32);
+            let mut data = vec![90u8; (w * h * 3) as usize];
+            let centre = (t.left + 100.0, t.top + 100.0);
+            for y in 0..h {
+                for x in 0..w {
+                    let d = (f64::from(x) + 0.5 - centre.0).hypot(f64::from(y) + 0.5 - centre.1);
+                    if (r - 2.0..=r).contains(&d) {
+                        let i = ((y * w + x) * 3) as usize;
+                        data[i..i + 3].copy_from_slice(&[0, 255, 0]);
+                    }
+                }
+            }
+            let found = MarkerReader::new().read_diamonds(&FrameView::rgb(&data, w, h), &t);
+            assert!(found.is_empty(), "{view:?}: {found:?}");
+        }
     }
 
     fn by_label(frame: (f64, f64)) -> MarkerSighting {

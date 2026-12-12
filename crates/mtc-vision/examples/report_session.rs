@@ -8,7 +8,7 @@
 //!   cargo run --release -p mtc-vision --example report_session -- <report dir> <session id> [--rows N] [--seconds S]
 use std::path::{Path, PathBuf};
 
-use mtc_dataset::datasets_dir;
+use mtc_dataset::raw_dir;
 use mtc_dataset::image::RgbImage;
 use mtc_vision::aim::AimReader;
 use mtc_vision::layout::{Placement, UiLayout};
@@ -64,12 +64,14 @@ fn inferred(dir: &Path, rows: i32) -> Places {
         Shot { name: "readout".into(), rect: placement.bottom_source(AimReader::whole_region(bottom), size) },
         Shot { name: "loading".into(), rect: placement.bottom_source((lx + bottom.0, ly + bottom.1, lw, lh), size) },
     ];
-    let client = placement.seats_client((0, 0, w, h));
-    let (rx, ry, rw, rh) = mtc_vision::seats::SeatReader::region(client);
-    shots.push(Shot { name: "seats".into(), rect: placement.seats_source((rx, ry, rw as i32, rh as i32), size) });
+    // The reports' pictures of the corner: reports made before the menu was read column by column
+    // hold the 900 x 468 px (reference) corner, cut at the frame's edges.
+    let s = layout.hud_scale();
+    let top = f64::from(h) - 468.0 * s;
+    shots.push(Shot { name: "seats".into(), rect: (0, top.floor() as i32 - 1, (900.0 * s).ceil() as i32 + 1, h as i32 - top.floor() as i32 + 1) });
     let cues = CueReader::for_placement(&Placement::new((0, 0), layout));
-    let [hints, m_key, ..] = cues.regions((0, 0));
-    shots.push(Shot { name: "map-hints".into(), rect: cues.ping_band((0, 0)).unwrap_or(hints) });
+    let [_, m_key, ..] = cues.regions((0, 0));
+    shots.push(Shot { name: "map-hints".into(), rect: cues.ping_band((0, 0)) });
     shots.push(Shot { name: "m-key".into(), rect: m_key });
     Places { frame: size, client: (0, 0, w, h), dpi: layout.dpi, shots }
 }
@@ -108,7 +110,7 @@ fn main() {
         }
         println!("{}: at {:?}", shot.name, (x0, y0, cw, ch));
     }
-    let out = datasets_dir().join("raw").join(id);
+    let out = raw_dir().join(id);
     std::fs::create_dir_all(out.join("frames")).expect("session folder");
     canvas.save_png(&out.join("frames").join("report.png")).expect("save");
     let (cx, cy, cw, ch) = places.client;

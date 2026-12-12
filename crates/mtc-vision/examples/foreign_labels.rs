@@ -4,7 +4,7 @@
 //! the label rows around it saved to look at and to cut templates from.
 //!   cargo run --release -p mtc-vision --example foreign_labels -- <out dir> <session> [...]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::layout::{Placement, UiLayout, remap};
@@ -14,7 +14,7 @@ fn main() {
     let out = std::path::Path::new(&args[0]);
     std::fs::create_dir_all(out).expect("out dir");
     for id in &args[1..] {
-        let session = Session::open(datasets_dir().join("raw").join(id)).expect("session");
+        let session = Session::open(raw_dir().join(id)).expect("session");
         let meta = &session.frames[0];
         let image = RgbImage::load_png(&session.frame_path(meta)).expect("frame");
         let view = FrameView::rgb(&image.data, image.width, image.height);

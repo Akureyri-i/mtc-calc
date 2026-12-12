@@ -5,14 +5,14 @@
 use std::time::Instant;
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::zoom::{Method, V1Registrar};
 use mtc_vision::map::{CueReader, MapReference, MapView};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let session = Session::open(datasets_dir().join("raw").join(&args[1])).expect("session");
+    let session = Session::open(raw_dir().join(&args[1])).expect("session");
     let info = mtc_maps::by_id(&args[2]).expect("map id");
     let img = mtc_maps::load_reference(info).expect("reference");
     let reference = MapReference::from_rgba(&info.id, info.size_m(), img.width, img.height, &img.data);

@@ -1,7 +1,7 @@
 //! The V1 plan panel's contents, from the fire control, the map and the loading
 //! pipelines: live, and in replays that render it.
 
-use mtc_overlay::{ObstacleKind, PanelLoad, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, ProfileObstacle, TerrainNote};
+use mtc_overlay::{ObstacleKind, PanelLoad, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, ProfileObstacle, TerrainNote, PlanScene, SceneArc};
 
 use crate::fire::{FireControl, Kind};
 use crate::loading::LoadingPipeline;
@@ -19,19 +19,44 @@ pub struct PlanSources<'a> {
     pub hover: Option<&'a str>,
     /// The terrain profile is open.
     pub terrain_open: bool,
+    /// On a map of our own data: which place in the way is enlarged, and whether the profile draws
+    /// what the line of fire passes by.
+    pub spot: usize,
+    pub scenery: bool,
 }
 
-/// Whether `elevation` is outside what the current gun reaches: its range checked against the
-/// readout (`data/elevation_limits.json`), widened by what the readout has shown this session
-/// (slopes, built-up ground). Unknown ranges mark nothing.
-pub fn beyond_reach(loading: &LoadingPipeline, elevation_seen: Option<&(String, f64, f64)>, elevation: f64) -> bool {
-    const MARGIN: f64 = 0.05;
-    let Some((lo, hi)) = loading.elevation_range() else { return false };
-    let (lo, hi) = match (elevation_seen, loading.weapon()) {
+/// The selected target's arc as the plan fires it: target, charge, high or low.
+pub type SpotKey = (String, Option<mtc_ammo::ChargeLevel>, bool);
+
+pub fn spot_key(fire: &FireControl) -> Option<SpotKey> {
+    let (a, s) = fire.selected()?;
+    let plan = s.plan?;
+    Some((a.label.clone(), plan.charge, plan.high_chosen))
+}
+
+/// The elevations the current gun can be laid to: its range checked against the readout
+/// (`data/elevation_limits.json`), widened by what the readout has shown this session (slopes,
+/// built-up ground). `None` when not known.
+pub fn gun_range(loading: &LoadingPipeline, elevation_seen: Option<&(String, f64, f64)>) -> Option<(f64, f64)> {
+    let (lo, hi) = loading.elevation_range()?;
+    Some(match (elevation_seen, loading.weapon()) {
         (Some((w, seen_lo, seen_hi)), Some(weapon)) if w == weapon => (lo.min(*seen_lo), hi.max(*seen_hi)),
         _ => (lo, hi),
-    };
-    elevation > hi + MARGIN || elevation < lo - MARGIN
+    })
+}
+
+/// Takes a readout's elevation into what the readout has shown for `weapon`.
+pub fn see_elevation(seen: &mut Option<(String, f64, f64)>, weapon: &str, elevation: f64) {
+    *seen = Some(match seen.take() {
+        Some((w, lo, hi)) if w == weapon => (w, lo.min(elevation), hi.max(elevation)),
+        _ => (weapon.to_owned(), elevation, elevation),
+    });
+}
+
+/// Whether `elevation` is outside what the current gun reaches (`gun_range`). Unknown ranges mark
+/// nothing.
+pub fn beyond_reach(loading: &LoadingPipeline, elevation_seen: Option<&(String, f64, f64)>, elevation: f64) -> bool {
+    crate::fire::outside(gun_range(loading, elevation_seen), elevation)
 }
 
 /// The V1 plan panel at `at` (screen px of its top-left corner): every target with the charge it
@@ -80,13 +105,15 @@ pub fn plan_state(at: (i32, i32), sources: &PlanSources) -> PlanState {
         (Some(_), Some(p)) => p.charge.map_or(PlanNext::LoadShell, |c| PlanNext::Load(charge_name(c), charge_index(c))),
     };
     let detail = selected.map(|(a, s)| {
-        let arc = |a: Option<mtc_ballistics::Arc>, blocked: Option<f64>, hint: Option<f64>| {
+        let arc = |a: Option<mtc_ballistics::Arc>, blocked: Option<f64>, hint: Option<f64>, airburst_short: bool, no_disperse: bool| {
             a.map(|a| PlanArc {
                 elevation: a.elevation,
                 time_s: a.time_of_flight,
                 beyond_reach: beyond_reach(sources.loading, sources.elevation_seen, a.elevation),
                 blocked_m: blocked.map(|m| m as f32),
                 hint_m: hint.map(|m| m as f32),
+                airburst_short,
+                no_disperse,
             })
         };
         let high = plan.is_some_and(|p| p.high_chosen);
@@ -108,24 +135,27 @@ pub fn plan_state(at: (i32, i32), sources: &PlanSources) -> PlanState {
                 }
             })
             .collect();
+        let zone_m = fire.planned_footprint().map(|f| (f.length_m as f32, f.width_m as f32));
+        let no_disperse = plan.is_some_and(|p| p.no_disperse())
+            || (fire.heights_settled() && plan.is_some() && shell.is_some_and(|p| p.shell.projectile().split().is_some()) && zone_m.is_none());
         PlanDetail {
             label: a.label.clone(),
             height_m: s.height_m,
             azimuth: s.azimuth,
             precision: if a.objective { None } else { precision(&a.label) },
             blast_m: shell.and_then(|p| p.shell.explosive.as_ref()).map(|e| (e.radius as f32, e.kill_radius as f32)),
-            width_m: shell.filter(|p| p.shell.cluster.is_some()).zip(plan).and_then(|(p, pc)| {
-                let launch = mtc_ammo::launch_point(&p.weapon).0;
-                let diameter = mtc_ballistics::submunition_blast_diameter(&p.shell.projectile(), pc.arc.elevation, s.height_m - launch.height_m);
-                diameter.is_finite().then(|| mtc_ballistics::studs_to_meters(diameter) as f32)
-            }),
-            low: arc(plan.and_then(|p| p.low), plan.and_then(|p| p.low_blocked), plan.and_then(|p| p.low_hint)),
-            high: arc(plan.and_then(|p| p.high), plan.and_then(|p| p.high_blocked), plan.and_then(|p| p.high_hint)),
+            zone_m: (!no_disperse).then_some(zone_m).flatten(),
+            no_disperse,
+            low: arc(plan.and_then(|p| p.low), plan.and_then(|p| p.low_blocked), plan.and_then(|p| p.low_hint), plan.is_some_and(|p| p.low_airburst), plan.is_some_and(|p| p.low_no_disperse)),
+            high: arc(plan.and_then(|p| p.high), plan.and_then(|p| p.high_blocked), plan.and_then(|p| p.high_hint), plan.is_some_and(|p| p.high_airburst), plan.is_some_and(|p| p.high_no_disperse)),
             high_chosen: high,
             auto: plan.is_none_or(|p| p.auto),
             arc_switch: true,
             charges,
-            terrain: plan.zip(fire.terrain().filter(|t| t.label == a.label)).map(|(p, t)| terrain(&p, s.stopped, t)),
+            terrain: plan.zip(fire.terrain().filter(|t| t.label == a.label)).map(|(p, t)| {
+                let gun_error_m = fire.gun().zip(map).map_or(0.0, |(g, map)| marks::gun_precision_m(map.size_m(), g.scale, g.clipped));
+                terrain(&p, s.stopped, t, SceneLook { gun_error_m: gun_error_m as f32, spot: sources.spot, quiet: sources.scenery })
+            }),
         }
     });
     let gun_source = fire.gun().zip(map).map(|(g, map)| {
@@ -152,8 +182,8 @@ pub fn plan_state(at: (i32, i32), sources: &PlanSources) -> PlanState {
         rows,
         selected: fire.selected_label().map(str::to_owned),
         hover: sources.hover.map(str::to_owned),
-        shell: shell.map(|p| p.shell.base_name()),
-        shell_kind: shell.map(|p| p.shell.kind.clone()),
+        shell: shell.map(crate::loading::ShellPick::display_name),
+        shell_kind: shell.and_then(|p| p.known_kind().map(str::to_owned)),
         loaded_charge: shell.and_then(|p| p.loaded_charge()).map(named),
         menu: None,
         charge_manual: None,
@@ -197,7 +227,42 @@ fn squad_row(maps: &MapPipeline) -> Option<mtc_overlay::SquadRow> {
 
 /// The plan panel's terrain section for the selected target: the profile, and what the
 /// ground does to the arcs, the arc to fire with first.
-fn terrain(plan: &crate::fire::PlanCharge, stopped: Option<crate::fire::PlanCharge>, t: &crate::fire::TerrainProfile) -> PlanTerrain {
+/// How the line-of-fire section of a map of our own data is shown.
+struct SceneLook {
+    gun_error_m: f32,
+    spot: usize,
+    quiet: bool,
+}
+
+/// The line-of-fire section: the arc its words are about is the one the note names, enlarged when
+/// it decides the shot (the arc fired with, or one the plan moved away from because of what is in
+/// the way).
+fn scene(plan: &crate::fire::PlanCharge, stopped: Option<crate::fire::PlanCharge>, t: &crate::fire::TerrainProfile, note: &TerrainNote, look: SceneLook) -> Option<PlanScene> {
+    use marks::charge_name;
+    let scenery = t.scenery.as_ref()?;
+    let used = t.arcs.iter().position(|a| a.used);
+    let (about, enlarge) = match *note {
+        TerrainNote::Used { .. } | TerrainNote::Skims { .. } => (used, true),
+        TerrainNote::LoadedCharge { .. } => {
+            let charge = stopped.map(|s| s.charge);
+            (t.arcs.iter().position(|a| !a.used && Some(a.charge) == charge), true)
+        }
+        TerrainNote::OtherArc { high, auto, hard, .. } => (t.arcs.iter().position(|a| !a.used && a.high == high && a.charge == plan.charge), hard && auto && plan.high_chosen),
+        TerrainNote::Clear => (None, false),
+    };
+    Some(PlanScene {
+        scenery: scenery.clone(),
+        arcs: t.arcs.iter().map(|a| SceneArc { charge: a.charge.map(charge_name), meets: a.meets.clone() }).collect(),
+        about,
+        enlarge,
+        target: t.label.clone(),
+        gun_error_m: look.gun_error_m,
+        spot: look.spot,
+        quiet: look.quiet,
+    })
+}
+
+fn terrain(plan: &crate::fire::PlanCharge, stopped: Option<crate::fire::PlanCharge>, t: &crate::fire::TerrainProfile, look: SceneLook) -> PlanTerrain {
     use marks::{charge_index, charge_name};
     let blocked = |p: &crate::fire::PlanCharge, high: bool| if high { p.high_blocked } else { p.low_blocked };
     let hinted = |p: &crate::fire::PlanCharge, high: bool| if high { p.high_hint } else { p.low_hint };
@@ -219,6 +284,7 @@ fn terrain(plan: &crate::fire::PlanCharge, stopped: Option<crate::fire::PlanChar
     };
     let pair = |(x, h): (f64, f64)| (x as f32, h as f32);
     PlanTerrain {
+        scene: scene(plan, stopped, t, &note, look),
         distance_m: t.distance_m as f32,
         target_m: t.target_m as f32,
         ground: t.ground.iter().copied().map(pair).collect(),

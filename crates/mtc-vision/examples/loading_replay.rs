@@ -2,7 +2,7 @@
 //! loaded with slot and charge).
 //!   cargo run --release -p mtc-vision --example loading_replay <session-id>
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::bar::BarReader;
@@ -11,7 +11,7 @@ use mtc_vision::loading_state::{LoadingFrame, LoadingTracker};
 
 fn main() {
     let id = std::env::args().nth(1).expect("session id");
-    let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+    let session = Session::open(raw_dir().join(&id)).expect("session");
     let mut frames: Vec<_> = session.frames.iter().collect();
     frames.sort_by_key(|m| m.t_ms);
     let mut aim = AimReader::new();
@@ -25,8 +25,8 @@ fn main() {
         let menu = read_menu(&view, origin);
         let loader_bar = read_loader_bar(&view, origin);
         let label_x = match aim.read(&view, origin) {
-            AimResult::Read(r) => Some(r.label_x),
-            AimResult::Unreadable { label_x, .. } => Some(label_x),
+            AimResult::Read(r) => Some(r.anchor_x),
+            AimResult::Unreadable { anchor_x, .. } => Some(anchor_x),
             AimResult::Absent => None,
         };
         let gunner_slot = label_x.and_then(|x| bar.layout(&view, origin, x)).and_then(|l| gunner_bar_highlight(&view, origin, &l));

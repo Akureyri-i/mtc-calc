@@ -1,15 +1,17 @@
-//! How the game lays its UI out at one display configuration (client size and Windows display
-//! scaling), from rules measured on the game: every recognizer works in the
-//! reference geometry (2560 x 1334 at 150 %), and a configuration maps each element group onto it
-//! by a similarity, with the text scales the recognizers need there. Nothing here is searched at
-//! run time.
+//! How one display configuration (client size and Windows display scaling) maps onto the
+//! reference: every recognizer works in the reference geometry (2560 x 1334 at 150 %), and a
+//! configuration maps each element group onto it by a similarity, with the text scales the
+//! recognizers need there. Places and scales come from the game's own layout rules
+//! (`crate::game_ui`). Nothing here is searched at run time.
 
 use crate::aim::TextScale;
+use crate::game_font::{GameFont, Weight};
+use crate::game_ui::GameUi;
 use crate::map::geometry::{MapTransform, MapView};
 use crate::view::{FrameView, PixelFormat};
 
 /// A display configuration: the client area (physical px) and the window's DPI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UiLayout {
     pub width: u32,
     pub height: u32,
@@ -40,56 +42,59 @@ impl Similarity {
     }
 }
 
-/// The ammo bar's width at the reference (0.1446 x 1334 + 240 x 1.5): the HUD scale's unit.
-const HUD_UNIT: f64 = 552.9;
-/// The ammo bar's bottom edge in the reference client (its margin there is -1 + 8 d = 11 px).
-const BAR_BOTTOM: f64 = 1323.0;
-/// The readout label's on-screen horizontal and vertical scale against 150 % on 2560 x 1334, by
-/// label font size 8-13: the readout reader's best label scale on window-height sweeps,
-/// averaged per size. Sizes beyond follow the ratio
-/// of the rendered "Elevation" widths (Montserrat Regular: 13 → 60 px, 14 → 62, 15 → 66, 16 → 71,
-/// 17 → 76, 18 → 81, 19 → 84, 20 → 89).
-const LABEL_SCALE: [(u32, f64, f64); 6] = [(8, 0.585, 0.560), (9, 0.671, 0.762), (10, 0.755, 0.745), (11, 0.786, 0.890), (12, 0.870, 0.901), (13, 0.991, 1.013)];
-const LABEL_WIDTHS_BEYOND: [(u32, f64); 7] = [(14, 62.0), (15, 66.0), (16, 71.0), (17, 76.0), (18, 81.0), (19, 84.0), (20, 89.0)];
-/// The digits' on-screen scale is this times the label's unrounded size over 13 (0.89-0.93 read
-/// on all 46 sweep sizes, both axes).
-const DIGIT_SCALE: f64 = 0.91;
+/// The ammo bar stands this many logical px above the client's bottom.
+const BAR_MARGIN: f64 = 8.0;
+/// The bottom group's text and lines land on whole pixels, at the reference about this much below
+/// where the rules put them. That does not shrink with the HUD, so the mapping is anchored there:
+/// anchored at the rules' place, 0.3 px higher in a 1920 x 1000 window at 100 %, none of 9 angle
+/// readouts was read, against all 9.
+const LANDS_LOWER: f64 = 1.0;
+/// Montserrat's line height over its font size.
+pub(crate) const LINE_HEIGHT: f64 = 1.219;
 
 impl UiLayout {
     pub const REFERENCE: Self = Self { width: 2560, height: 1334, dpi: 144 };
 
     /// The Windows display scaling (1 at 100 %).
     pub fn d(&self) -> f64 {
-        f64::from(self.dpi) / 96.0
+        f64::from(self.dpi.max(1)) / 96.0
     }
 
     pub fn is_reference(&self) -> bool {
         *self == Self::REFERENCE
     }
 
+    /// The game's layout rules on this client.
+    pub fn game(&self) -> GameUi {
+        GameUi::new(self.width, self.height, self.dpi)
+    }
+
     /// The game HUD's scale against the reference: it follows the client height and the display
-    /// scaling, not the width (ammo bar width 0.1446 H + 240 d).
+    /// scaling, not the width.
     pub fn hud_scale(&self) -> f64 {
-        (0.1446 * f64::from(self.height) + 240.0 * self.d()) / HUD_UNIT
+        self.game().gunner_scale() * self.d() / (Self::REFERENCE.game().gunner_scale() * Self::REFERENCE.d())
     }
 
     /// The bottom group (readout, ammo bar, loading cards, weapon label): scaled by the HUD scale
-    /// about the client's centre line and the ammo bar's bottom edge, which stands -1 + 8 d px
-    /// above the client's bottom.
+    /// about the client's centre line and the ammo bar's bottom edge.
     pub fn bottom(&self) -> Similarity {
         if self.is_reference() {
             return Similarity::IDENTITY;
         }
         let s = self.hud_scale();
-        let margin = -1.0 + 8.0 * self.d();
-        Similarity { s, tx: f64::from(self.width) / 2.0 - 1280.0 * s, ty: f64::from(self.height) - margin - BAR_BOTTOM * s }
+        let bar_bottom = |l: &Self| f64::from(l.height) - BAR_MARGIN * l.d() + LANDS_LOWER;
+        Similarity { s, tx: f64::from(self.width) / 2.0 - f64::from(Self::REFERENCE.width) / 2.0 * s, ty: bar_bottom(self) - bar_bottom(&Self::REFERENCE) * s }
     }
 
-    /// The readout label's font size before rounding: H / (240 d) + 8 d - 2.55 (fitted on 54
-    /// configurations; the game draws round(this)).
-    pub fn label_size(&self) -> f64 {
-        let d = self.d();
-        f64::from(self.height) / (240.0 * d) + 8.0 * d - 2.55
+    /// How tall a line of the gunner HUD's text is drawn (px): the game's sizes are whole logical px
+    /// after its scale, and the engine rounds a line up to the next whole pixel.
+    pub fn text_line_px(&self, size: f64) -> f64 {
+        self.text_line_at(size, 1.0)
+    }
+
+    /// `text_line_px` with Roblox's text size `factor` times its default.
+    pub fn text_line_at(&self, size: f64, factor: f64) -> f64 {
+        ((size * self.game().gunner_scale()).floor() * self.d() * factor).floor() + 1.0
     }
 
     /// The HUD's own drawings' scales here against the reference (exactly 1 there): the aim strip by
@@ -99,84 +104,56 @@ impl UiLayout {
         if self.is_reference() {
             return (1.0, 1.0);
         }
-        ((self.label_size() / Self::REFERENCE.label_size()) as f32, self.hud_scale() as f32)
+        // The strip keeps the curve it was laid out with, between the text's whole sizes.
+        let size = |l: &Self| f64::from(l.height) / (240.0 * l.d()) + 8.0 * l.d() - 2.55;
+        ((size(self) / size(&Self::REFERENCE)) as f32, self.hud_scale() as f32)
     }
 
-    /// The loading UI's text sizes on screen (px of the unhinted Montserrat the game draws them in:
-    /// weapon label Regular, card name Medium, card value Regular), measured per Windows scaling on
-    /// window-height sweeps: each style steps at its own
-    /// heights; a step changes halfway between the heights measured on either side. Other
-    /// scalings: the reference sizes times the readout's text scale (`overlay_scales`), within
-    /// about 1 px of the game.
-    pub fn ui_text_px(&self) -> [f32; 3] {
-        // (client height below which, px) per style, the last for any taller window
-        type Steps = &'static [(u32, f32)];
-        let table: Option<[Steps; 3]> = match self.dpi {
-            96 => Some([&[(740, 9.9), (940, 10.9), (1140, 11.6), (u32::MAX, 12.6)], &[(940, 10.9), (1100, 12.6), (1307, 13.4), (u32::MAX, 14.3)], &[(740, 9.8), (1140, 10.9), (u32::MAX, 12.7)]]),
-            120 => Some([&[(900, 12.5), (1180, 13.25), (u32::MAX, 14.7)], &[(900, 12.7), (1140, 13.7), (u32::MAX, 14.4)], &[(900, 11.9), (1180, 12.7), (u32::MAX, 14.8)]]),
-            144 => Some([&[(1100, 14.7), (u32::MAX, 15.4)], &[(1100, 14.75), (u32::MAX, 16.4)], &[(1100, 14.8), (u32::MAX, 15.45)]]),
-            _ => None,
-        };
-        match table {
-            Some(t) => t.map(|steps| steps.iter().find(|&&(below, _)| self.height < below).map_or(0.0, |&(_, px)| px)),
-            None => {
-                let (k, _) = self.overlay_scales();
-                [15.4 * k, 16.4 * k, 15.45 * k]
-            }
-        }
+    /// The loading UI's text sizes on screen (px of the Montserrat the game draws them in: weapon
+    /// label Regular size 12, card name Medium 13, card value Regular 12, ammo bar header Regular
+    /// 11).
+    pub fn ui_text_px(&self) -> [f32; 4] {
+        [12.0, 13.0, 12.0, 11.0].map(|size| (self.text_line_px(size) / LINE_HEIGHT) as f32)
     }
 
-    /// The seat menu at the client's bottom left: scaled by the HUD scale about that corner (the
-    /// seat circles measure 28.8 + 38 d px wide and sit 3.2 + 6 d px from the left edge, i.e. 86 s
-    /// and 12 s).
-    pub fn seats(&self) -> Similarity {
+    /// The loading countdown's bar in the bottom group's reference geometry (`bottom`), where the
+    /// loading UI is read: the game's box for it (`GameUi::countdown`, which follows the Windows
+    /// scaling only) with the reference's insets for its inside and its ends.
+    pub fn countdown_box(&self) -> crate::loading::CountdownBox {
         if self.is_reference() {
-            return Similarity::IDENTITY;
+            return crate::loading::COUNTDOWN_BOX;
         }
-        let s = self.hud_scale();
-        Similarity { s, tx: 0.0, ty: f64::from(self.height) - f64::from(Self::REFERENCE.height) * s }
+        let b = self.game().countdown();
+        // Px at the reference (1.5 d) from the box's edges, here.
+        let k = self.d() / 1.5;
+        let to = self.bottom();
+        let x = |v: f64| to.to_reference((v, 0.0)).0;
+        let y = |v: f64| to.to_reference((0.0, v)).1;
+        let mid = (b.top + b.bottom) / 2.0;
+        let key = 45.0 * k;
+        crate::loading::CountdownBox {
+            interior: (x(b.left + 3.0 * k).ceil() as i32, y(b.top + 4.0 * k).ceil() as i32, x(b.right - 3.0 * k).floor() as i32, y(b.bottom - 3.0 * k).floor() as i32),
+            edges: [(x(b.left + 2.0 * k).ceil() as i32, x(b.left - 3.0 * k).floor() as i32), (x(b.right - 3.0 * k).floor() as i32, x(b.right + 3.0 * k).ceil() as i32)],
+            key: (x(b.left - 15.0 * k - key).round() as i32, y(mid - key / 2.0).round() as i32, x(b.left - 15.0 * k).round() as i32, y(mid + key / 2.0).round() as i32),
+        }
     }
 
-    /// A map view's container in the client (left, top, side, px), by measured rules (the
-    /// reference's own `MapView::container` there):
-    /// - minimap: anchored top right, 22.55 g in from the right and 22.85 g below Roblox's 58 d
-    ///   top bar, side 354.35 g, at its group scale g (`map_group_scale`);
-    /// - full map: centred, side 0.6884 H - 24 d to the nearest even pixel;
-    /// - scope map: centred on the client's middle row, 22.55 s in from the right, side
-    ///   0.28125 W - 0.01575 H - 24 d + 1.56 (follows the width).
+    /// A map view's container in the client (left, top, side, px), as the game draws it
+    /// (`GameUi::map_box`; the reference's own `MapView::container` there). Its two sides can
+    /// differ by a pixel, each edge landing on a whole one: the side given is their mean.
     pub fn map_container(&self, view: MapView) -> (f64, f64, f64) {
-        let c = view.container();
         if self.is_reference() {
+            let c = view.container();
             return (c.x, c.y, c.size);
         }
-        let (w, h, d) = (f64::from(self.width), f64::from(self.height), self.d());
-        match view {
-            MapView::Mini => {
-                let g = self.map_group_scale(view);
-                let side = 354.35 * g;
-                (w - 22.55 * g - side, 58.0 * d + 22.85 * g, side)
-            }
-            MapView::Full => {
-                let side = 2.0 * ((0.6884 * h - 24.0 * d) / 2.0).round();
-                ((w - side) / 2.0, (h - side) / 2.0, side)
-            }
-            MapView::Scope => {
-                let side = 0.28125 * w - 0.01575 * h - 24.0 * d + 1.56;
-                (w - 22.55 * self.hud_scale() - side, h / 2.0 - side / 2.0, side)
-            }
-        }
+        let b = self.game().map_box(view);
+        (b.left, b.top, (b.width() + b.height()) / 2.0)
     }
 
-    /// The scale a map view's group (container, margins, icons) is drawn at: the HUD scale, but the
-    /// minimap's at most 0.32 H / 354.35 (logical heights under about 690), where the game shrinks
-    /// the whole group, margins and icons with it (the box found on screen at 8 capped sizes lies
-    /// within 1.0 px of this, 2.3 px when only the side was capped; the arrow there is sized by it).
+    /// The scale a map view's group (container, margins, icons) is drawn at against the
+    /// reference: the HUD scale, the minimap's held down in low windows.
     pub fn map_group_scale(&self, view: MapView) -> f64 {
-        let s = self.hud_scale();
-        match view {
-            MapView::Mini => s.min(0.32 * f64::from(self.height) / 354.35),
-            MapView::Full | MapView::Scope => s,
-        }
+        self.game().view_scale(view) * self.d() / (Self::REFERENCE.game().view_scale(view) * Self::REFERENCE.d())
     }
 
     /// The reference client onto this one for a map view: its container onto the view's here.
@@ -186,7 +163,7 @@ impl UiLayout {
         }
         let c = view.container();
         let (left, top, side) = self.map_container(view);
-        let k = side / c.size;
+        let k = side.max(1.0) / c.size;
         Similarity { s: k, tx: left - k * c.x, ty: top - k * c.y }
     }
 
@@ -196,24 +173,52 @@ impl UiLayout {
         self.map_group_scale(view) / self.map_similarity(view).s
     }
 
+    /// The objective icons' side on screen (px): the game draws them 28 · min(S, max(1, Y / 1440))
+    /// logical px, S the map scale and Y the client's logical height, on every map view. They stop
+    /// growing with S once the window is under 1440 logical rows.
+    pub fn objective_icon_px(&self) -> f64 {
+        let tall = (f64::from(self.height) / self.d() / 1440.0).max(1.0);
+        28.0 * self.game().map_scale().min(tall) * self.d()
+    }
+
+    /// The objective icons' size on a view mapped to the reference container against the
+    /// reference's: what the map readers draw their templates at (as `map_icon_scale` for the
+    /// markers, arrows and vehicle icons, which follow the view's group instead).
+    pub fn objective_icon_scale(&self, view: MapView) -> f64 {
+        self.objective_icon_px() / Self::REFERENCE.objective_icon_px() / self.map_similarity(view).s
+    }
+
+    /// The map grid labels' font size on screen (px): max(15, min(15 S, 19)) logical px, S the map
+    /// scale, whatever the map's own size. The game writes a label only where a cell is big
+    /// enough for it, at most 16 along each side.
+    pub fn grid_label_px(&self) -> f64 {
+        (15.0 * self.game().map_scale()).clamp(15.0, 19.0) * self.d()
+    }
+
     /// The readout reader's text scales for this configuration, in the reference geometry the
-    /// bottom group is mapped to.
+    /// bottom group is mapped to: the label size 10, the digits 14. Horizontally, FreeType's light
+    /// auto-hinter keeps unhinted advances (proportional to `em`); vertically, it snaps glyph
+    /// heights to whole pixels at each screen line height.
     pub fn readout_text(&self) -> TextScale {
         if self.is_reference() {
             return TextScale::REFERENCE;
         }
-        let t = self.label_size();
-        let n = (t + 0.5).floor() as u32;
-        let (lx, ly) = match LABEL_SCALE.iter().find(|e| e.0 == n) {
-            Some(&(_, x, y)) => (x, y),
-            None => {
-                let ratio = LABEL_WIDTHS_BEYOND.iter().find(|e| e.0 == n).map_or(f64::from(n) / 13.0, |e| e.1 / 60.0);
-                (ratio, ratio)
-            }
-        };
-        let digits = DIGIT_SCALE * t / 13.0;
+        let font = GameFont::get();
+        let l10 = self.text_line_px(10.0) as i32;
+        let l14 = self.text_line_px(14.0) as i32;
+        let (ref_l10, ref_l14) = TextScale::REFERENCE.lines;
+        let lw = f64::from(font.pens(Weight::Regular, "Elevation", l10).1)
+            / f64::from(font.pens(Weight::Regular, "Elevation", ref_l10).1);
+        let lh = font.text(Weight::Regular, "Elevation", l10, 0).expect("Elevation in font").height as f64
+            / font.text(Weight::Regular, "Elevation", ref_l10, 0).expect("Elevation in font").height as f64;
+        let dx = f64::from(GameFont::em(l14)) / f64::from(GameFont::em(ref_l14));
+        let dy = crate::aim::digit_ink_height(l14) as f64 / crate::aim::digit_ink_height(ref_l14) as f64;
         let s = self.hud_scale();
-        TextScale { label: ((lx / s) as f32, (ly / s) as f32), digits: ((digits / s) as f32, (digits / s) as f32) }
+        TextScale {
+            label: ((lw / s) as f32, (lh / s) as f32),
+            digits: ((dx / s) as f32, (dy / s) as f32),
+            lines: (l10, l14),
+        }
     }
 
     /// The readout's drop shadow offsets for the reader to try, nearest first, in the reference
@@ -283,6 +288,22 @@ pub struct Placement {
     pub bottom_shift: (i32, i32),
 }
 
+/// The frame as captured with the placement that maps the bottom group's reference geometry onto
+/// it: what readers that compare with the game's own drawing at the screen's size work on.
+#[derive(Clone, Copy)]
+pub struct Screen<'a> {
+    pub view: FrameView<'a>,
+    pub placement: Placement,
+}
+
+impl Screen<'_> {
+    /// A point of the bottom group's reference geometry (at `Placement::bottom_origin`) on the
+    /// frame.
+    pub fn at(&self, p: (f64, f64)) -> (f64, f64) {
+        self.placement.bottom_to_frame(p)
+    }
+}
+
 impl Placement {
     /// The client origin the recognizers are given for the bottom group mapped to the reference
     /// geometry (the maximised reference window's: below its 34 px title bar).
@@ -318,7 +339,7 @@ impl Placement {
         }
         let c = view.container();
         let (left, top, side) = self.map_container(view);
-        let k = side / c.size;
+        let k = side.max(1.0) / c.size;
         Similarity { s: k, tx: left - k * c.x, ty: top - k * c.y }
     }
 
@@ -338,6 +359,12 @@ impl Placement {
     fn bottom_similarity(&self) -> Similarity {
         let b = self.layout.bottom();
         Similarity { tx: b.tx + b.s * f64::from(self.bottom_shift.0), ty: b.ty + b.s * f64::from(self.bottom_shift.1), ..b }
+    }
+
+    /// The loading countdown's bar as the bottom group's recognizers see it (from `bottom_origin`):
+    /// it stays where the configuration puts it when the group sits off its rule.
+    pub fn countdown_box(&self) -> crate::loading::CountdownBox {
+        self.layout.countdown_box().moved((-self.bottom_shift.0, -self.bottom_shift.1))
     }
 
     /// A point the bottom group's recognizers gave (at `bottom_origin`), in frame coordinates.
@@ -380,45 +407,6 @@ impl Placement {
         remap(source, self.origin, &self.bottom_similarity(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), Self::VIRTUAL_ORIGIN)
     }
 
-    /// The client rectangle the seat menu's reader is given: the frame's at the reference, else the
-    /// reference client at `VIRTUAL_ORIGIN` (read from `seats_remap`).
-    pub fn seats_client(&self, client: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
-        if self.is_reference() {
-            return client;
-        }
-        let r = UiLayout::REFERENCE;
-        (Self::VIRTUAL_ORIGIN.0, Self::VIRTUAL_ORIGIN.1, r.width, r.height)
-    }
-
-    /// As `bottom_source`, for the seat menu's region `rect` (at `seats_client`).
-    pub fn seats_source(&self, rect: (i32, i32, i32, i32), size: (u32, u32)) -> (i32, i32, i32, i32) {
-        let (x, y, w, h) = if self.is_reference() {
-            rect
-        } else {
-            let (vx, vy) = Self::VIRTUAL_ORIGIN;
-            source_rect(&self.layout.seats(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), self.origin, 1)
-        };
-        let (x0, y0) = (x.clamp(0, size.0 as i32), y.clamp(0, size.1 as i32));
-        let (x1, y1) = ((x + w).clamp(0, size.0 as i32), (y + h).clamp(0, size.1 as i32));
-        (x0, y0, x1 - x0, y1 - y0)
-    }
-
-    /// As `bottom_remap`, for the seat menu's region.
-    pub fn seats_remap(&self, source: &FrameView, rect: (i32, i32, i32, i32)) -> Remapped {
-        let (vx, vy) = Self::VIRTUAL_ORIGIN;
-        remap(source, self.origin, &self.layout.seats(), (rect.0 - vx, rect.1 - vy, rect.2, rect.3), Self::VIRTUAL_ORIGIN)
-    }
-
-    /// A frame point (a click) where the seat menu's reader sees it.
-    pub fn frame_to_seats(&self, (x, y): (f64, f64)) -> (f64, f64) {
-        if self.is_reference() {
-            return (x, y);
-        }
-        let (vx, vy) = Self::VIRTUAL_ORIGIN;
-        let (rx, ry) = self.layout.seats().to_reference((x - f64::from(self.origin.0), y - f64::from(self.origin.1)));
-        (rx + f64::from(vx), ry + f64::from(vy))
-    }
-
     /// As `bottom_to_frame`, for a map view: a point its recognizers gave (at `bottom_origin`, in
     /// the view mapped to the reference container) in frame coordinates.
     pub fn map_to_frame(&self, view: MapView, (x, y): (f64, f64)) -> (f64, f64) {
@@ -438,6 +426,18 @@ impl Placement {
         }
         let (left, top) = self.map_to_frame(t.view, (t.left, t.top));
         MapTransform { left, top, size: t.size * self.map_similarity(t.view).s, ..t }
+    }
+
+    /// The full map's "Clear all" button (x, y, width, height) where that view's recognizers see it,
+    /// from `bottom_origin`.
+    pub fn clear_all(&self) -> (f64, f64, f64, f64) {
+        let b = self.layout.game().clear_all();
+        let t = self.map_similarity(MapView::Full);
+        // With a container found off its rule, as far off.
+        let (rule, here) = (self.layout.map_container(MapView::Full), self.map_container(MapView::Full));
+        let (dx, dy) = (here.0 + here.2 - rule.0 - rule.2, here.1 - rule.1);
+        let ((x0, y0), (x1, y1)) = (t.to_reference((b.left + dx, b.top + dy)), t.to_reference((b.right + dx, b.bottom + dy)));
+        (x0, y0, x1 - x0, y1 - y0)
     }
 
     /// A length on a map view's mapped picture (px) on the frame.
@@ -632,7 +632,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn map_containers_follow_the_measured_rules() {
+    fn map_containers_lie_where_measured() {
         // The reference: its own containers.
         for view in MapView::ALL {
             let c = view.container();
@@ -683,13 +683,69 @@ mod tests {
         assert_eq!(UiLayout::REFERENCE.readout_shadow(), vec![(2.0, 2.0)]);
     }
 
+    /// The label's drawn size and its engine-font advance width against the reference across
+    /// configurations (within 4.5 % of the older whole-pixel-advance measurements).
     #[test]
-    fn label_sizes_follow_the_measured_rule() {
-        // Measured: (client height, dpi, label font size).
-        for (h, dpi, n) in [(720, 96, 8), (768, 96, 9), (1000, 96, 10), (1240, 96, 11), (1334, 96, 11), (750, 120, 10), (1200, 120, 11), (1240, 120, 12), (1080, 144, 12), (1120, 144, 13), (1334, 144, 13)] {
+    fn the_readout_label_is_drawn_as_measured() {
+        for (h, dpi, px, width) in [(720, 96, 8, 0.585), (768, 96, 9, 0.671), (1000, 96, 10, 0.755), (1240, 96, 11, 0.786), (1334, 96, 11, 0.786), (750, 120, 10, 0.755), (1240, 120, 11, 0.870), (1080, 144, 11, 0.870)] {
             let l = UiLayout { width: 1920, height: h, dpi };
-            assert_eq!((l.label_size() + 0.5).floor() as u32, n, "{h} at {dpi}");
+            let drawn = l.text_line_px(10.0) / LINE_HEIGHT;
+            let wide = f64::from(l.readout_text().label.0) * l.hud_scale();
+            assert!((drawn - f64::from(px)).abs() < 0.6 && (wide - width).abs() < 0.045, "{h} at {dpi}: {drawn:.2} px, {wide:.3} wide");
         }
+    }
+
+    #[test]
+    fn the_countdown_box_is_the_reference_one_there() {
+        // The rule at a configuration with the reference's HUD scale and Windows scaling.
+        let b = UiLayout::REFERENCE.game().countdown();
+        let k = 1.0;
+        let r = crate::loading::COUNTDOWN_BOX;
+        assert_eq!(((b.left + 3.0 * k) as i32, (b.top + 4.0 * k) as i32, (b.right - 3.0 * k) as i32, (b.bottom - 3.0 * k) as i32), r.interior);
+        assert_eq!([((b.left + 2.0) as i32, (b.left - 3.0) as i32), ((b.right - 3.0) as i32, (b.right + 3.0) as i32)], r.edges);
+        let mid = (b.top + b.bottom) / 2.0;
+        assert_eq!(((b.left - 60.0).round() as i32, (mid - 22.5).round() as i32, (b.left - 15.0).round() as i32, (mid + 22.5).round() as i32), r.key);
+        // 100 % 1920 x 1080: 300 px wide on screen, at the scale the bottom group is mapped by.
+        let l = UiLayout { width: 1920, height: 1080, dpi: 96 };
+        let c = l.countdown_box();
+        let wide = f64::from(c.interior.2 - c.interior.0);
+        assert!((wide - 296.0 / l.hud_scale()).abs() <= 1.5, "{wide}");
+    }
+
+    #[test]
+    fn objective_icons_follow_the_map_scale_up_to_1440_rows() {
+        // Measured on recorded frames: 27.95-28.09 px at 100 % wherever S passes 1 (it would be
+        // 30.0-33.5 px with S), 35.0 at 125 % and 42.0 at 150 % on 2560 x 1440.
+        for (dpi, w, h, px) in [(96, 1920, 1080, 28.0), (96, 2560, 1369, 28.0), (96, 2560, 1440, 28.0), (120, 2560, 1440, 35.0), (144, 2560, 1440, 42.0)] {
+            let got = UiLayout { width: w, height: h, dpi }.objective_icon_px();
+            assert!((got - px).abs() <= 0.15, "{w}x{h} at {dpi}: {got:.2} px for {px}");
+        }
+        // Under a map scale of 1 they shrink with it; past 1440 logical rows they grow with the
+        // height (1800 rows: 1.25 against S = 1.33), and in a 4K window at 100 % with S (1.47
+        // against 1.5).
+        let small = UiLayout { width: 1280, height: 720, dpi: 96 };
+        assert!((small.objective_icon_px() - 28.0 * 0.92).abs() < 1e-9);
+        assert!((UiLayout { width: 2880, height: 1800, dpi: 96 }.objective_icon_px() - 35.0).abs() < 1e-9);
+        let k = UiLayout { width: 3840, height: 2160, dpi: 96 };
+        assert!((k.objective_icon_px() - 28.0 * k.game().map_scale()).abs() < 1e-9 && k.game().map_scale() < 1.5);
+        // The reference draws them at its own size, so its scale is 1.
+        assert!((UiLayout::REFERENCE.objective_icon_scale(MapView::Full) - 1.0).abs() < 1e-9);
+        let l = UiLayout { width: 1920, height: 1080, dpi: 96 };
+        for view in [MapView::Mini, MapView::Full, MapView::Scope] {
+            let on_screen = l.objective_icon_scale(view) * l.map_similarity(view).s * UiLayout::REFERENCE.objective_icon_px();
+            assert!((on_screen - 28.0).abs() < 1e-9, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn grid_labels_follow_the_map_scale_between_15_and_19() {
+        // The reference's map scale is under 1: the smallest size.
+        assert_eq!(UiLayout::REFERENCE.grid_label_px(), 15.0 * 1.5);
+        // 100 % 2560 x 1369: S = 1.169, 17.5 px.
+        let l = UiLayout { width: 2560, height: 1369, dpi: 96 };
+        assert!((l.grid_label_px() - 15.0 * l.game().map_scale()).abs() < 1e-9 && l.grid_label_px() > 17.0);
+        // A 4K window at 100 %: S = 1.47 would make 22 px, held to 19.
+        assert_eq!(UiLayout { width: 3840, height: 2160, dpi: 96 }.grid_label_px(), 19.0);
     }
 
     #[test]
@@ -728,6 +784,17 @@ mod tests {
         let r = Placement::new((0, 34), UiLayout::REFERENCE);
         assert_eq!(r.bottom_origin(), (0, 34));
         assert_eq!(r.bottom_source((10, 20, 30, 40), (2560, 1368)), (10, 20, 30, 40));
+    }
+
+    #[test]
+    fn clear_all_is_given_in_the_mapped_full_map() {
+        // At the reference as drawn; elsewhere in the same corner of the mapped container, as much
+        // larger as the icons are there.
+        let at = |layout| Placement::new((0, 34), layout).clear_all();
+        assert_eq!(at(UiLayout::REFERENCE), (1631.0, 237.0, 78.0, 35.0));
+        let layout = UiLayout { width: 1920, height: 1080, dpi: 96 };
+        let ((x, y, w, h), k) = (at(layout), layout.map_icon_scale(MapView::Full));
+        assert!((1721.0 - x - w - 12.0 * k).abs() < 1.5 && (y - 226.0 - 11.5 * k).abs() < 1.5 && (h - 35.0 * k).abs() < 1.5, "{:?} at {k}", (x, y, w, h));
     }
 
     #[test]

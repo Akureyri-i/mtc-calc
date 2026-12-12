@@ -32,8 +32,8 @@ fn main() {
         let _ = read_loader_bar(&view, origin);
         lap("loader_bar", t);
         let label_x = match &result {
-            AimResult::Read(r) => Some(r.label_x),
-            AimResult::Unreadable { label_x, .. } => Some(*label_x),
+            AimResult::Read(r) => Some(r.anchor_x),
+            AimResult::Unreadable { anchor_x, .. } => Some(*anchor_x),
             AimResult::Absent => None,
         };
         let t = Instant::now();

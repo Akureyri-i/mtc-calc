@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use mtc_dataset::image::RgbImage;
 use mtc_dataset::labels::FrameLabel;
-use mtc_dataset::{Session, datasets_dir, labels};
+use mtc_dataset::{Session, raw_dir, labels};
 use mtc_vision::FrameView;
 use mtc_vision::map::markers::MarkerReader;
 use mtc_vision::map::zoom::V1Registrar;
@@ -19,7 +19,7 @@ fn main() {
     let reader = MarkerReader::new();
     let mut offsets: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
     for id in SESSIONS {
-        let session = Session::open(datasets_dir().join("raw").join(id)).expect("session");
+        let session = Session::open(raw_dir().join(id)).expect("session");
         let labels: HashMap<String, FrameLabel> = labels(id).expect("labels").into_iter().map(|l| (l.file.clone(), l)).collect();
         let mut frames: Vec<_> = session.frames.iter().collect();
         frames.sort_by_key(|m| m.t_ms);
@@ -80,7 +80,7 @@ fn main() {
     // Squad labels (a labelled recording with A, B and C series): the first digit by letter, each
     // frame read with the fixed V1 transform (frame positions need no registration).
     let squad = "20261120-000720";
-    if let Ok(session) = Session::open(datasets_dir().join("raw").join(squad)) {
+    if let Ok(session) = Session::open(raw_dir().join(squad)) {
         for label in labels(squad).expect("labels") {
             if label.markers.is_none() {
                 continue;

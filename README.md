@@ -42,12 +42,12 @@ MTC Calculator is an artillery calculator for [Multicrew Tank Combat](https://ww
 <table>
   <tr>
     <td width="40%" valign="top">
-      <img src="assets/readme/plan-panel.webp" alt="The plan panel: the low arc blocked by a house, the high arc chosen automatically">
+      <img src="assets/readme/plan-panel.webp" alt="The plan panel: loaded High charge blocked by a ridge at 186 m with 8× terrain lens, automatically recommending Low charge to clear it">
     </td>
     <td width="60%" valign="top">
       <h3>Plan panel</h3>
-      <p>When the full map is open, the plan panel docks next to it and lists the distance, recommended charge and flight time of every marker and objective. Select a target to see its height difference, azimuth, marker precision, both arcs and a terrain profile along the line of fire, with trees, houses and other objects drawn as icons.</p>
-      <p>When the terrain or a house blocks the low arc, the panel switches to the high arc or another charge; trees are only marked as MAY HIT, and when you see it, use a lower charge or the high arc. AUTO | MANUAL above the arcs switches the choice: click the other arc to keep it for that target, click AUTO to go back.</p>
+      <p>When the full map is open, the plan panel docks next to it and lists the distance, recommended charge and flight time of every marker and objective. Select a target to see its height difference, azimuth, marker precision, both arcs and a 1:1 terrain profile along the line of fire with an enlarged lens and map-specific scenery (trees, buildings, bunkers, hedges and water; toggle with <i>Profile scenery</i>).</p>
+      <p>When the terrain or an unbreakable obstacle blocks the low arc, the panel switches to the high arc or another charge within the gun's elevation limits; destructible trees and fences are marked as MAY HIT, and time-fuze shells warn when the path exceeds the fuze limit. AUTO | MANUAL above the arcs switches the choice: click the other arc to keep it for that target, click AUTO to go back.</p>
       <br>
       <h3>Gunner panel and aim strip</h3>
       <img src="assets/readme/gunner-hud.webp" alt="Gunner panel and aim strip next to the game's angle readout">
@@ -84,19 +84,20 @@ MTC Calculator is an artillery calculator for [Multicrew Tank Combat](https://ww
 
 - Recognises the current map and your gun position; open the full map once and it is set.
 - Shows the predicted landing point on the map and detects where each shell actually lands; with rocket launchers it reads the count under the ammo slot and records each rocket.
-- Cluster shells show how wide their bomblets land: a line on each side of the line of fire on the full map and in the view from above, and WIDTH on the plan panel. Their landing is the centre of all the bomblets' Xs.
-- The M270's shell and the charge changed with R are recognised; guns with a single shell type have it set as soon as the gun is recognised.
+- Cluster shells show the 90% and 50% bomblet footprints on the full map and in the flight card's view from above, and 90% AREA on the plan panel. The calculator automatically prefers an arc and charge where the bomblets disperse, or shows NO DISPERSE when none does. Their landing is the centre of all the bomblets' Xs.
+- Markers A–K snap to the game's 5 m grid when zoomed in, right-click deletion and Clear all take effect immediately, and marker labels are read across display scales with an embedded font.
+- The M270's shell and the charge changed with R are recognised; guns with a single shell type have it set as soon as the gun is recognised; VT and PF shells are told apart from the card and ammo bar icons.
 - If the shell, charge or gun is recognised wrongly or not at all, click the SHELL or CHARGE row on the panel and choose it yourself. The choice stays with that ammo slot; choose Auto to go back to what is recognised.
 - In a squad with several members placing markers, the top of the plan panel shows the number of markers per letter; click a letter to follow those markers, or click any member's marker on the full map to select it.
 - Works on a private server's debug map: turn on *Private server debug map* in the settings.
 - Adapts to the window size and Windows display scaling; tested from 100% to 225% (see the FAQ).
 - English and Chinese interface, switched at the top right of the settings window; by default it follows the Windows display language.
-- Comes with the ammunition data and updates it daily; each map's picture and height data are downloaded the first time the map is used.
+- Comes with the ammunition data and updates it daily; map data (terrain, obstacles and map pictures) is downloaded in resumable blocks the first time each map is used.
 - Resource use: about 0.15 to 0.3 of one CPU core and 100 to 200 MB of memory in the matches measured.
 
 ## Getting started
 
-1. Download `MTC-Calculator.exe` (about 10 MB) from [Releases](https://github.com/Akureyri-i/mtc-calc/releases/latest) and put it anywhere; there is nothing to install.
+1. Download `MTC-Calculator.exe` (about 14 MB) from [Releases](https://github.com/Akureyri-i/mtc-calc/releases/latest) and put it anywhere; there is nothing to install.
 2. Start Roblox, join [Multicrew Tank Combat](https://www.roblox.com/games/95721658376580/Multicrew-Tank-Combat), then run the program.
 3. Take a gun's gunner seat, press M to open the full map once (to recognise the map and your position) and load a shell (to recognise the shell and charge). When the gunner panel and aim strip appear, the calculator is running.
 4. Right-click on the full map to place a marker; its firing solution appears in the plan panel and the gunner panel.
@@ -131,7 +132,7 @@ The calculator does what a screen recorder does: it reads frames of the Roblox w
 <details>
 <summary><b>Which guns are supported?</b></summary>
 <br>
-Every weapon the game's data marks as artillery: self-propelled and towed guns, mortars and rocket launchers. The muzzle position was measured in game for the M109, M109A6, 2S33, D-30, Centurion AVRE and 60 mm mortar; the others use the closest measured gun. The Sturmtiger's 380 mm rocket is marked as artillery in the data but has not been tested. Tank shells (such as the 125 mm gun's 3OF26) are not supported, as the game shows no elevation readout for them.
+Every weapon the game's data marks as artillery: self-propelled and towed guns, mortars and rocket launchers. Muzzle positions are calibrated with elevation and crew seat offset across the artillery roster (including M109, M109A6, 2S19, 2S33, 2S7, 2A64M, D-30, Centurion AVRE, M270, TOS-1A, Rocketetet and 60 mm mortar). The Sturmtiger's 380 mm rocket is marked as artillery in the data but has not been tested. Tank shells (such as the 125 mm gun's 3OF26) are not supported, as the game shows no elevation readout for them.
 </details>
 
 <details>
@@ -171,12 +172,11 @@ Open the settings (the gear on the panel), click <i>Create report</i> in the Pro
 
 ## Known issues
 
-- On Fulvia Gap the heightmap has no trees, and on Snowy Fields, Muddy Fields and Sokolovka the trees in it are too low: trees in a shot's path are not flagged on these maps.
 - Some shells land 100–250 m from the predicted point although they were fired at the solution. The cause is not known yet; a problem report and a screen recording of the landing help.
-- Trees are only marked as MAY HIT; flat shots with a low charge can hit them.
-- Now and then a house that a shot clears is taken as blocking it, and the predicted landing is short of where the shell comes down.
+- Destructible trees and fences are only marked as MAY HIT; flat shots can hit them if they have not been cleared in the match.
+- On very flat high-charge cluster shots, a group of bomblets can still land outside the predicted 90% footprint.
 - Target marks jitter a little while you drag the full map.
-- On Zone 11 the full map is matched less reliably, and targets can flicker.
+- On Zone 11 the zoomed full map is matched less reliably, and targets can flicker.
 - Near the edge of a charge's range the recommended charge can switch back and forth.
 - At 1920×1080 it uses about twice the CPU it does at 2560×1440 (around 0.3 of one core).
 - Standing on your own empty vehicle's map icon after getting out, the gun position may not update.
@@ -217,6 +217,7 @@ To check that the file was built from this source alone, build the tagged commit
 - [artillery-calculator](https://github.com/grand-hawk/artillery-calculator) by grand-hawk (MIT): the ballistics model and map configuration this project started from. Its map service provides the map pictures and height data.
 - The [MTC wiki](https://multicrew.wiki) data service: weapon and ammunition data.
 - [Montserrat](https://github.com/JulietaUla/Montserrat) (SIL Open Font License): the game's interface font, used to read the game's text and to draw the calculator's interface.
+- [Titillium Web](https://github.com/accademia/Titillium) (SIL Open Font License): the game's map-marker font, used to read marker labels across display scales.
 
 Multicrew Tank Combat and Roblox belong to their respective owners. This is a fan-made tool and is not affiliated with Roblox Corporation or the game's developers.
 

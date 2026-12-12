@@ -8,6 +8,9 @@
 pub mod aim;
 pub mod bar;
 pub mod count;
+pub mod game_font;
+pub mod game_ui;
+pub mod gun_ring;
 pub mod kept;
 pub mod layout;
 pub mod loading;

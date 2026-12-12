@@ -153,6 +153,9 @@ pub struct MapMatch {
 impl MapMatch {
     /// The best-scoring map of a thumbnail score set and its lead.
     pub fn best(scores: &[f32]) -> Self {
+        if scores.is_empty() {
+            return Self { index: 0, score: 0.0, margin: 0.0, by_layout: false };
+        }
         let mut order: Vec<usize> = (0..scores.len()).collect();
         order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         let index = order[0];
@@ -192,8 +195,8 @@ pub struct MapIdentifier {
     thumbs: Vec<Option<Thumbnail>>,
     layouts: Vec<Vec<Objective>>,
     objectives: ObjectiveReader,
-    /// Objective icons against their 150 % size per view (V1, V2, V3; `ObjectiveReader::read_at`,
-    /// `UiLayout::map_icon_scale`): the containers follow their own rules, the icons the HUD.
+    /// Objective icons against their reference size per view (V1, V2, V3; `ObjectiveReader::read_at`,
+    /// `objectives::objective_icon_scale`): the containers and the icons follow their own rules.
     icon_scales: [f64; 3],
     /// The views come from another display configuration (`ObjectiveReader::read_elsewhere`).
     elsewhere: bool,
@@ -221,14 +224,14 @@ impl MapIdentifier {
         self.thumbs.push(thumbnail);
     }
 
-    /// The configuration's V1/V2 icon scale (1 at 150 % on 2560 x 1334); the minimap's keeps its
-    /// size.
+    /// The configuration's V1/V2 objective icon scale (1 at 150 % on 2560 x 1334); the minimap's
+    /// keeps its size.
     pub fn set_icon_scale(&mut self, icon_scale: f64) {
         self.icon_scales = [icon_scale, icon_scale, 1.0];
     }
 
-    /// The configuration's icon scale on each view, in `MapView::ALL` order (V1, V2, V3), and
-    /// whether it is another configuration than the reference (its letters read as such).
+    /// The configuration's objective icon scale on each view, in `MapView::ALL` order (V1, V2, V3),
+    /// and whether it is another configuration than the reference (its letters read as such).
     pub fn set_icon_scales(&mut self, icon_scales: [f64; 3], elsewhere: bool) {
         self.icon_scales = icon_scales;
         self.elsewhere = elsewhere;
@@ -383,6 +386,12 @@ impl MapVote {
 
     /// Adds one frame's scores and returns the decided map, if any.
     pub fn push(&mut self, scores: Vec<f32>) -> Option<MapMatch> {
+        if scores.is_empty() {
+            return None;
+        }
+        if self.recent.front().is_some_and(|first| first.len() != scores.len()) {
+            self.recent.clear();
+        }
         let single = MapMatch::best(&scores);
         if self.recent.len() == VOTE_WINDOW {
             self.recent.pop_front();
@@ -449,5 +458,18 @@ mod tests {
         assert_eq!(Thumbnail::from_bytes(&bytes, 42), Some(t));
         assert_eq!(Thumbnail::from_bytes(&bytes, 43), None, "another reference");
         assert_eq!(Thumbnail::from_bytes(&bytes[..bytes.len() - 1], 42), None, "cut short");
+    }
+
+    #[test]
+    fn map_vote_resets_when_score_vector_length_changes() {
+        let mut vote = MapVote::default();
+        assert!(vote.push(vec![]).is_none());
+        // Margin 0.07 is below SINGLE_MIN_MARGIN (0.10) but above VOTE_MIN_MARGIN (0.06).
+        assert!(vote.push(vec![0.12, 0.05]).is_none());
+        // Library rebuilt with a 3rd map: pushing a longer vector resets cleanly instead of panicking.
+        assert!(vote.push(vec![0.05, 0.12, 0.04]).is_none());
+        assert!(vote.push(vec![0.05, 0.12, 0.04]).is_none());
+        let decided = vote.push(vec![0.05, 0.12, 0.04]).expect("decided on new length");
+        assert_eq!(decided.index, 1);
     }
 }

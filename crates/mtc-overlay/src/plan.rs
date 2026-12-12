@@ -25,6 +25,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use crate::map_marks::CHARGE_COLORS;
 use crate::panel::{PanelAction, PanelLoad, inside, palette, rect};
 use crate::lang::{t, tf};
+use crate::scenery;
 use crate::render::{CapMetrics, Graphics, Surface, rgba};
 use crate::window;
 
@@ -79,8 +80,8 @@ const OBSTACLE_SHOWN_M: f32 = 2.0;
 const OBSTACLE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.56, g: 0.58, b: 0.56, a: 1.0 };
 /// Water on the profile (`draw_water`): the hollow's fill and the surface's line; the drawn depth,
 /// a share of the stretch's width within these px.
-const WATER_FILL: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.25, g: 0.52, b: 0.82, a: 0.62 };
-const WATER_LINE: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.55, g: 0.78, b: 0.98, a: 1.0 };
+pub(crate) const WATER_FILL: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.25, g: 0.52, b: 0.82, a: 0.62 };
+pub(crate) const WATER_LINE: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.55, g: 0.78, b: 0.98, a: 1.0 };
 const WATER_DEPTH_SHARE: f32 = 0.3;
 const WATER_DEPTH_PX: (f32, f32) = (3.0, 9.0);
 /// The flight cards' small tree icons: crown radius and height (px). Trees a muted green.
@@ -136,6 +137,10 @@ pub struct PlanArc {
     pub blocked_m: Option<f32>,
     /// Where something narrower (a tree, a small house) may stop it first: a hint only.
     pub hint_m: Option<f32>,
+    /// Time-fuze path exceeds the maximum travel distance and airbursts short of the target.
+    pub airburst_short: bool,
+    /// A cluster shell on this arc hits before it can disperse.
+    pub no_disperse: bool,
 }
 
 /// One charge of the current shell for the selected target.
@@ -225,6 +230,9 @@ pub struct PlanTerrain {
     /// Where the arc to fire with skims the ground (`TerrainNote::Skims`).
     pub skims: Option<(f32, f32)>,
     pub note: TerrainNote,
+    /// On a map of our own data: what stands on the line, drawn in place of `ground`, `obstacles`
+    /// and the arcs' `stopped`.
+    pub scene: Option<crate::inspector::PlanScene>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,9 +243,11 @@ pub struct PlanDetail {
     pub precision: Option<(f32, bool)>,
     /// Damage reach and kill radius (m) of the current shell.
     pub blast_m: Option<(f32, f32)>,
-    /// A cluster shell's: the width its bomblets cover across the line of fire (m), shown instead
-    /// of one bomblet's blast.
-    pub width_m: Option<f32>,
+    /// A cluster shell's: the size of the outline where nine tenths of its bomblets come down (m
+    /// along the line of fire, m across it), shown instead of one bomblet's blast.
+    pub zone_m: Option<(f32, f32)>,
+    /// The planned cluster arc hits before it can disperse (no footprint is drawn).
+    pub no_disperse: bool,
     pub low: Option<PlanArc>,
     pub high: Option<PlanArc>,
     pub high_chosen: bool,
@@ -322,9 +332,9 @@ pub struct PlanState {
 }
 
 /// A text format with its vertical metrics.
-struct Font {
-    format: IDWriteTextFormat,
-    metrics: CapMetrics,
+pub(crate) struct Font {
+    pub(crate) format: IDWriteTextFormat,
+    pub(crate) metrics: CapMetrics,
 }
 
 struct Fonts {
@@ -355,7 +365,7 @@ pub struct PlanWindow {
     shown: Option<PlanState>,
     /// The language it was drawn in (a change redraws it).
     drawn_in: crate::lang::Language,
-    placed: Option<(i32, i32, i32)>,
+    placed: Option<(i32, i32, i32, i32)>,
     hover: Option<(i32, i32)>,
     hits: Vec<(D2D_RECT_F, PanelAction)>,
     /// The row the pointer was last reported over.
@@ -363,10 +373,13 @@ pub struct PlanWindow {
     press: Option<(i32, i32)>,
     /// The largest scale the window's surface holds the card at (made bigger when a card needs it).
     capacity: f32,
+    /// The line-of-fire section's own fonts, and the trees' drawings on this surface's device.
+    inspector: crate::inspector::Fonts,
+    trees: crate::scenery::Cache,
 }
 
 /// Colour of a charge index.
-fn charge_color(index: u8) -> D2D1_COLOR_F {
+pub(crate) fn charge_color(index: u8) -> D2D1_COLOR_F {
     let (r, g, b) = CHARGE_COLORS[usize::from(index.min(2))];
     rgba(r, g, b, 1.0)
 }
@@ -418,7 +431,8 @@ impl PlanWindow {
             tag_right: font(12.0, bold, r)?,
             button: font(14.0, bold, c)?,
         };
-        Ok(Self { hwnd, surface, fonts, shown: None, drawn_in: crate::lang::Language::English, placed: None, hover: None, hits: Vec::new(), hover_row: None, press: None, capacity: 1.0 })
+        let inspector = crate::inspector::Fonts::new(&|size, weight| font(size, weight, l))?;
+        Ok(Self { hwnd, surface, fonts, shown: None, drawn_in: crate::lang::Language::English, placed: None, hover: None, hits: Vec::new(), hover_row: None, press: None, capacity: 1.0, inspector, trees: Default::default() })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -428,6 +442,7 @@ impl PlanWindow {
     /// The surface made again after a device loss (`Graphics::recover`), the shown card redrawn.
     pub fn rebuild(&mut self) -> windows::core::Result<()> {
         self.surface.rebuild()?;
+        self.trees.clear();
         match self.shown.take() {
             Some(shown) => self.show(Some(&shown)),
             None => Ok(()),
@@ -456,9 +471,9 @@ impl PlanWindow {
             self.capacity = state.scale;
         }
         let (width, height) = scaled(self.draw(state)?, state.scale);
-        let at = (state.at.0, state.at.1, height);
+        let at = (state.at.0, state.at.1, width, height);
         if self.placed != Some(at) {
-            window::place_sized(self.hwnd, at.0, at.1, width, height);
+            window::place_sized(self.hwnd, at.0, at.1, at.2, at.3);
             self.placed = Some(at);
         }
         self.shown = Some(state.clone());
@@ -469,6 +484,11 @@ impl PlanWindow {
     /// The button went down at `at` (window px).
     pub fn press(&mut self, at: (i32, i32)) {
         self.press = Some(self.unscaled(at));
+    }
+
+    /// Capture was lost or cancelled: drop any pending click.
+    pub fn cancel(&mut self) {
+        self.press = None;
     }
 
     /// A window point in the card's scale-1 layout.
@@ -510,18 +530,47 @@ impl PlanWindow {
         self.hover.is_some_and(|p| inside(r, p))
     }
 
-    /// The terrain profile shows: open, with a target's terrain to show.
+    /// The terrain profile shows: open, with a target's terrain to show, and not while the shell
+    /// dropdown is open (so the bottom gun row stays within `LIMIT_HEIGHT`).
     fn profile_shown(state: &PlanState) -> bool {
-        state.terrain_open && state.detail.as_ref().is_some_and(|d| d.terrain.is_some())
+        state.terrain_open && !state.menu.as_ref().is_some_and(|m| m.open) && state.detail.as_ref().is_some_and(|d| d.terrain.is_some())
     }
 
-    /// The target rows listed: all, or folded only the selected one.
+    /// The target rows listed: all that fit within `LIMIT_HEIGHT`, or folded only the selected one.
+    /// When too many rows would push the lower controls past `LIMIT_HEIGHT`, keeps the selected row
+    /// visible within the cap.
     fn rows_shown(state: &PlanState) -> Vec<&PlanRow> {
-        state.rows.iter().filter(|r| state.targets_open || state.selected.as_deref() == Some(r.label.as_str())).collect()
+        let mut rows: Vec<&PlanRow> = state
+            .rows
+            .iter()
+            .filter(|r| state.targets_open || state.selected.as_deref() == Some(r.label.as_str()))
+            .collect();
+        let room = (LIMIT_HEIGHT as f32 - Self::fixed_height(state)).max(0.0);
+        let cap = (room / ROW_TIGHT).floor() as usize;
+        if rows.len() <= cap {
+            return rows;
+        }
+        if cap == 0 {
+            return Vec::new();
+        }
+        if let Some(sel) = state.selected.as_deref().and_then(|label| rows.iter().position(|r| r.label == label))
+            && sel >= cap
+        {
+            let start = sel + 1 - cap;
+            rows = rows[start..start + cap].to_vec();
+        } else {
+            rows.truncate(cap);
+        }
+        rows
     }
 
     fn fixed_height(state: &PlanState) -> f32 {
-        Self::height_without_profile(state) + if Self::profile_shown(state) { PROFILE_H } else { 0.0 }
+        Self::height_without_profile(state) + if Self::profile_shown(state) { Self::profile_height(state) } else { 0.0 }
+    }
+
+    fn profile_height(state: &PlanState) -> f32 {
+        let scene = state.detail.as_ref().and_then(|d| d.terrain.as_ref()?.scene.as_ref());
+        scene.map_or(PROFILE_H, crate::inspector::height)
     }
 
     fn height_without_profile(state: &PlanState) -> f32 {
@@ -533,7 +582,7 @@ impl PlanWindow {
             h += NOTICE_H;
         }
         if let Some(d) = &state.detail {
-            h += DETAIL_H + ARC_H + CHARGE_H + if d.arc_switch { SWITCH_H } else { 0.0 };
+            h += DETAIL_H + ARC_H + Self::airburst_note_height(d) + CHARGE_H + if d.arc_switch { SWITCH_H } else { 0.0 };
             if d.terrain.is_some() {
                 h += TERRAIN_H;
             }
@@ -644,45 +693,46 @@ impl PlanWindow {
         // What starts past the target blocks nothing and may stand above the frame.
         let tallest = t.obstacles.iter().filter(|o| o.from_m < t.distance_m).map(|o| o.top_m).fold(f32::MIN, f32::max);
         let scale = HeightScale::new(gmin, gmax, apex.max(tallest), t.distance_m, pbottom - ptop);
-        let sy = |h: f32| pbottom - scale.px(h);
-        s.push_clip(rect(left - 6.0, ptop - 6.0, right + 6.0, pbottom));
-        // The ground, filled down to the frame.
-        let mut outline: Vec<(f32, f32)> = vec![(sx(0.0), pbottom)];
-        outline.extend(t.ground.iter().map(|&(x, h)| (sx(x), sy(h))));
-        outline.push((sx(end), pbottom));
-        s.polygon(&outline, Some(rgba(206, 210, 203, 0.14)), None)?;
-        let ridge: Vec<(f32, f32)> = t.ground.iter().map(|&(x, h)| (sx(x), sy(h))).collect();
-        if ridge.len() >= 2 {
-            s.polyline(&ridge, rgba(235, 238, 228, 0.62), 1.5)?;
-        }
-        draw_water(s, &t.ground, &t.obstacles, &sx, &sy, pbottom)?;
         let hit = self.obstacle_hits(t, (left, right, end));
-        self.obstacles(t, (left, right, end, ptop - 4.0), &sy, &hit, false)?;
-        // Stopped arcs under the one to fire with. Lines by charge, as the map's range rings (the
-        // two must not use solid and dashed the other way round): the loaded
-        // charge solid and the charge the plan fires with long dashes, both thick; others thin short
-        // dashes. An arc other than the one fired with is always one the ground stops (it ends at
-        // the cross), so nothing else marks which is in use.
-        let focus = t.arcs.iter().find(|a| a.used).and_then(|a| a.charge);
-        let mut order: Vec<&ProfileArc> = t.arcs.iter().collect();
-        order.sort_by_key(|a| a.used);
-        for a in order {
-            let points: Vec<(f32, f32)> = a.points.iter().map(|&(x, h)| (sx(x), sy(h))).collect();
-            if points.len() < 2 {
-                continue;
+        let sy = |h: f32| pbottom - scale.px(h);
+        s.clipped(rect(left - 6.0, ptop - 6.0, right + 6.0, pbottom), || {
+            // The ground, filled down to the frame.
+            let mut outline: Vec<(f32, f32)> = vec![(sx(0.0), pbottom)];
+            outline.extend(t.ground.iter().map(|&(x, h)| (sx(x), sy(h))));
+            outline.push((sx(end), pbottom));
+            s.polygon(&outline, Some(rgba(206, 210, 203, 0.14)), None)?;
+            let ridge: Vec<(f32, f32)> = t.ground.iter().map(|&(x, h)| (sx(x), sy(h))).collect();
+            if ridge.len() >= 2 {
+                s.polyline(&ridge, rgba(235, 238, 228, 0.62), 1.5)?;
             }
-            let color = a.charge.map_or(p.white, charge_color);
-            let solid = a.charge.is_none() || loaded.is_none() || a.charge == loaded;
-            if solid {
-                s.polyline(&points, color, 2.5)?;
-            } else if a.charge == focus {
-                s.dashed_polyline(&points, color, 2.5, (10.0, 7.0))?;
-            } else {
-                s.dashed_polyline(&points, color, 1.5, (5.0, 5.0))?;
+            draw_water(s, &t.ground, &t.obstacles, &sx, &sy, pbottom)?;
+            self.obstacles(t, (left, right, end, ptop - 4.0), &sy, &hit, false)?;
+            // Stopped arcs under the one to fire with. Lines by charge, as the map's range rings (the
+            // two must not use solid and dashed the other way round): the loaded
+            // charge solid and the charge the plan fires with long dashes, both thick; others thin short
+            // dashes. An arc other than the one fired with is always one the ground stops (it ends at
+            // the cross), so nothing else marks which is in use.
+            let focus = t.arcs.iter().find(|a| a.used).and_then(|a| a.charge);
+            let mut order: Vec<&ProfileArc> = t.arcs.iter().collect();
+            order.sort_by_key(|a| a.used);
+            for a in order {
+                let points: Vec<(f32, f32)> = a.points.iter().map(|&(x, h)| (sx(x), sy(h))).collect();
+                if points.len() < 2 {
+                    continue;
+                }
+                let color = a.charge.map_or(p.white, charge_color);
+                let solid = a.charge.is_none() || loaded.is_none() || a.charge == loaded;
+                if solid {
+                    s.polyline(&points, color, 2.5)?;
+                } else if a.charge == focus {
+                    s.dashed_polyline(&points, color, 2.5, (10.0, 7.0))?;
+                } else {
+                    s.dashed_polyline(&points, color, 1.5, (5.0, 5.0))?;
+                }
             }
-        }
-        self.obstacles(t, (left, right, end, ptop - 4.0), &sy, &hit, true)?;
-        s.pop_clip();
+            self.obstacles(t, (left, right, end, ptop - 4.0), &sy, &hit, true)?;
+            Ok(())
+        })?;
         // The gun and the target.
         s.circle(sx(0.0), sy(0.0), 3.5, p.white);
         let (tx, ty) = (sx(t.distance_m), sy(t.target_m));
@@ -757,7 +807,7 @@ impl PlanWindow {
         let mut hits = Vec::new();
         let s = &self.surface;
         s.set_scale(state.scale);
-        s.begin();
+        s.started(|| {
         s.fill_rect(rect(0.0, 0.0, w, h), rgba(14, 17, 19, 0.80));
         let sep = |y: f32| s.fill_rect(rect(0.0, y, w, y + 1.0), rgba(235, 238, 228, 0.18));
         let edge = rgba(235, 238, 228, 0.43);
@@ -782,6 +832,9 @@ impl PlanWindow {
                 let (lw, cw) = (self.width(&letter, &f.arc)?, self.width(&count, &f.small)?);
                 let you = if l.own { 8.0 + self.width(t("plan.you"), &f.tag)? } else { 0.0 };
                 let chip = rect(x, cy - 13.0, x + 12.0 + lw + 8.0 + cw + you + 12.0, cy + 13.0);
+                if chip.right > w - PAD {
+                    break;
+                }
                 let following = l.letter == squad.following;
                 let hovered = self.hovered(&chip);
                 if following {
@@ -893,9 +946,18 @@ impl PlanWindow {
                 self.txt(t("plan.precision"), &f.caption, columns[2], w, cy - 9.0, p.grey);
                 self.txt(&format!("±{m:.1} m"), &f.value16, columns[2], w, cy + 10.0, if coarse { p.amber } else { p.white });
             }
-            if let Some(width) = d.width_m {
-                self.txt(t("plan.width"), &f.caption_right, 0.0, w - PAD, cy - 9.0, p.grey);
-                self.txt(&format!("{width:.0} m"), &f.value16_right, 0.0, w - PAD, cy + 10.0, p.white);
+            if d.no_disperse {
+                let text = t("plan.no_disperse");
+                let font = if d.precision.is_some() && self.width(text, &f.value16_right)? > w - PAD - 344.0 {
+                    &f.small_right
+                } else {
+                    &f.value16_right
+                };
+                self.txt(t("plan.zone"), &f.caption_right, 0.0, w - PAD, cy - 9.0, p.grey);
+                self.txt(text, font, 0.0, w - PAD, cy + 10.0, p.amber);
+            } else if let Some((length, width)) = d.zone_m {
+                self.txt(t("plan.zone"), &f.caption_right, 0.0, w - PAD, cy - 9.0, p.grey);
+                self.txt(&format!("{length:.0} × {width:.0} m"), &f.value16_right, 0.0, w - PAD, cy + 10.0, p.white);
             } else if let Some((reach, kill)) = d.blast_m {
                 // Kill radius, then reach: named as the flight card's view from above names them.
                 self.txt(t("plan.blast"), &f.caption_right, 0.0, w - PAD, cy - 9.0, p.grey);
@@ -966,15 +1028,29 @@ impl PlanWindow {
                 self.txt(name, &f.arc, x0 + 58.0, x0 + half, by0 + 20.0, sc);
                 // The terrain stops it before it was chosen automatically; something narrower
                 // may (a hint).
-                let tag = match (arc.and_then(|a| a.blocked_m), arc.and_then(|a| a.hint_m), chosen && d.auto) {
-                    (Some(_), _, _) => Some((t("plan.blocked"), if chosen { p.ink_alert } else { p.amber })),
-                    (None, Some(_), _) => Some((t("plan.may_hit"), if chosen { p.ink } else { p.amber })),
-                    (None, None, true) if !d.arc_switch => Some((t("plan.auto"), sc)),
-                    (None, None, _) => None,
-                };
-                if let Some((tag, color)) = tag {
+                // On a map of our own data what surely stops it is red and what may yellow-green,
+                // each on a dark chip over the chosen cell's amber.
+                let scene = d.terrain.as_ref().is_some_and(|t| t.scene.is_some());
+                let red = scenery::colour(scenery::BLOCK, 1.0);
+                let may = scenery::colour(scenery::MAY, 1.0);
+                let tag = match (arc.and_then(|a| a.blocked_m), arc.is_some_and(|a| a.no_disperse), arc.and_then(|a| a.hint_m), chosen && d.auto) {
+                    (Some(_), _, _, _) if scene => Some((t("plan.blocked"), red, chosen)),
+                    (Some(_), _, _, _) => Some((t("plan.blocked"), if chosen { p.ink_alert } else { p.amber }, false)),
+                    (None, true, _, _) => Some((t("plan.no_disperse_tag"), p.amber, chosen)),
+                    (None, false, Some(_), _) if scene => Some((t("plan.may_hit"), may, chosen)),
+                    (None, false, Some(_), _) => Some((t("plan.may_hit"), if chosen { p.ink } else { p.amber }, false)),
+                    (None, false, None, true) if !d.arc_switch => Some((t("plan.auto"), sc, false)),
+                    (None, false, None, _) => None,
+                }
+                .or_else(|| Self::airburst_tag(arc, chosen, &p).map(|(tag, c)| (tag, c, false)));
+                if let Some((tag, color, chip)) = tag {
                     let nw = self.width(name, &f.arc)?;
-                    self.txt(tag, &f.tag, x0 + 58.0 + nw + 8.0, x0 + half, by0 + 20.0, color);
+                    let left = x0 + 58.0 + nw + 8.0;
+                    if chip {
+                        let tw = self.width(tag, &f.tag)?;
+                        s.rounded(rect(left - 4.0, by0 + 11.0, left + tw + 4.0, by0 + 29.0), 3.0, Some(rgba(14, 17, 19, 1.0)), None);
+                    }
+                    self.txt(tag, &f.tag, left, x0 + half, by0 + 20.0, color);
                 }
                 match arc {
                     Some(a) => {
@@ -994,6 +1070,7 @@ impl PlanWindow {
                 }
             }
             y += ARC_H;
+            y += self.draw_airburst_note(d, y, w);
             sep(y);
 
             // The terrain along the line: what it does to the arcs, and the profile.
@@ -1005,7 +1082,10 @@ impl PlanWindow {
                 }
                 let cy = y + TERRAIN_H / 2.0;
                 self.txt(crate::lang::t("plan.terrain"), &f.title, PAD, w, cy, p.grey);
-                self.terrain_note(&t.note, VALUE_X, w - PAD - 36.0, cy)?;
+                match &t.scene {
+                    Some(scene) => crate::inspector::title(s, &self.inspector, t, scene, (VALUE_X, w - PAD - 36.0, cy))?,
+                    None => self.terrain_note(&t.note, VALUE_X, w - PAD - 36.0, cy)?,
+                }
                 let b = rect(w - PAD - 26.0, cy - 13.0, w - PAD, cy + 13.0);
                 s.stroke_rect(b, if hovered { p.white } else { edge }, 1.0);
                 let open = Self::profile_shown(state);
@@ -1014,8 +1094,12 @@ impl PlanWindow {
                 hits.push((row, PanelAction::Terrain(!open)));
                 y += TERRAIN_H;
                 if open {
-                    self.profile(t, y, state.loaded_charge.as_ref().map(|(_, c)| *c))?;
-                    y += PROFILE_H;
+                    let loaded = state.loaded_charge.as_ref().map(|(_, c)| *c);
+                    match &t.scene {
+                        Some(scene) => crate::inspector::draw(s, &self.inspector, &self.trees, t, scene, (PAD, y), loaded, &mut hits)?,
+                        None => self.profile(t, y, loaded)?,
+                    }
+                    y += Self::profile_height(state);
                 }
                 sep(y);
             }
@@ -1031,30 +1115,38 @@ impl PlanWindow {
             if state.menu.as_ref().is_some_and(|m| m.open) || (state.menu.is_some() && self.hovered(&value_box)) {
                 s.fill_rect(value_box, p.hover);
             }
+            let max_x = value_box.right - 14.0;
+            let text_right = value_box.right - 16.0;
             let mut end;
             if let Some(shell) = &state.shell {
                 if let Some(icon) = state.shell_kind.as_deref().and_then(crate::shell_icons::for_kind) {
                     s.image(icon, crate::shell_icons::SIDE, rect(x - 2.0, cy - 13.0, x + 24.0, cy + 13.0))?;
                     x += 30.0;
                 }
-                self.txt(shell, &f.value16, x, w - 90.0, cy, p.white);
-                end = x + self.width(shell, &f.value16)?;
+                self.txt(shell, &f.value16, x, text_right, cy, p.white);
+                end = (x + self.width(shell, &f.value16)?).min(text_right);
                 if let Some((name, index)) = &state.loaded_charge {
                     let cx = end + 14.0;
-                    self.pills(cx, cy, index + 1, charge_color(*index));
-                    self.txt(name, &f.value16, cx + 30.0, w - 90.0, cy, charge_color(*index));
-                    end = cx + 30.0 + self.width(name, &f.value16)?;
+                    if cx + 30.0 < text_right {
+                        self.pills(cx, cy, index + 1, charge_color(*index));
+                        self.txt(name, &f.value16, cx + 30.0, text_right, cy, charge_color(*index));
+                        end = (cx + 30.0 + self.width(name, &f.value16)?).min(text_right);
+                    }
                 }
             } else {
-                self.txt(t("plan.none_known"), &f.value16, x, w, cy, p.dim);
-                end = x + self.width(t("plan.none_known"), &f.value16)?;
+                self.txt(t("plan.none_known"), &f.value16, x, text_right, cy, p.dim);
+                end = (x + self.width(t("plan.none_known"), &f.value16)?).min(text_right);
             }
             if let Some(menu) = &state.menu {
                 if menu.manual {
-                    self.txt(t("common.manual"), &f.tag, end + 10.0, w, cy, p.amber);
-                    end += 10.0 + self.width(t("common.manual"), &f.tag)?;
+                    let mx = end + 10.0;
+                    let mw = self.width(t("common.manual"), &f.tag)?;
+                    if mx + mw <= max_x {
+                        self.txt(t("common.manual"), &f.tag, mx, max_x, cy, p.amber);
+                        end = mx + mw;
+                    }
                 }
-                let (cx, open) = (end + 14.0, menu.open);
+                let (cx, open) = ((end + 14.0).min(value_box.right - 8.0), menu.open);
                 let caret = if open { [(cx - 5.0, cy + 2.5), (cx + 5.0, cy + 2.5), (cx, cy - 3.0)] } else { [(cx - 5.0, cy - 2.5), (cx + 5.0, cy - 2.5), (cx, cy + 3.0)] };
                 s.polygon(&caret, Some(if open || self.hovered(&value_box) { p.white } else { p.grey }), None)?;
                 hits.push((value_box, PanelAction::Menu(!open)));
@@ -1176,7 +1268,9 @@ impl PlanWindow {
         let cy = y + GUN_H / 2.0;
         self.txt(t("plan.gun"), &f.title, PAD, w, cy, p.grey);
         let source = state.gun_source.as_deref().unwrap_or(t("plan.gun_unknown"));
-        self.txt(source, &f.value16, VALUE_X, w - PAD - 150.0 - 46.0, cy, if state.gun_set { p.white } else { p.amber });
+        let source_right = w - PAD - 150.0 - 46.0;
+        let source_font = if self.width(source, &f.value16)? > source_right - VALUE_X { &f.small } else { &f.value16 };
+        self.txt(source, source_font, VALUE_X, source_right, cy, if state.gun_set { p.white } else { p.amber });
         let gear = rect(w - PAD - 144.0 - 46.0, y + 11.0, w - PAD - 152.0, y + GUN_H - 11.0);
         let gear_hover = self.hovered(&gear);
         s.rounded(gear, 6.0, Some(if gear_hover { rgba(44, 52, 58, 0.95) } else { rgba(24, 30, 34, 0.95) }), Some((if state.settings_open { p.amber } else if gear_hover { p.white } else { edge }, 1.0)));
@@ -1192,9 +1286,33 @@ impl PlanWindow {
             self.txt(t("common.set_gun"), &f.button, gun.left, gun.right, cy, p.ink);
         }
         hits.push((gun, PanelAction::UpdateGun));
-        s.end()?;
+        Ok(())
+        })?;
         self.hits = hits;
         Ok(height)
+    }
+
+    fn airburst_tag(arc: Option<PlanArc>, chosen: bool, p: &crate::panel::Palette) -> Option<(&'static str, D2D1_COLOR_F)> {
+        arc.filter(|a| a.airburst_short).map(|_| (t("plan.airburst"), if chosen { p.ink_alert } else { p.amber }))
+    }
+
+    fn chosen_airburst(detail: &PlanDetail) -> bool {
+        let arc = if detail.high_chosen { detail.high } else { detail.low };
+        arc.is_some_and(|a| a.airburst_short)
+    }
+
+    fn airburst_note_height(detail: &PlanDetail) -> f32 {
+        if Self::chosen_airburst(detail) { 28.0 } else { 0.0 }
+    }
+
+    fn draw_airburst_note(&self, detail: &PlanDetail, y: f32, w: f32) -> f32 {
+        let h = Self::airburst_note_height(detail);
+        if h <= 0.0 {
+            return 0.0;
+        }
+        let p = palette();
+        self.txt(t("panel.airburst_short"), &self.fonts.small, PAD, w - PAD, y + h / 2.0 - 3.0, p.amber);
+        h
     }
 }
 
@@ -1391,6 +1509,11 @@ pub(crate) struct HeightScale {
 }
 
 impl HeightScale {
+    /// Linear from `floor` to `top` over `span` px.
+    pub(crate) fn linear(floor: f32, top: f32, span: f32) -> Self {
+        Self { floor, knee: top, top, linear: span, span, soft: 1.0 }
+    }
+
     pub(crate) fn new(ground_min: f32, ground_max: f32, apex: f32, distance_m: f32, span: f32) -> Self {
         let relief = (ground_max - ground_min).max(PROFILE_MIN_RELIEF_M).max(PROFILE_MIN_RELIEF_SHARE * distance_m);
         let floor = ground_min - 0.25 * relief;
@@ -1418,6 +1541,11 @@ impl HeightScale {
         Self { floor, knee, top, linear, span, soft: (lo + hi) / 2.0 }
     }
 
+    /// px a metre is at the ground.
+    pub(crate) fn near_ground(&self) -> f32 {
+        self.linear / (self.knee - self.floor)
+    }
+
     pub(crate) fn px(&self, h: f32) -> f32 {
         // A flat frame is linear all the way, also above its top (a tall building under a low arc).
         if h <= self.knee || self.span <= self.linear {
@@ -1429,7 +1557,7 @@ impl HeightScale {
 }
 
 /// "3467" → "3 467" (a space groups thousands, as the game's panels write metres).
-fn thousands(v: f64) -> String {
+pub(crate) fn thousands(v: f64) -> String {
     let n = v.round() as i64;
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
@@ -1479,5 +1607,72 @@ mod tests {
         assert!(((b - a) - (c - b)).abs() < 1e-3, "linear: {a:.2} {b:.2} {c:.2}");
         let top = scale.px(52.0);
         assert!(top > 0.8 * 90.0 && top < 90.0, "the arc's top at {top:.1} px of 90");
+    }
+
+    #[test]
+    fn rows_shown_caps_to_limit_height_and_keeps_selected_visible() {
+        let rows: Vec<PlanRow> = (1..=25)
+            .map(|i| PlanRow {
+                label: format!("A{i}"),
+                objective: false,
+                distance_m: Some(1000.0 + i as f64 * 10.0),
+                charge: Some(("Medium".into(), 1)),
+                time_s: Some(12.0),
+                high_arc: false,
+                reachable: true,
+                precision: Some((1.0, false)),
+            })
+            .collect();
+        let state = PlanState {
+            at: (0, 0),
+            rows,
+            selected: Some("A25".into()),
+            hover: None,
+            shell: Some("HE".into()),
+            shell_kind: None,
+            loaded_charge: Some(("Medium".into(), 1)),
+            menu: None,
+            charge_manual: None,
+            load: PanelLoad::Loaded,
+            next: PlanNext::Ready,
+            detail: Some(PlanDetail {
+                label: "A25".into(),
+                height_m: 0.0,
+                azimuth: 90.0,
+                precision: Some((1.0, false)),
+                blast_m: Some((20.0, 10.0)),
+                zone_m: None,
+                no_disperse: false,
+                low: Some(PlanArc { elevation: 15.0, time_s: 12.0, beyond_reach: false, blocked_m: None, hint_m: None, airburst_short: false, no_disperse: false }),
+                high: None,
+                high_chosen: false,
+                auto: true,
+                arc_switch: true,
+                charges: Vec::new(),
+                terrain: Some(PlanTerrain {
+                    distance_m: 1250.0,
+                    target_m: 0.0,
+                    ground: vec![(0.0, 0.0), (1250.0, 0.0)],
+                    obstacles: Vec::new(),
+                    arcs: Vec::new(),
+                    skims: None,
+                    note: TerrainNote::Clear,
+                    scene: None,
+                }),
+            }),
+            gun_set: true,
+            gun_source: Some("Map arrow".into()),
+            notice: Some("Notice".into()),
+            terrain_open: true,
+            settings_open: false,
+            targets_open: true,
+            squad: Some(SquadRow { letters: vec![SquadLetter { letter: 'A', markers: 25, own: true }], following: 'A' }),
+            scale: 1.0,
+        };
+        let shown = PlanWindow::rows_shown(&state);
+        assert!(shown.len() < 25, "expected capped rows, got {}", shown.len());
+        assert!(shown.iter().any(|r| r.label == "A25"), "selected row must remain visible");
+        let total = PlanWindow::fixed_height(&state) + PlanWindow::row_height(&state) * shown.len() as f32;
+        assert!(total <= LIMIT_HEIGHT as f32 + 0.01, "total height {total} exceeded LIMIT_HEIGHT {LIMIT_HEIGHT}");
     }
 }

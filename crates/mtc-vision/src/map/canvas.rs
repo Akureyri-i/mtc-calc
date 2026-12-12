@@ -3,11 +3,13 @@
 //! disagrees (screen recognition stays the authority).
 //!
 //! - A wheel notch changes the zoom by 0.2 within 1–5 at once (no animation), keeping the map
-//!   point at the cursor in place (`ZOOM_FIXED_POINT` from the cursor's pixel centre).
-//! - The left button down on V1 away from markers drags the map 1:1 with the cursor once the cursor
-//!   is `DRAG_THRESHOLD_PX` from where the button went down; the map then trails the cursor by
-//!   that much for the rest of the drag. The origin stays within 1 − 1/zoom of the canvas (each
-//!   move applied on the clamped origin).
+//!   point at the cursor in place (`ZOOM_FIXED_POINT` from the cursor's pixel centre). A part of a
+//!   notch (a touchpad, a free-spinning wheel) changes it by that part: zooms between the steps stay.
+//! - The left button down on V1 away from markers drags the map 1:1 with the cursor from the mouse
+//!   event on that is more than `DRAG_START_UI_PX` interface pixels from where the button went
+//!   down; what the cursor travelled before that event is lost (`DRAG_LOST_UI_PX`), so the map
+//!   trails it by as much for the rest of the drag. The origin stays within 1 − 1/zoom of the
+//!   canvas (each move applied on the clamped origin).
 //! - States are kept with their times, so a measurement from a frame can be compared with the
 //!   canvas as it was when the game drew that frame.
 
@@ -25,12 +27,17 @@ pub const ZOOM_MAX: f64 = 5.0;
 /// left of the game's by (1.3–2.0, 1.5–3.6) px after zooming 1× → 5× (measured from the diamonds'
 /// registration after each burst), four times the offset as the zoom grows fivefold.
 pub const ZOOM_FIXED_POINT: (f64, f64) = (-0.4, -0.8);
-/// How far the cursor goes from where the left button went down before the game drags the map
-/// (frame px): over 34 drags on V1 (registration before and after each) the map moved less than
-/// the cursor by a median 6.7 px (quartiles 5.4–7.4) along the drag's first direction (1 px across
-/// it), whatever the drag's length (a 7 px drag left the map where it was). Measured at 150 %
-/// display scaling; whether the game counts it in screen or interface pixels is not known.
-pub const DRAG_THRESHOLD_PX: f64 = 6.7;
+/// The map follows a drag from the first mouse event more than this far from the press, in
+/// interface pixels (display scaling × screen pixels).
+pub const DRAG_START_UI_PX: f64 = 5.0;
+/// How far the map stays behind the cursor then (interface pixels): the travel up to the mouse event
+/// before, at most `DRAG_START_UI_PX`. Over 34 drags at 150 % display scaling (registration before
+/// and after each) the map moved less than the cursor by a median 6.7 screen px (quartiles
+/// 5.4–7.4), 4.5 interface pixels, along the drag's first direction (1 px across it), whatever the
+/// drag's length.
+pub const DRAG_LOST_UI_PX: f64 = 4.5;
+/// An interface pixel at the reference configuration (150 % display scaling), frame px.
+const REFERENCE_UI_PX: f64 = 1.5;
 /// States older than this are dropped from the history.
 const HISTORY: Duration = Duration::from_millis(500);
 /// Between two states at most this far apart a pan is interpolated (frames come every ~20 ms
@@ -44,7 +51,7 @@ pub fn clamp_origin(origin: (f64, f64), zoom: f64) -> (f64, f64) {
 }
 
 /// A pan in progress: where and when the button went down (frame px), and the cursor at the last
-/// applied move once the map moves (past `DRAG_THRESHOLD_PX`).
+/// applied move once the map moves (`drag_start`).
 #[derive(Clone, Copy, Debug)]
 struct Pan {
     pressed: (f64, f64),
@@ -53,16 +60,19 @@ struct Pan {
 }
 
 /// Where the map starts to follow a drag pressed at `pressed` whose cursor is now at `cursor`
-/// (frame px): `DRAG_THRESHOLD_PX` from the press towards the cursor; `None` while the cursor is
-/// within it (the map stands still).
-pub fn drag_start(pressed: (f64, f64), cursor: (f64, f64)) -> Option<(f64, f64)> {
+/// (px, `ui_px` of them to an interface pixel): `DRAG_LOST_UI_PX` from the press towards the cursor;
+/// `None` while the cursor is within `DRAG_START_UI_PX` (the map stands still).
+pub fn drag_start(pressed: (f64, f64), cursor: (f64, f64), ui_px: f64) -> Option<(f64, f64)> {
     let (dx, dy) = (cursor.0 - pressed.0, cursor.1 - pressed.1);
     let d = dx.hypot(dy);
-    (d > DRAG_THRESHOLD_PX).then(|| (pressed.0 + dx / d * DRAG_THRESHOLD_PX, pressed.1 + dy / d * DRAG_THRESHOLD_PX))
+    let lost = DRAG_LOST_UI_PX * ui_px;
+    (d > DRAG_START_UI_PX * ui_px).then(|| (pressed.0 + dx / d * lost, pressed.1 + dy / d * lost))
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct V1Canvas {
+    /// An interface pixel in the canvas's frame px.
+    ui_px: f64,
     /// Current state (none until recognition first placed V1).
     now: Option<MapTransform>,
     /// A pan in progress.
@@ -71,7 +81,27 @@ pub struct V1Canvas {
     history: VecDeque<(Instant, MapTransform)>,
 }
 
+impl Default for V1Canvas {
+    fn default() -> Self {
+        Self { ui_px: REFERENCE_UI_PX, now: None, pan: None, history: VecDeque::new() }
+    }
+}
+
 impl V1Canvas {
+    /// The map changed: where V1 is is not known any more.
+    pub fn forget(&mut self) {
+        *self = Self { ui_px: self.ui_px, ..Self::default() };
+    }
+
+    /// An interface pixel at the configuration on screen, in the frame px the canvas is given.
+    pub fn set_ui_px(&mut self, ui_px: f64) {
+        self.ui_px = ui_px;
+    }
+
+    pub fn ui_px(&self) -> f64 {
+        self.ui_px
+    }
+
     pub fn transform(&self) -> Option<MapTransform> {
         self.now
     }
@@ -120,20 +150,27 @@ impl V1Canvas {
     }
 
     /// Recognition says where V1 was at `then` (a frame read while it moves): at the same zoom,
-    /// the difference moves every state since `then`, so input applied after it is kept. A
-    /// different zoom (the frame caught a notch the game had not shown yet) changes nothing;
-    /// returns whether it applied.
-    pub fn rebase(&mut self, measured: MapTransform, then: Instant, now: Instant) -> bool {
+    /// the difference moves every state since `then`, so input applied after it is kept without
+    /// advancing the latest input timestamp. A different zoom (the frame caught a notch the game
+    /// had not shown yet) changes nothing; returns whether it applied.
+    pub fn rebase(&mut self, measured: MapTransform, then: Instant, _now: Instant) -> bool {
         let Some(before) = self.at(then).filter(|s| (s.zoom - measured.zoom).abs() < 0.01) else { return false };
         let shift = (measured.origin.0 - before.origin.0, measured.origin.1 - before.origin.1);
         let moved = |s: MapTransform| MapTransform { origin: clamp_origin((s.origin.0 + shift.0, s.origin.1 + shift.1), s.zoom), ..s };
+        let mut shifted_any = false;
         for (t, s) in self.history.iter_mut() {
             if *t >= then {
                 *s = moved(*s);
+                shifted_any = true;
             }
         }
+        if !shifted_any
+            && let Some((_, last)) = self.history.back_mut()
+        {
+            *last = moved(*last);
+        }
         if let Some(current) = self.now {
-            self.set(moved(current), now);
+            self.now = Some(moved(current));
         }
         true
     }
@@ -141,7 +178,7 @@ impl V1Canvas {
     /// Wheel notches (positive when rolled forward) with the cursor at `cursor` (frame px).
     pub fn wheel(&mut self, notches: f32, cursor: (f64, f64), at: Instant) {
         let Some(t) = self.now.filter(|t| t.contains_frame(cursor.0, cursor.1)) else { return };
-        let zoom = (((t.zoom + ZOOM_STEP * f64::from(notches)) / ZOOM_STEP).round() * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+        let zoom = (t.zoom + ZOOM_STEP * f64::from(notches)).clamp(ZOOM_MIN, ZOOM_MAX);
         if (zoom - t.zoom).abs() < 1e-9 {
             return;
         }
@@ -164,7 +201,7 @@ impl V1Canvas {
     /// kept, moved or not, so `at` interpolates between neighbouring frames only.
     pub fn moved(&mut self, cursor: (f64, f64), at: Instant) {
         let (Some(mut pan), Some(t)) = (self.pan, self.now) else { return };
-        let last = match pan.last.or_else(|| drag_start(pan.pressed, cursor)) {
+        let last = match pan.last.or_else(|| drag_start(pan.pressed, cursor, self.ui_px)) {
             Some(last) => last,
             None => {
                 // Within the threshold: the map stands still.
@@ -222,6 +259,9 @@ mod tests {
         assert!((after.zoom - 1.2).abs() < 1e-9);
         let (x, y) = after.to_frame(fixed.0, fixed.1);
         assert!((x - at.0).abs() < 1e-9 && (y - at.1).abs() < 1e-9);
+        // Part of a notch zooms by that part, not to the nearest step.
+        c.wheel(0.25, cursor, t0 + Duration::from_millis(12));
+        assert!((c.transform().expect("state").zoom - 1.25).abs() < 1e-6);
         // Out of range notches do nothing; the history keeps the earlier state.
         for k in 0..30 {
             c.wheel(1.0, cursor, t0 + Duration::from_millis(20 + k));
@@ -240,8 +280,8 @@ mod tests {
         c.moved((1100.0, 650.0), t0 + Duration::from_millis(16));
         let s = c.transform().expect("state").scale();
         let moved = c.transform().expect("state").origin;
-        // The map trails the cursor by the threshold along the drag.
-        let k = 1.0 - DRAG_THRESHOLD_PX / 100.0f64.hypot(50.0);
+        // The map trails the cursor by the travel lost at the start, along the drag.
+        let k = 1.0 - DRAG_LOST_UI_PX * REFERENCE_UI_PX / 100.0f64.hypot(50.0);
         assert!((moved.0 - (o.0 + 100.0 * k / s)).abs() < 1e-9 && (moved.1 - (o.1 + 50.0 * k / s)).abs() < 1e-9);
         // Far past the left edge of the view, then back: the map turns at once at the edge.
         c.moved((-20_000.0, 650.0), t0 + Duration::from_millis(32));
@@ -277,6 +317,20 @@ mod tests {
     }
 
     #[test]
+    fn rebase_preserves_latest_input_timestamp() {
+        let (mut c, t0) = start();
+        let w1 = t0 + Duration::from_millis(10);
+        c.wheel(5.0, (1280.0, 700.0), w1);
+        assert_eq!(c.latest_at(), Some(w1));
+        let at_w1 = c.transform().expect("state");
+        let s = at_w1.scale();
+        let measured = MapTransform { origin: (at_w1.origin.0 + 3.0 / s, at_w1.origin.1), ..at_w1 };
+        // Rebase called 40 ms later must NOT advance latest_at() past w1.
+        assert!(c.rebase(measured, w1, w1 + Duration::from_millis(40)));
+        assert_eq!(c.latest_at(), Some(w1));
+    }
+
+    #[test]
     fn a_pan_is_interpolated_between_frames() {
         let (mut c, t0) = start();
         c.wheel(10.0, (1280.0, 700.0), t0);
@@ -298,20 +352,26 @@ mod tests {
 
     #[test]
     fn the_map_waits_for_the_drag_threshold() {
-        let (mut c, t0) = start();
-        c.wheel(10.0, (1280.0, 700.0), t0);
-        let before = c.transform().expect("state");
-        c.press((1200.0, 700.0), false, t0);
-        // 5 px: within the threshold, the map stays.
-        c.moved((1205.0, 700.0), t0 + Duration::from_millis(16));
-        assert_eq!(c.transform(), Some(before));
-        // 20 px: it moved 20 less the threshold, and from then on 1:1.
-        c.moved((1220.0, 700.0), t0 + Duration::from_millis(32));
-        let s = before.scale();
-        assert!((c.transform().expect("state").origin.0 - (before.origin.0 - (20.0 - DRAG_THRESHOLD_PX) / s)).abs() < 1e-9);
-        c.moved((1230.0, 700.0), t0 + Duration::from_millis(48));
-        assert!((c.transform().expect("state").origin.0 - (before.origin.0 - (30.0 - DRAG_THRESHOLD_PX) / s)).abs() < 1e-9);
-        assert_eq!(c.pressed().map(|p| p.0), Some((1200.0, 700.0)));
+        // At 100, 150 and 200 % display scaling the cursor goes 5, 7.5 and 10 px before the map moves.
+        for ui_px in [1.0, 1.5, 2.0] {
+            let (mut c, t0) = start();
+            c.set_ui_px(ui_px);
+            c.wheel(10.0, (1280.0, 700.0), t0);
+            let before = c.transform().expect("state");
+            c.press((1200.0, 700.0), false, t0);
+            c.moved((1200.0 + 4.9 * ui_px, 700.0), t0 + Duration::from_millis(16));
+            assert_eq!(c.transform(), Some(before));
+            // Past it, it moved by the travel less the part lost, and from then on 1:1.
+            let s = before.scale();
+            for x in [20.0, 30.0] {
+                c.moved((1200.0 + x, 700.0), t0 + Duration::from_millis(32 + x as u64));
+                assert!((c.transform().expect("state").origin.0 - (before.origin.0 - (x - DRAG_LOST_UI_PX * ui_px) / s)).abs() < 1e-9);
+            }
+            assert_eq!(c.pressed().map(|p| p.0), Some((1200.0, 700.0)));
+            // Another map: the configuration stays.
+            c.forget();
+            assert!(c.transform().is_none() && !c.panning() && c.ui_px() == ui_px);
+        }
     }
 
     #[test]

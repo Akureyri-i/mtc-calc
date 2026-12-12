@@ -15,14 +15,18 @@ pub mod lang;
 mod flight;
 mod flight_shells;
 mod map_marks;
+mod marker_font;
 mod pace;
 mod panel;
+mod inspector;
+mod scenery;
 mod shell_icons;
 mod plan;
 mod render;
 mod settings;
 mod status;
 mod window;
+mod zone;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,13 +35,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use aim_strip::{AimRow, AimStrip, Axis, hud_right};
-pub use flight::{FlightCard, FlightShell, FlightState, Landing, TopView as FlightTopView, GAP as FLIGHT_GAP, MAX_CARDS as FLIGHT_MAX_CARDS, WIDTH as FLIGHT_WIDTH};
+pub use flight::{CardScene, FlightCard, FlightShell, FlightState, Landing, TopView as FlightTopView, GAP as FLIGHT_GAP, MAX_CARDS as FLIGHT_MAX_CARDS, SCENE_ROOM as FLIGHT_SCENE_ROOM, WIDTH as FLIGHT_WIDTH};
 pub use charge_marks::{ChargeDot, ChargeMarks};
-pub use map_marks::{Blast, CHARGE_COLORS, DragMark, Hover, MapMark, MapMarks, NO_GUN, PanFollow, Planning, RangeRing, RingKind, Spread, TargetLabel};
+pub use marker_font::{MarkerLabelImage, MarkerRenderOptions, render_marker_labels, render_marker_labels_with};
+pub use map_marks::{Blast, CHARGE_COLORS, DragMark, Hover, MapMark, MapMarks, NO_GUN, PanFollow, Planning, RangeRing, RingKind, TargetLabel, ZoomFollow};
+pub use zone::Zone;
 pub use panel::{ConsentChoice, DiagAction, MenuItem, MenuPick, PanelAction, PanelAlert, PanelArc, PanelLoad, PanelMenu, PanelSolution, PanelState, PanelTarget, WIDTH as PANEL_WIDTH};
 pub use status::StatusCard;
 pub use map_marks::MARGIN as MAP_MARGIN;
 pub use settings::{ChargeRule, CheckStatus, ChecklistItem, ChecklistSection, ChecklistState, ConsentState, FlightView, LabelField, LabelFields, Setting, SettingsState, Stepper, ToleranceMode, WIDTH as SETTINGS_WIDTH};
+pub use inspector::{PlanScene, SceneArc};
+pub use scenery::{BuildingLook, PathMeets, SceneSection, SceneStop, SceneThing, Scenery, ThingName, TreeLook};
 pub use plan::{ObstacleKind, PlanArc, PlanChargeBox, PlanDetail, PlanNext, PlanRow, PlanState, PlanTerrain, ProfileArc, ProfileObstacle, SquadLetter, SquadRow, TerrainNote, LIMIT_HEIGHT as PLAN_LIMIT_HEIGHT, MAX_HEIGHT as PLAN_MAX_HEIGHT, WIDTH as PLAN_WIDTH};
 
 enum Command {
@@ -52,9 +60,29 @@ enum Command {
     Consent(Option<ConsentState>),
     Status(Option<StatusCard>),
     Checklist(Option<ChecklistState>),
+    /// Raw wheel notch over the game (screen px, input timestamp) for V1 zoom follow.
+    Wheel { notches: f32, pos: (i32, i32), at: std::time::Instant },
+    /// Left mouse button state over the game (the game ignores the wheel while held).
+    LeftButton(bool),
     /// Development: new devices and surfaces, as after a device loss.
     Rebuild,
     Quit,
+}
+
+/// Lightweight handle for forwarding game mouse events directly from the input thread.
+#[derive(Clone)]
+pub struct OverlayInput {
+    tx: Sender<Command>,
+}
+
+impl OverlayInput {
+    pub fn wheel(&self, notches: f32, pos: (i32, i32), at: std::time::Instant) {
+        let _ = self.tx.send(Command::Wheel { notches, pos, at });
+    }
+
+    pub fn left_button(&self, down: bool) {
+        let _ = self.tx.send(Command::LeftButton(down));
+    }
 }
 
 /// Handle to the overlay thread.
@@ -246,10 +274,12 @@ fn cursor_velocity(track: &std::collections::VecDeque<(std::time::Instant, (f64,
     Some((vx, vy))
 }
 
-/// While a map or a marker is dragged: the marks moved to where the game shows the cursor, for the
-/// cursor moment `pace` gives (the game's frame on screen with them, less the game's delay).
+/// While a map or a marker is dragged, or V1 zooms by the wheel: keeps the marks aligned to the
+/// game's display moment `pace` gives (the game's frame on screen with them, less the game's
+/// delay).
 fn follow_drags(map_window: &mut map_marks::MapWindow, drag_window: &mut map_marks::DragWindow, draws: &(AtomicU64, AtomicU64), pace: &mut pace::Pace) {
-    let following = map_window.following() || drag_window.active();
+    let pointer_follow = map_window.following() || drag_window.active();
+    let following = pointer_follow || map_window.zooming();
     // Sampled all the while V1 shows, so the track holds the press of a drag (the map waits for
     // the cursor to pass a threshold from it).
     SAMPLING.store(following || map_window.on_v1(), Ordering::Relaxed);
@@ -257,26 +287,17 @@ fn follow_drags(map_window: &mut map_marks::MapWindow, drag_window: &mut map_mar
         return;
     }
     let now = std::time::Instant::now();
-    {
+    if pointer_follow {
         // A sample now, so the newest one is fresh whatever the sampler's phase.
         let c = window::cursor();
         let mut track = CURSOR_TRACK.lock().expect("cursor track");
         track.push_back((now, (f64::from(c.0), f64::from(c.1))));
     }
-    let track = CURSOR_TRACK.lock().expect("cursor track").clone();
     let target = pace.moment(now).target;
-    let at = |t: std::time::Instant| cursor_at_or_ahead(&track, t, now);
     let commits = map_window.commits() + drag_window.commits();
-    if let Some((press, pressed_at)) = map_window.press() {
-        let start = drag_start(&track, press, pressed_at, map_marks::DRAG_THRESHOLD_PX);
-        // The map's place by the game's rule: still until the cursor passes the threshold, then
-        // the cursor less where the map started to follow (`start`); one origin for every moment.
-        let map_at = |t: std::time::Instant| match start {
-            Some((crossed, from)) if t >= crossed => at(t).map(|c| (c.0 - from.0 + press.0, c.1 - from.1 + press.1)),
-            _ => Some(press),
-        };
+    if map_window.zooming() {
         let started = std::time::Instant::now();
-        match map_window.follow(&map_at, target) {
+        match map_window.follow_zoom(target) {
             Ok(true) => {
                 draws.0.fetch_add(1, Ordering::Relaxed);
                 draws.1.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -285,15 +306,37 @@ fn follow_drags(map_window: &mut map_marks::MapWindow, drag_window: &mut map_mar
             Err(error) => log::warn!("overlay: {error}"),
         }
     }
-    if drag_window.active()
-        && let Some(c) = at(target)
-        && let Some((press, pressed_at)) = drag_window.press()
-    {
-        // The game moves the marker once the cursor passed its threshold from the press (as of
-        // `target`: a start the game had not shown yet does not count).
-        let start = drag_start(&track, press, pressed_at, map_marks::MARKER_DRAG_THRESHOLD_PX).filter(|(t, _)| *t <= target).map(|(_, from)| from);
-        if let Err(error) = drag_window.follow(c, start) {
-            log::warn!("overlay: {error}");
+    if pointer_follow {
+        let track = CURSOR_TRACK.lock().expect("cursor track").clone();
+        let at = |t: std::time::Instant| cursor_at_or_ahead(&track, t, now);
+        if let Some(PanFollow { press, pressed_at, start_px, lost_px, .. }) = map_window.drag() {
+            let start = drag_start(&track, press, pressed_at, (start_px, lost_px));
+            // The map's place by the game's rule: still until the cursor passes the threshold, then
+            // the cursor less where the map started to follow (`start`); one origin for every moment.
+            let map_at = |t: std::time::Instant| match start {
+                Some((crossed, from)) if t >= crossed => at(t).map(|c| (c.0 - from.0 + press.0, c.1 - from.1 + press.1)),
+                _ => Some(press),
+            };
+            let started = std::time::Instant::now();
+            match map_window.follow(&map_at, target) {
+                Ok(true) => {
+                    draws.0.fetch_add(1, Ordering::Relaxed);
+                    draws.1.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(error) => log::warn!("overlay: {error}"),
+            }
+        }
+        if drag_window.active()
+            && let Some(c) = at(target)
+            && let Some((press, pressed_at)) = drag_window.press()
+        {
+            // The game moves the marker once the cursor passed its threshold from the press (as of
+            // `target`: a start the game had not shown yet does not count).
+            let start = drag_start(&track, press, pressed_at, (map_marks::MARKER_DRAG_THRESHOLD_PX, map_marks::MARKER_DRAG_THRESHOLD_PX)).filter(|(t, _)| *t <= target).map(|(_, from)| from);
+            if let Err(error) = drag_window.follow(c, start) {
+                log::warn!("overlay: {error}");
+            }
         }
     }
     if map_window.commits() + drag_window.commits() != commits {
@@ -303,12 +346,12 @@ fn follow_drags(map_window: &mut map_marks::MapWindow, drag_window: &mut map_mar
 
 /// When and where the game starts moving what a drag pressed at `press` at `pressed_at` holds (the
 /// map, a marker): the first sample after the press farther than `threshold` px from it, and the
-/// point at that distance towards it (what is dragged trails the cursor by it after).
-fn drag_start(track: &std::collections::VecDeque<(std::time::Instant, (f64, f64))>, press: (f64, f64), pressed_at: std::time::Instant, threshold: f64) -> Option<(std::time::Instant, (f64, f64))> {
+/// point `lost` px from the press towards it (what is dragged trails the cursor by it after).
+fn drag_start(track: &std::collections::VecDeque<(std::time::Instant, (f64, f64))>, press: (f64, f64), pressed_at: std::time::Instant, (threshold, lost): (f64, f64)) -> Option<(std::time::Instant, (f64, f64))> {
     track.iter().filter(|(t, _)| *t >= pressed_at).find_map(|&(t, c)| {
         let (dx, dy) = (c.0 - press.0, c.1 - press.1);
         let d = dx.hypot(dy);
-        (d > threshold).then(|| (t, (press.0 + dx / d * threshold, press.1 + dy / d * threshold)))
+        (d > threshold).then(|| (t, (press.0 + dx / d * lost, press.1 + dy / d * lost)))
     })
 }
 
@@ -382,116 +425,6 @@ pub fn render_text_sample(font_dir: &std::path::Path, text: &str, size: f32, med
     surface.pixels()
 }
 
-/// One string to draw with `render_text_plain`: Montserrat of `size` px and DirectWrite `weight`
-/// (400 Regular, 500 Medium, 600 SemiBold, 700 Bold), its layout box's left edge at `x` (sub-pixel)
-/// and top at 0 of a `width` × `height` canvas, in the readout values' rendering (`mode` 0), the
-/// labels' (1) or without grid fitting (2).
-pub struct PlainText<'a> {
-    pub text: &'a str,
-    pub size: f32,
-    pub weight: i32,
-    pub mode: u8,
-    pub x: f32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// Development: each string white on black without a shadow, as premultiplied BGRA — for fitting
-/// how the game draws its UI text at other display configurations.
-pub fn render_text_plain(font_dir: &std::path::Path, texts: &[PlainText]) -> windows::core::Result<Vec<Vec<u8>>> {
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT, DWRITE_TEXT_ALIGNMENT_LEADING};
-    let graphics = render::Graphics::new(font_dir)?;
-    texts
-        .iter()
-        .map(|t| {
-            let surface = render::Surface::offscreen(&graphics, t.width, t.height)?;
-            let format = surface.text_format(t.size, DWRITE_FONT_WEIGHT(t.weight), DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            surface.begin();
-            let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: t.x, top: 0.0, right: t.width as f32, bottom: t.height as f32 };
-            surface.plain_text(t.text, &format, rect, render::rgba(255, 255, 255, 1.0), t.mode);
-            surface.end()?;
-            surface.pixels()
-        })
-        .collect()
-}
-
-/// One glyph template from `render_ui_glyphs`: grey levels 0-255 row by row, its first row
-/// relative to the baseline (negative: above). The HUD hands these to the text reader
-/// (`mtc_vision::text::GlyphImage`).
-#[derive(Clone, Debug)]
-pub struct UiGlyph {
-    pub ch: char,
-    pub width: usize,
-    pub height: usize,
-    pub top: i32,
-    pub pixels: Vec<u8>,
-}
-
-/// One text style's templates: the space's width (px) and the glyphs.
-#[derive(Clone, Debug, Default)]
-pub struct UiGlyphStyle {
-    pub space: f64,
-    pub glyphs: Vec<UiGlyph>,
-}
-
-/// The characters the loading UI's text reader has templates for.
-pub const UI_CHARS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz./-,()";
-
-/// Glyph templates for the loading UI's text reader at another display configuration: each of
-/// `chars` in Montserrat of DirectWrite weight and font size (px on screen) per
-/// style (weapon label, card name, card value), drawn without grid fitting as the game draws its
-/// small UI text, at four quarter-pixel offsets, then resampled by `upscale` (1 / the HUD scale)
-/// into the reference geometry the loading UI is read in.
-pub fn render_ui_glyphs(font_dir: &std::path::Path, styles: [(i32, f32); 3], upscale: f32, chars: &str) -> windows::core::Result<[UiGlyphStyle; 3]> {
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT, DWRITE_TEXT_ALIGNMENT_LEADING};
-    let graphics = render::Graphics::new(font_dir)?;
-    let mut out: [UiGlyphStyle; 3] = Default::default();
-    for (slot, &(weight, size)) in styles.iter().enumerate() {
-        let (w, h) = ((size * 3.0).ceil() as u32 + 16, (size * 2.4).ceil() as u32 + 8);
-        let surface = render::Surface::offscreen(&graphics, w, h)?;
-        let format = surface.text_format(size, DWRITE_FONT_WEIGHT(weight), DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let draw = |text: &str, x: f32| -> windows::core::Result<Vec<f32>> {
-            surface.begin();
-            let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x, top: 4.0, right: w as f32, bottom: h as f32 };
-            surface.plain_text(text, &format, rect, render::rgba(255, 255, 255, 1.0), 2);
-            surface.end()?;
-            Ok(surface.pixels()?.chunks(4).map(|p| f32::from(p[0]) / 255.0).collect())
-        };
-        // The baseline: the row under the bottom edge of an "H".
-        let probe = draw("H", 4.0)?;
-        let row_ink = |y: u32| (0..w).map(|x| probe[(y * w + x) as usize]).fold(0.0f32, f32::max);
-        let baseline = (0..h).rev().find(|&y| row_ink(y) > 0.5).map_or(h as f32, |y| y as f32 + 1.0);
-        // Resampled by `upscale`: each target pixel's centre mapped back, bilinear.
-        let (tw, th) = ((w as f32 * upscale).round() as usize, (h as f32 * upscale).round() as usize);
-        let resample = |src: &[f32]| -> Vec<f32> {
-            let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { 0.0 } else { src[(y as u32 * w + x as u32) as usize] };
-            (0..th)
-                .flat_map(|j| (0..tw).map(move |i| (i, j)))
-                .map(|(i, j)| {
-                    let (sx, sy) = ((i as f32 + 0.5) / upscale - 0.5, (j as f32 + 0.5) / upscale - 0.5);
-                    let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
-                    let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
-                    at(x0, y0) * (1.0 - fx) * (1.0 - fy) + at(x0 + 1, y0) * fx * (1.0 - fy) + at(x0, y0 + 1) * (1.0 - fx) * fy + at(x0 + 1, y0 + 1) * fx * fy
-                })
-                .collect()
-        };
-        let base = (baseline * upscale).round() as i32;
-        for ch in chars.chars() {
-            for off in [0.0, 0.25, 0.5, 0.75] {
-                let a = resample(&draw(&ch.to_string(), 4.0 + off)?);
-                let ink = |x: usize, y: usize| a[y * tw + x] > 40.0 / 255.0;
-                let cols: Vec<usize> = (0..tw).filter(|&x| (0..th).any(|y| ink(x, y))).collect();
-                let rows: Vec<usize> = (0..th).filter(|&y| (0..tw).any(|x| ink(x, y))).collect();
-                let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (cols.first(), cols.last(), rows.first(), rows.last()) else { continue };
-                let pixels = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))).map(|(y, x)| (a[y * tw + x] * 255.0).round().clamp(0.0, 255.0) as u8).collect();
-                out[slot].glyphs.push(UiGlyph { ch, width: x1 - x0 + 1, height: y1 - y0 + 1, top: y0 as i32 - base, pixels });
-            }
-        }
-        out[slot].space = f64::from((surface.text_width("x x", &format)? - surface.text_width("xx", &format)?) * upscale);
-    }
-    Ok(out)
-}
-
 /// Gap between the panel and the loader's cards.
 const LOADER_MENU_GAP: i32 = 32;
 
@@ -529,6 +462,12 @@ impl Overlay {
             thread: Some(thread),
             map_draws,
         }
+    }
+
+    /// Returns a cloneable sender for forwarding raw mouse wheel and button events directly from
+    /// the input thread to the overlay thread.
+    pub fn input_handle(&self) -> OverlayInput {
+        OverlayInput { tx: self.tx.clone() }
     }
 
     /// Map marks window redraws since the last call and their total time (for the stats).
@@ -648,12 +587,14 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
     // Placements seen: the settings window stays above the other windows, which each placement
     // puts on top (otherwise V1's marks open over it).
     let mut placed_seen = 0u64;
-    let mut keep_settings_on_top = |settings: &settings::SettingsWindow| {
+    let mut keep_settings_on_top = |windows: &[&settings::SettingsWindow]| {
         let placed = window::PLACED.load(Ordering::Relaxed);
         if placed != placed_seen {
             placed_seen = placed;
-            if settings.visible() {
-                window::raise(settings.hwnd());
+            for w in windows {
+                if w.visible() {
+                    window::raise(w.hwnd());
+                }
             }
         }
     };
@@ -670,43 +611,13 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
     spawn_cursor_sampler();
     loop {
         window::pump_messages();
-        let allowed = gate();
-        if allowed != open {
-            open = allowed;
-            let result = if open {
-                // Back as it was asked for meanwhile.
-                strip_window
-                    .show(latest.aim.as_ref())
-                    .and_then(|()| panel_window.show(latest.panel.as_ref()))
-                    .and_then(|()| map_window.show(latest.map.as_ref()).map(|_| ()))
-                    .and_then(|()| charge_window.show(latest.charges.as_ref()))
-                    .and_then(|()| drag_window.show(latest.drag.as_ref(), window::cursor()))
-                    .and_then(|()| plan_window.show(latest.plan.as_ref()))
-                    .and_then(|()| flight_window.show(latest.flight.as_ref()))
-                    .and_then(|()| settings_window.show(latest.settings.as_ref()))
-                    .and_then(|()| consent_window.show_consent(latest.consent.as_ref()))
-                    .and_then(|()| status_window.show(latest.status.as_ref()))
-                    .and_then(|()| checklist_window.show_checklist(latest.checklist.as_ref()))
-            } else {
-                strip_window
-                    .show(None)
-                    .and_then(|()| panel_window.show(None))
-                    .and_then(|()| map_window.show(None).map(|_| ()))
-                    .and_then(|()| charge_window.show(None))
-                    .and_then(|()| drag_window.show(None, window::cursor()))
-                    .and_then(|()| plan_window.show(None))
-                    .and_then(|()| flight_window.show(None))
-                    .and_then(|()| settings_window.show(None))
-                    .and_then(|()| consent_window.show_consent(None))
-                    .and_then(|()| status_window.show(None))
-                    .and_then(|()| checklist_window.show_checklist(None))
-            };
+        let warn = |result: windows::core::Result<()>| {
             if let Err(error) = result {
                 log::warn!("overlay: {error}");
             }
-        }
-        // A driver update or reset loses the device all five windows draw with: new devices, every
-        // surface made again and redrawn; retried each second until it works.
+        };
+        // A driver update or reset loses the device all windows draw with: recover before showing
+        // or hiding windows, and restore visible windows from `latest` once recovery succeeds.
         if (stale || graphics.lost()) && std::time::Instant::now() >= retry_at {
             if !stale {
                 log::warn!("overlay: graphics device lost");
@@ -729,11 +640,57 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 Ok(()) => {
                     stale = false;
                     log::warn!("overlay: windows rebuilt on new graphics devices");
+                    if open {
+                        warn(strip_window.show(latest.aim.as_ref()));
+                        warn(panel_window.show(latest.panel.as_ref()));
+                        warn(map_window.show(latest.map.as_ref()).map(|_| ()));
+                        warn(charge_window.show(latest.charges.as_ref()));
+                        warn(drag_window.show(latest.drag.as_ref(), window::cursor()));
+                        warn(plan_window.show(latest.plan.as_ref()));
+                        warn(flight_window.show(latest.flight.as_ref()));
+                        warn(settings_window.show(latest.settings.as_ref()));
+                        warn(consent_window.show_consent(latest.consent.as_ref()));
+                        warn(status_window.show(latest.status.as_ref()));
+                        warn(checklist_window.show_checklist(latest.checklist.as_ref()));
+                    }
                 }
                 Err(error) => {
                     retry_at = std::time::Instant::now() + Duration::from_secs(1);
                     log::warn!("overlay: rebuilding the windows: {error}");
                 }
+            }
+        }
+        let allowed = gate();
+        if allowed != open {
+            open = allowed;
+            if open {
+                // Back as it was asked for meanwhile.
+                warn(strip_window.show(latest.aim.as_ref()));
+                warn(panel_window.show(latest.panel.as_ref()));
+                warn(map_window.show(latest.map.as_ref()).map(|_| ()));
+                warn(charge_window.show(latest.charges.as_ref()));
+                warn(drag_window.show(latest.drag.as_ref(), window::cursor()));
+                warn(plan_window.show(latest.plan.as_ref()));
+                warn(flight_window.show(latest.flight.as_ref()));
+                warn(settings_window.show(latest.settings.as_ref()));
+                warn(consent_window.show_consent(latest.consent.as_ref()));
+                warn(status_window.show(latest.status.as_ref()));
+                warn(checklist_window.show_checklist(latest.checklist.as_ref()));
+            } else {
+                map_window.set_left_down(false);
+                pace.update(false);
+                SAMPLING.store(false, Ordering::Relaxed);
+                warn(strip_window.show(None));
+                warn(panel_window.show(None));
+                warn(map_window.show(None).map(|_| ()));
+                warn(charge_window.show(None));
+                warn(drag_window.show(None, window::cursor()));
+                warn(plan_window.show(None));
+                warn(flight_window.show(None));
+                warn(settings_window.show(None));
+                warn(consent_window.show_consent(None));
+                warn(status_window.show(None));
+                warn(checklist_window.show_checklist(None));
             }
         }
         // A dragged map or marker keeps up with the cursor between the HUD's frames, on every pass.
@@ -748,9 +705,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
             if let Err(error) = flight_window.tick(std::time::Instant::now()) {
                 log::warn!("overlay: {error}");
             }
-            keep_settings_on_top(&settings_window);
-            keep_settings_on_top(&consent_window);
-            keep_settings_on_top(&checklist_window);
+            keep_settings_on_top(&[&settings_window, &consent_window, &checklist_window]);
+        } else {
+            pace.update(false);
+            SAMPLING.store(false, Ordering::Relaxed);
         }
         if redraws_logged.elapsed() >= Duration::from_secs(5) {
             redraws_logged = std::time::Instant::now();
@@ -783,6 +741,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     }
                     Ok(())
                 }
+                window::Mouse::Cancel(hwnd) if hwnd == panel_window.hwnd() => {
+                    panel_window.cancel_drag();
+                    Ok(())
+                }
                 window::Mouse::Move(hwnd, x, y) if hwnd == plan_window.hwnd() => plan_window.hover(Some((x, y))).map(|a| {
                     if let Some(a) = a {
                         let _ = actions.send(a);
@@ -803,6 +765,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     }
                     Ok(())
                 }
+                window::Mouse::Cancel(hwnd) if hwnd == plan_window.hwnd() => {
+                    plan_window.cancel();
+                    Ok(())
+                }
                 window::Mouse::Move(hwnd, x, y) if hwnd == flight_window.hwnd() => flight_window.hover(Some((x, y))),
                 window::Mouse::Leave(hwnd) if hwnd == flight_window.hwnd() => flight_window.hover(None),
                 window::Mouse::Down(hwnd, x, y) if hwnd == flight_window.hwnd() => {
@@ -813,6 +779,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     if let Some(action) = flight_window.release() {
                         let _ = actions.send(action);
                     }
+                    Ok(())
+                }
+                window::Mouse::Cancel(hwnd) if hwnd == flight_window.hwnd() => {
+                    flight_window.cancel();
                     Ok(())
                 }
                 window::Mouse::Move(hwnd, x, y) if hwnd == settings_window.hwnd() => settings_window.hover(Some((x, y))),
@@ -827,6 +797,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     }
                     Ok(())
                 }
+                window::Mouse::Cancel(hwnd) if hwnd == settings_window.hwnd() => {
+                    settings_window.cancel();
+                    Ok(())
+                }
                 window::Mouse::Move(hwnd, x, y) if hwnd == consent_window.hwnd() => consent_window.hover(Some((x, y))),
                 window::Mouse::Leave(hwnd) if hwnd == consent_window.hwnd() => consent_window.hover(None),
                 window::Mouse::Down(hwnd, x, y) if hwnd == consent_window.hwnd() => {
@@ -837,6 +811,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     if let Some(action) = consent_window.release() {
                         let _ = actions.send(action);
                     }
+                    Ok(())
+                }
+                window::Mouse::Cancel(hwnd) if hwnd == consent_window.hwnd() => {
+                    consent_window.cancel();
                     Ok(())
                 }
                 window::Mouse::Move(hwnd, x, y) if hwnd == status_window.hwnd() => status_window.hover(Some((x, y))),
@@ -851,6 +829,10 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     }
                     Ok(())
                 }
+                window::Mouse::Cancel(hwnd) if hwnd == status_window.hwnd() => {
+                    status_window.cancel();
+                    Ok(())
+                }
                 window::Mouse::Move(hwnd, x, y) if hwnd == checklist_window.hwnd() => checklist_window.hover(Some((x, y))),
                 window::Mouse::Leave(hwnd) if hwnd == checklist_window.hwnd() => checklist_window.hover(None),
                 window::Mouse::Down(hwnd, x, y) if hwnd == checklist_window.hwnd() => {
@@ -863,13 +845,17 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                     }
                     Ok(())
                 }
+                window::Mouse::Cancel(hwnd) if hwnd == checklist_window.hwnd() => {
+                    checklist_window.cancel();
+                    Ok(())
+                }
                 _ => Ok(()),
             };
             if let Err(error) = result {
                 log::warn!("overlay: {error}");
             }
         }
-        let first = if open && (map_window.following() || drag_window.active() || panel_window.dragging()) {
+        let first = if open && (map_window.following() || map_window.zooming() || drag_window.active() || panel_window.dragging()) {
             // A pass about every millisecond while a drag is followed, whatever the compositor's
             // phase: waiting for its pass (`DwmFlush`) returned just after it took its content, so
             // what was handed over then waited most of a frame; passes timed to its reported period
@@ -905,6 +891,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
         let mut status = None;
         let mut checklist = None;
         let mut rebuild = false;
+        let mut mouse_events = Vec::new();
         for command in std::iter::once(first).chain(rx.try_iter()) {
             match command {
                 Command::Aim(s) => aim = Some(s),
@@ -918,6 +905,8 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 Command::Consent(s) => consent = Some(s),
                 Command::Status(s) => status = Some(s),
                 Command::Checklist(s) => checklist = Some(s),
+                Command::Wheel { notches, pos, at } => mouse_events.push((Some((notches, pos, at)), None)),
+                Command::LeftButton(down) => mouse_events.push((None, Some(down))),
                 Command::Rebuild => rebuild = true,
                 Command::Quit => quit = true,
             }
@@ -960,7 +949,23 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
             latest.checklist.clone_from(s);
         }
         if !open {
+            map_window.set_left_down(false);
             continue;
+        }
+        // When V1 is not open yet but this batch opens it, defer wheel/button events until after
+        // `map_window.show` so an opening wheel notch is not dropped.
+        let defer_mouse = !map_window.on_v1() && map.is_some();
+        let mut had_wheel = false;
+        if !defer_mouse {
+            for (wheel, button) in mouse_events.drain(..) {
+                if let Some(down) = button {
+                    map_window.set_left_down(down);
+                }
+                if let Some((notches, pos, at)) = wheel {
+                    map_window.wheel(notches, pos, at);
+                    had_wheel = true;
+                }
+            }
         }
         let t = std::time::Instant::now();
         if let Some(state) = aim {
@@ -1018,7 +1023,17 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
                 Ok(false) => {}
                 Err(error) => log::warn!("overlay: {error}"),
             }
-            // New marks while following a drag are folded in at once.
+            for (wheel, button) in mouse_events {
+                if let Some(down) = button {
+                    map_window.set_left_down(down);
+                }
+                if let Some((notches, pos, at)) = wheel {
+                    map_window.wheel(notches, pos, at);
+                }
+            }
+            // New marks while following a drag or zoom are folded in at once.
+            follow_drags(&mut map_window, &mut drag_window, map_draws, &mut pace);
+        } else if had_wheel {
             follow_drags(&mut map_window, &mut drag_window, map_draws, &mut pace);
         }
         let t = timing.lap(3, t);
@@ -1034,7 +1049,7 @@ fn run(rx: Receiver<Command>, actions: Sender<PanelAction>, font_dir: std::path:
             log::warn!("overlay: {error}");
         }
         timing.lap(5, t);
-        keep_settings_on_top(&settings_window);
+        keep_settings_on_top(&[&settings_window, &consent_window, &checklist_window]);
         timing.report();
     }
 }
@@ -1123,12 +1138,12 @@ mod tests {
                 .into_iter()
                 .map(|(ms, p)| (t0 + Duration::from_millis(ms), p))
                 .collect();
-        // Pressed at 2 ms: the first sample past 6.7 px is the one at 8 ms; the map starts from
-        // 6.7 px towards it.
-        let (at, from) = drag_start(&track, press, t0 + Duration::from_millis(2), map_marks::DRAG_THRESHOLD_PX).expect("started");
+        // Pressed at 2 ms: the first sample past 7.5 px is the one at 8 ms; the map starts from
+        // 6.75 px towards it.
+        let (at, from) = drag_start(&track, press, t0 + Duration::from_millis(2), (7.5, 6.75)).expect("started");
         assert_eq!(at, t0 + Duration::from_millis(8));
-        assert!((from.0 - (1000.0 + map_marks::DRAG_THRESHOLD_PX)).abs() < 1e-9 && (from.1 - 500.0).abs() < 1e-9);
+        assert!((from.0 - 1006.75).abs() < 1e-9 && (from.1 - 500.0).abs() < 1e-9);
         // Still within it: no start.
-        assert_eq!(drag_start(&track.iter().take(4).copied().collect(), press, t0, map_marks::DRAG_THRESHOLD_PX), None);
+        assert_eq!(drag_start(&track.iter().take(4).copied().collect(), press, t0, (7.5, 6.75)), None);
     }
 }

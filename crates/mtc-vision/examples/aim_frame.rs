@@ -9,7 +9,7 @@ use mtc_vision::aim::{AimReader, TextScale};
 fn main() {
     let scale = std::env::var("MTC_AIM_SCALE").ok().map_or(TextScale::REFERENCE, |v| {
         let f: Vec<f32> = v.split(',').map(|x| x.trim().parse().expect("MTC_AIM_SCALE: four numbers")).collect();
-        TextScale { label: (f[0], f[1]), digits: (f[2], f[3]) }
+        TextScale { label: (f[0], f[1]), digits: (f[2], f[3]), ..TextScale::REFERENCE }
     });
     let mut reader = AimReader::with_scale(scale);
     for path in std::env::args().skip(1) {

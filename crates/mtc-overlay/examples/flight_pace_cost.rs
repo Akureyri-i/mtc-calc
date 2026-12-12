@@ -49,8 +49,11 @@ fn card(distance: f32, time_s: f32, peak: f32, fired_at: Instant) -> FlightCard 
         path,
         salvo: false,
         blast: Some((20.7, 49.7)),
+        zone: None,
+        no_disperse: false,
         azimuth: 30.0,
         top: None,
+        scene: None,
         shells: vec![FlightShell { fired_at, time_s, landed: Landing::Flying, offset_m: (0.0, 0.0), window_s: 0.0 }],
     }
 }

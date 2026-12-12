@@ -3,7 +3,7 @@
 //! compared with the last frame the countdown showed.
 //!   cargo run --release -p mtc-vision --example countdown_eval
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir, sessions};
+use mtc_dataset::{Session, raw_dir, sessions};
 use mtc_vision::FrameView;
 use mtc_vision::loading::{countdown_progress, countdown_shown};
 
@@ -11,7 +11,7 @@ fn main() {
     let mut errors: Vec<f64> = Vec::new();
     for info in sessions().expect("sessions") {
         let id = info.info.id.clone();
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let mut metas: Vec<_> = session.frames.iter().collect();
         metas.sort_by_key(|m| m.t_ms);
         let mut run: Vec<(f64, f64)> = Vec::new();

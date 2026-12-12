@@ -113,9 +113,9 @@ fn main() {
             height_m: 18.4,
             azimuth: 194.47,
             precision: Some((6.4, true)),
-            blast_m: Some((49.7, 20.7)), width_m: None,
-            low: Some(PlanArc { elevation: 24.61, time_s: 14.2, beyond_reach: false, blocked_m: None, hint_m: None }),
-            high: Some(PlanArc { elevation: 66.93, time_s: 33.8, beyond_reach: false, blocked_m: None, hint_m: None }),
+            blast_m: Some((49.7, 20.7)), zone_m: None, no_disperse: false,
+            low: Some(PlanArc { elevation: 24.61, time_s: 14.2, beyond_reach: false, blocked_m: None, hint_m: None, airburst_short: false, no_disperse: false }),
+            high: Some(PlanArc { elevation: 66.93, time_s: 33.8, beyond_reach: false, blocked_m: None, hint_m: None, airburst_short: false, no_disperse: false }),
             high_chosen: false,
             auto: true,
             arc_switch: false,
@@ -149,8 +149,8 @@ fn main() {
     let end = d * 1.06;
     let line = |ridge: f32| -> Vec<(f32, f32)> { (0..=160).map(|i| end * i as f32 / 160.0).map(|x| (x, ground(x, ridge))).collect() };
     const RIDGE: f32 = 110.0;
-    let terrain = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(RIDGE), obstacles: Vec::new(), arcs, skims: None, note };
-    let open_ground = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(12.0), obstacles: Vec::new(), arcs, skims: None, note };
+    let terrain = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(RIDGE), obstacles: Vec::new(), arcs, skims: None, note, scene: None };
+    let open_ground = |arcs: Vec<ProfileArc>, note: TerrainNote| PlanTerrain { distance_m: d, target_m: 18.4, ground: line(12.0), obstacles: Vec::new(), arcs, skims: None, note, scene: None };
     let with = |high_chosen: bool, auto: bool, low_blocked: Option<f32>, high_blocked: Option<f32>, terrain: PlanTerrain, open: bool| {
         let mut s = state.clone();
         let detail = s.detail.as_mut().expect("detail");
@@ -171,7 +171,7 @@ fn main() {
         ("other_arc", with(true, true, Some(low_at), None, terrain(vec![arc(1900.0, d, 1, true, true, RIDGE), low_stopped.clone()], TerrainNote::OtherArc { high: false, at_m: low_at, auto: true, hard: true }), true)),
         ("skims", {
             // A crest 95 m high: the low arc passes 1.3 m under it, within the barrel's height.
-            let skim = PlanTerrain { distance_m: d, target_m: 18.4, ground: line(95.0), obstacles: Vec::new(), arcs: vec![arc(400.0, d, 1, true, false, 95.0)], skims: Some((3250.0, ground(3250.0, 95.0))), note: TerrainNote::Skims { high: false, at_m: 3250.0 } };
+            let skim = PlanTerrain { distance_m: d, target_m: 18.4, ground: line(95.0), obstacles: Vec::new(), arcs: vec![arc(400.0, d, 1, true, false, 95.0)], skims: Some((3250.0, ground(3250.0, 95.0))), note: TerrainNote::Skims { high: false, at_m: 3250.0 }, scene: None };
             with(false, true, None, None, skim, true)
         }),
         ("loaded_charge", {

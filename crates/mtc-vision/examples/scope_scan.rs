@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use mtc_dataset::eval::labelled_frames;
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir, sessions};
+use mtc_dataset::{Session, raw_dir, sessions};
 use mtc_vision::FrameView;
 use mtc_vision::map::{CueReader, MapView};
 
@@ -23,7 +23,7 @@ fn main() {
     println!("session,file,lit_fraction,labelled_view");
     for info in sessions().expect("sessions") {
         let id = info.info.id.clone();
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         for meta in &session.frames {
             let image = RgbImage::load_png(&session.frame_path(meta)).expect("frame");
             let view = FrameView::rgb(&image.data, image.width, image.height);

@@ -31,10 +31,10 @@ use std::time::{Duration, Instant};
 use mtc_maps::MapInfo;
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::{ArrowSighting, ClippedBlob, fit_clipped_blob_near, player_arrow_candidates_at};
-use mtc_vision::map::canvas::{DRAG_THRESHOLD_PX, V1Canvas, difference_px};
+use mtc_vision::map::canvas::{DRAG_START_UI_PX, V1Canvas, difference_px};
 use mtc_vision::map::impacts::{Impact, ImpactSighting, ImpactTracker, read_impact_under_at, read_impacts_among_at};
 use mtc_vision::map::swarm::{Swarm, SwarmSpec, SwarmWatch};
-use mtc_vision::map::markers::{MarkerReader, MarkerSighting, minimap_spot_clear};
+use mtc_vision::map::markers::{DrawnLabel, MarkerReader, MarkerSighting, minimap_spot_clear};
 use mtc_vision::map::targets::{MapFrame, Target, TargetBook, TargetEvent};
 use mtc_vision::map::zoom::{Method, Registration, UNZOOMED_HINT, V1Registrar};
 
@@ -60,6 +60,9 @@ const FULL_INPUT_RECENT_MS: u64 = 1500;
 /// V1 gone from the screen this long (ms) was closed, not a cue missed for a frame: the game opens
 /// it again at 1×.
 const REOPEN_GAP_MS: u64 = 80;
+/// After the game set V1 back to 1× with it still on screen, a registration that finds the view
+/// from before comes from a frame captured before that; for this long it is not used.
+const RESET_STALE: Duration = Duration::from_millis(500);
 const SCOPE_INTERVAL_MS: u64 = 200;
 const MINI_INTERVAL_MS: u64 = 500;
 /// While a shot's landing is expected (`expect_impacts`), the minimap and the scope map are read
@@ -126,11 +129,10 @@ const CANVAS_REBASE_PX: f64 = 6.0;
 const CANVAS_REBASE_CHECKS: u32 = 2;
 /// Once the wheel stopped this long ago and no drag is on, V1 stands still while still `SETTLE`ing:
 /// its diamonds then rebase the canvas when it misses them by more than `CANVAS_STILL_REBASE_PX`.
-/// After a fast zoom 1× → 5× the canvas was off by 1.5–5 px in no fixed direction and stayed so
-/// until the next registration at rest (`--v1-log`; the red frame visibly sat off the diamond
-/// after zooming).
-const STILL_AFTER: std::time::Duration = std::time::Duration::from_millis(60);
-const CANVAS_STILL_REBASE_PX: f64 = 1.0;
+/// Long enough not to fire between consecutive notches during normal scrolling, while still
+/// correcting any real drift after a fast zoom before the full registration at rest.
+const STILL_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+const CANVAS_STILL_REBASE_PX: f64 = 1.5;
 /// A diamond this far (px) from where the fit of the others puts it is left out of the fit.
 const FIT_OUTLIER_PX: f64 = 3.0;
 /// Two diamonds fit a scale only this far apart (frame px); closer ones fit the offset alone.
@@ -147,12 +149,11 @@ const DRAG_NOT_TAKEN_READS: u32 = 2;
 /// The canvas is compared with each moving measurement as it was this long before it (ms), for
 /// the summary: the delay that fits best is the game's.
 const CANVAS_DELAYS_MS: [u64; 22] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84];
-/// The game puts a dragged marker on a lattice of this spacing on the ground (m), counted from the
-/// map's centre, at the lattice point nearest the cursor. Lattice fits: 431.7–432.0 cells to the
-/// side on Snowy Fields (6461 recorded frames) and 430.0–430.6 on Normandy Bocage (`--v1-log`),
-/// against 431.9 and 430.3 for 5 m; the phase as from the centre (Normandy 0.12–0.20 of a cell,
-/// 0.14 predicted).
-const MARKER_STEP_M: f64 = 5.0;
+/// The game puts a dragged marker on the markers' lattice, at the point nearest the cursor. Lattice
+/// fits: 431.7–432.0 steps to the side on Snowy Fields (6461 recorded frames) and 430.0–430.6 on
+/// Normandy Bocage (`--v1-log`), against 431.9 and 430.3 for 5 m; the phase as from the centre
+/// (Normandy 0.12–0.20 of a step, 0.14 predicted).
+const MARKER_STEP_M: f64 = mtc_vision::map::targets::LATTICE_M;
 /// At rest, a registration this far (px) from the canvas corrects it.
 const CANVAS_TOLERANCE_PX: f64 = 2.0;
 /// Weight of the newest read in the per-view nudge.
@@ -186,11 +187,21 @@ pub struct MapInput {
     /// The latest right click on V1 away from any marker (placing one): when (ms since start)
     /// and where (frame px); the player's letter is learned from it.
     pub placed: Option<(u64, (f64, f64))>,
+    /// The latest right click on V1, whatever it did: when (ms since start) and where (frame px).
+    pub right_clicked: Option<(u64, (f64, f64))>,
+    /// The latest left click on V1: when the button came up, where it went down and where up.
+    pub left_clicked: Option<mtc_vision::map::targets::LeftClick>,
     /// When the frame read was captured.
     pub captured: Option<Instant>,
+    /// The wheel and drags on V1 reach the canvas (the HUD reads the mouse and the game lets it):
+    /// V1 is then where the canvas is, and its registration checks there first.
+    pub tracked: bool,
 }
 
 struct Library {
+    /// Monotonic generation bumped on every rebuild so stale votes and background thumbnail builds
+    /// cannot index into a newer library's shifted map list.
+    generation: u64,
     maps: Vec<&'static MapInfo>,
     identifier: MapIdentifier,
     /// The maps whose picture is not in the cache, by objective layout alone: one found on screen
@@ -234,15 +245,24 @@ struct CurrentMap {
 
 pub struct MapPipeline {
     /// V1's marker reader, and V2's: at another display configuration each view mapped to the
-    /// reference container shows the markers at its own scale (`set_layout`).
+    /// reference container shows the markers at its own scale (`set_placement`), with label
+    /// templates rendered at that configuration's text size.
     markers: MarkerReader,
     markers_scope: MarkerReader,
+    /// The display configuration and (V1, V2) icon scales the marker readers' templates were
+    /// learned for (`None` at the reference configuration, which uses the built-in templates).
+    marker_templates: Option<(mtc_vision::layout::UiLayout, [f64; 2])>,
     /// The configuration's map icon scale per view, `MapView::ALL` order, and
     /// whether the views come from another configuration than the reference.
     icon_scales: [f64; 3],
     elsewhere: bool,
+    /// The objective icons' scale per view (`objectives::objective_icon_scale`): their own rule.
+    objective_scales: [f64; 3],
+    /// The grid labels' size on V1 against the reference's: they follow the map scale.
+    grid_label_k: f64,
     library: Arc<Mutex<Option<Library>>>,
     vote: MapVote,
+    vote_generation: u64,
     current: Option<CurrentMap>,
     /// The current map was decided by its objective layout (or confirmed by it since) and nothing
     /// seen has contradicted it; released after `HOLD_WITHOUT_VIEW_MS` with no map view.
@@ -254,6 +274,8 @@ pub struct MapPipeline {
     unknown: Option<(u64, u32, bool)>,
     book: TargetBook,
     last_read: [Option<u64>; 3],
+    /// While a marker is dragged (every frame), arrow and impact reads stay at `FULL_INTERVAL_MS`.
+    last_drag_full_ms: Option<u64>,
     last_check: Option<u64>,
     last_attempt: Option<u64>,
     signature: Vec<f32>,
@@ -276,6 +298,9 @@ pub struct MapPipeline {
     on_screen: Option<MapView>,
     /// When input last moved V1 (a wheel notch, the cursor during a pan).
     last_motion: Option<Instant>,
+    /// When the wheel last zoomed V1 (distinct from pan motion so single-diamond rebases do not
+    /// absorb a zoom-step mismatch while zooming).
+    last_wheel: Option<Instant>,
     /// Moving checks in a row the canvas missed the diamonds by more than `CANVAS_REBASE_PX`.
     rebase_streak: u32,
     /// Rebases since start.
@@ -300,6 +325,12 @@ pub struct MapPipeline {
     pending_zoom: Option<MapTransform>,
     /// When another view (or none) replaced V1 on screen (ms), while it stays away.
     full_gone_since: Option<u64>,
+    /// The game is in front, and the window's size and scaling: the game sets V1 back to 1× when
+    /// either changes with it open.
+    foreground: bool,
+    layout: mtc_vision::layout::UiLayout,
+    /// When V1 was last set back while on screen, and the view it had (`RESET_STALE`).
+    reset_from: Option<(Instant, MapTransform)>,
     /// Last click, drag or wheel over V1, or its opening (monotonic ms): `FULL_INPUT_RECENT_MS`.
     last_full_input: Option<u64>,
     /// Map work by view and step since the last report: (view, step, ms, calls).
@@ -317,8 +348,8 @@ pub struct MapPipeline {
     /// 150–200 ms while the arrow turns, which in the loop stalled the readout and the strip at
     /// every minimap read.
     arrow_fit: Worker<(Vec<ClippedBlob>, Option<((f64, f64), f64)>), Option<ArrowSighting>>,
-    /// The view, scale and zoom the fit job was read on.
-    arrow_fit_on: Option<(MapView, f64, f64)>,
+    /// The map id, view, scale and zoom the fit job was read on.
+    arrow_fit_on: Option<(&'static str, MapView, f64, f64)>,
     /// Map identification off the frame loop (about 33 ms a check).
     ident: Worker<IdentJob, IdentResult>,
     /// V1 registration off the frame loop (25–50 ms; the registrar lives on the worker).
@@ -356,7 +387,7 @@ struct IdentJob {
     frame: OwnedFrame,
     view: MapView,
     origin: (i32, i32),
-    /// The configuration's icon scale per view (`MapPipeline::set_placement`), and whether it is
+    /// The objective icons' scale per view (`MapPipeline::set_placement`), and whether it is
     /// another configuration than the reference.
     icon_scales: [f64; 3],
     elsewhere: bool,
@@ -380,6 +411,8 @@ struct IdentResult {
     view: MapView,
     now_ms: u64,
     outcome: IdentOutcome,
+    /// Library generation the outcome was computed against.
+    generation: u64,
     /// Objective letters read on the view (for the statistics).
     letters: usize,
     /// Nothing could be decided yet for want of data: the map library not made yet, or the map
@@ -397,8 +430,12 @@ struct RegisterJob {
     generation: u32,
     /// The canvas the wheel and drags led to: the registration checks around it first.
     prior: Option<MapTransform>,
+    /// The canvas has followed every wheel notch and drag (`MapInput::tracked`).
+    tracked: bool,
     /// A replay's frame time, for the registrar's own pacing (live: the wall clock).
     at: Option<Instant>,
+    /// The grid labels' size against the reference's (`MapPipeline::set_placement`).
+    grid_label_k: f64,
 }
 
 struct RegisterResult {
@@ -407,13 +444,16 @@ struct RegisterResult {
     registration: Option<Registration>,
     /// The frame's unzoomed-hypothesis score.
     unzoomed: Option<f32>,
+    /// What the registration took (ms).
+    ms: f64,
 }
 
 /// Identifies the map on a copied container: by the objective layout, else thumbnail scores for
 /// the vote (V2, V3); a confident match only on V1 (`identify_full`).
-fn identify_job(library: &Mutex<Option<Library>>, job: &IdentJob) -> (IdentOutcome, usize, bool) {
+fn identify_job(library: &Mutex<Option<Library>>, job: &IdentJob) -> (IdentOutcome, usize, bool, u64) {
     let mut guard = library.lock().expect("library lock");
-    let Some(library) = guard.as_mut() else { return (IdentOutcome::Nothing, 0, true) };
+    let Some(library) = guard.as_mut() else { return (IdentOutcome::Nothing, 0, true, 0) };
+    let generation = library.generation;
     let view = job.frame.view();
     let t = MapTransform::fixed(job.view, job.origin);
     library.identifier.set_icon_scales(job.icon_scales, job.elsewhere);
@@ -457,7 +497,7 @@ fn identify_job(library: &Mutex<Option<Library>>, job: &IdentJob) -> (IdentOutco
     if job.decided {
         library.drop_thumbnails();
     }
-    (outcome, letters, waiting)
+    (outcome, letters, waiting, generation)
 }
 
 /// The statistics' view index: 0 minimap, 1 full map, 2 scope map.
@@ -500,7 +540,13 @@ fn register_job(current: &mut Option<(&'static MapInfo, u32, V1Registrar)>, job:
                 (V1Registrar::with_zoom_reference(&full, &zoomed, cell), "in-game reference")
             }
             None => {
-                let img = mtc_maps::load_reference(job.map).expect("cached reference");
+                let img = match mtc_maps::load_reference(job.map) {
+                    Ok(img) => img,
+                    Err(e) => {
+                        log::warn!("V1 registration skipped for {} (reference unreadable: {e})", job.map.id);
+                        return RegisterResult { map: job.map, signature: job.signature, registration: None, unzoomed: None, ms: started.elapsed().as_secs_f64() * 1000.0 };
+                    }
+                };
                 (V1Registrar::new(&MapReference::from_rgba(&job.map.id, size, img.width, img.height, &img.data), cell), "downloaded reference")
             }
         };
@@ -508,11 +554,16 @@ fn register_job(current: &mut Option<(&'static MapInfo, u32, V1Registrar)>, job:
         *current = Some((job.map, job.generation, r));
     }
     let (_, _, registrar) = current.as_mut().expect("registrar");
+    registrar.set_grid_label_scale(job.grid_label_k);
     if let Some(at) = job.at {
         registrar.set_clock(at);
     }
-    let registration = registrar.register_with_prior(&job.frame.view(), job.origin, job.cursor, job.prior);
-    RegisterResult { map: job.map, signature: job.signature, registration, unzoomed: registrar.unzoomed_score() }
+    let started = Instant::now();
+    let registration = match job.prior.filter(|_| job.tracked) {
+        Some(prior) => registrar.register_tracked(&job.frame.view(), job.origin, job.cursor, prior),
+        None => registrar.register_with_prior(&job.frame.view(), job.origin, job.cursor, job.prior),
+    };
+    RegisterResult { map: job.map, signature: job.signature, registration, unzoomed: registrar.unzoomed_score(), ms: started.elapsed().as_secs_f64() * 1000.0 }
 }
 
 /// Canvas against recognition since the last summary.
@@ -579,13 +630,13 @@ struct DragCheck {
 }
 
 impl DragCheck {
-    /// One read: the cursor's distance from the press (px), whether it is on the map, when the
-    /// frame was captured and the hint's reading. True once the game has not picked the marker up.
-    fn read(&mut self, moved_px: f64, on_map: bool, captured: Option<Instant>, dimmed: Option<bool>, now: Instant) -> bool {
+    /// One read: the cursor's distance from the press (interface px), whether it is on the map, when
+    /// the frame was captured and the hint's reading. True once the game has not picked the marker up.
+    fn read(&mut self, moved_ui_px: f64, on_map: bool, captured: Option<Instant>, dimmed: Option<bool>, now: Instant) -> bool {
         if self.taken {
             return false;
         }
-        if self.passed_at.is_none() && moved_px > DRAG_THRESHOLD_PX {
+        if self.passed_at.is_none() && moved_ui_px > DRAG_START_UI_PX {
             self.passed_at = Some(now);
         }
         let after = self.passed_at.zip(captured).is_some_and(|(passed, captured)| captured >= passed);
@@ -627,37 +678,47 @@ struct TrackStats {
 /// CPU peak): with `pace` each is followed by a rest of
 /// `PACE_REST` times its time, so the thread stays under `1 / (1 + PACE_REST)` of a core. Maps
 /// whose thumbnail is not made yet are found by their objective layout alone.
+/// Serializes the scan-and-publish phase of `load_library` so concurrent download threads never
+/// publish out of order, and tags each published library with a monotonic generation.
+static LIBRARY_BUILD: Mutex<()> = Mutex::new(());
+static LIBRARY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn load_library(slot: &Mutex<Option<Library>>, pace: bool) -> Vec<&'static MapInfo> {
     let started = Instant::now();
-    let mut absent = Vec::new();
-    let mut maps = Vec::new();
-    let mut identifier = MapIdentifier::new(&[]);
-    let mut absent_identifier = MapIdentifier::new(&[]);
-    let layout_of = |info: &MapInfo| -> Vec<Objective> {
-        mtc_maps::objectives(&info.id).iter().map(|o| Objective { letter: o.letter.chars().next().expect("letter"), u: o.u, v: o.v }).collect()
-    };
-    let mut to_make: Vec<(usize, &'static MapInfo, u64)> = Vec::new();
-    let mut keys = Vec::new();
-    for info in mtc_maps::all() {
-        let key = match std::fs::read(mtc_maps::reference_path(info)) {
-            Ok(bytes) => mtc_maps::content_hash(&bytes),
-            Err(_) => {
-                absent_identifier.push_thumbnail(None, &layout_of(info));
-                absent.push(info);
-                continue;
-            }
+    let (absent, to_make, generation) = {
+        let _build = LIBRARY_BUILD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut absent = Vec::new();
+        let mut maps = Vec::new();
+        let mut identifier = MapIdentifier::new(&[]);
+        let mut absent_identifier = MapIdentifier::new(&[]);
+        let layout_of = |info: &MapInfo| -> Vec<Objective> {
+            mtc_maps::objectives(&info.id).iter().map(|o| Objective { letter: o.letter.chars().next().expect("letter"), u: o.u, v: o.v }).collect()
         };
-        let saved = std::fs::read(mtc_maps::thumbnail_path(info)).ok().and_then(|bytes| Thumbnail::from_bytes(&bytes, key));
-        if saved.is_none() {
-            to_make.push((maps.len(), info, key));
+        let mut to_make: Vec<(usize, &'static MapInfo, u64)> = Vec::new();
+        let mut keys = Vec::new();
+        for info in mtc_maps::all() {
+            let key = match std::fs::read(mtc_maps::reference_path(info)) {
+                Ok(bytes) => mtc_maps::content_hash(&bytes),
+                Err(_) => {
+                    absent_identifier.push_thumbnail(None, &layout_of(info));
+                    absent.push(info);
+                    continue;
+                }
+            };
+            let saved = std::fs::read(mtc_maps::thumbnail_path(info)).ok().and_then(|bytes| Thumbnail::from_bytes(&bytes, key));
+            if saved.is_none() {
+                to_make.push((maps.len(), info, key));
+            }
+            identifier.push_thumbnail(saved, &layout_of(info));
+            maps.push(info);
+            keys.push(key);
         }
-        identifier.push_thumbnail(saved, &layout_of(info));
-        maps.push(info);
-        keys.push(key);
-    }
-    let count = maps.len();
-    *slot.lock().expect("library lock") = Some(Library { maps, identifier, absent_maps: absent.clone(), absent: absent_identifier, keys, thumbnails_dropped: false, thumbnail_reloads: 0 });
-    log::info!("Map library ready: {count} maps ({} thumbnails from the cache, {:.2} s)", count - to_make.len(), started.elapsed().as_secs_f64());
+        let count = maps.len();
+        let generation = LIBRARY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot.lock().expect("library lock") = Some(Library { generation, maps, identifier, absent_maps: absent.clone(), absent: absent_identifier, keys, thumbnails_dropped: false, thumbnail_reloads: 0 });
+        log::info!("Map library ready: {count} maps ({} thumbnails from the cache, {:.2} s)", count - to_make.len(), started.elapsed().as_secs_f64());
+        (absent, to_make, generation)
+    };
     if to_make.is_empty() {
         return absent;
     }
@@ -674,7 +735,9 @@ fn load_library(slot: &Mutex<Option<Library>>, pace: bool) -> Vec<&'static MapIn
         if let Err(e) = std::fs::write(mtc_maps::thumbnail_path(info), thumbnail.to_bytes(*key)) {
             log::warn!("Thumbnail could not be saved {}: {e}", info.id);
         }
-        if let Some(library) = slot.lock().expect("library lock").as_mut() {
+        if let Some(library) = slot.lock().expect("library lock").as_mut()
+            && library.generation == generation
+        {
             library.identifier.set_thumbnail(*index, thumbnail);
         }
         if pace {
@@ -690,16 +753,16 @@ fn load_library(slot: &Mutex<Option<Library>>, pace: bool) -> Vec<&'static MapIn
 /// finishing none in seven minutes.
 const PARALLEL_DOWNLOADS: usize = 2;
 
-/// Downloads the pictures the cache lacks (`absent`) in the background, `PARALLEL_DOWNLOADS` at a
-/// time, the maps in rotation first, and makes the library again each time one arrives, so a map
-/// is recognised as soon as its picture is in. What could not be downloaded is returned.
-fn download_into(slot: &Mutex<Option<Library>>, mut absent: Vec<&'static MapInfo>) -> Vec<&'static MapInfo> {
+/// Downloads the pictures the cache lacks or has an older one of (`absent`,
+/// `mtc_maps::pictures_wanted`) in the background, `PARALLEL_DOWNLOADS` at a time in their order,
+/// and makes the library again each time one arrives, so a map is recognised as soon as its picture
+/// is in. What could not be downloaded is returned.
+fn download_into(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) -> Vec<&'static MapInfo> {
     if absent.is_empty() {
         return absent;
     }
-    absent.sort_by_key(|m| !m.in_rotation);
     let total = absent.len();
-    log::info!("Map pictures: {total} missing from the cache ({} in rotation), downloading from the map service", absent.iter().filter(|m| m.in_rotation).count());
+    log::info!("Map pictures: {total} to download ({} in rotation)", absent.iter().filter(|m| m.in_rotation).count());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut failed = Vec::new();
@@ -742,7 +805,8 @@ fn live_library() -> Arc<Mutex<Option<Library>>> {
         let slot = library.clone();
         let load = move || {
             // The maps in the cache are usable at once; the rest join as they download.
-            let absent = load_library(&slot, true);
+            load_library(&slot, true);
+            let absent = mtc_maps::pictures_wanted();
             mtc_maps::note_missing(mtc_maps::Kind::Picture, absent.len() as u32);
             let absent = download_into(&slot, absent);
             // The pictures not downloaded are tried again in the background (from mainland China
@@ -757,16 +821,14 @@ fn live_library() -> Arc<Mutex<Option<Library>>> {
 
 /// The map pictures that could not be downloaded, tried again (`retry::delay`) until all are in;
 /// the library is made again whenever one arrives.
-fn retry_references(slot: &Mutex<Option<Library>>, mut absent: Vec<&'static MapInfo>) {
-    absent.sort_by_key(|m| !m.in_rotation);
+fn retry_references(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) {
     retry_until_in(
         absent,
         crate::retry::delay,
         |info| mtc_maps::ensure_reference(info, false).is_ok() && mtc_maps::reference_path(info).is_file(),
         || {
-            let mut absent = load_library(slot, true);
-            absent.sort_by_key(|m| !m.in_rotation);
-            absent
+            load_library(slot, true);
+            mtc_maps::pictures_wanted()
         },
     );
 }
@@ -857,22 +919,86 @@ pub(crate) fn view_name(view: MapView) -> &'static str {
     }
 }
 
+/// The marker labels' physical font size on screen (px): text size 16 scaled by the map's UIScale
+/// (truncated to whole logical px), then by the display scaling (truncated to whole physical px).
+fn marker_label_px(layout: mtc_vision::layout::UiLayout) -> f32 {
+    ((16.0 * layout.game().map_scale()).floor() * layout.d()).floor() as f32
+}
+
+/// Renders exact-size Titillium Web SemiBold marker labels for `placement` on the CPU and teaches
+/// both the full-map and scope-map marker readers their configuration-specific templates. Returns
+/// `(full_count, scope_count)`.
+fn learn_marker_templates(placement: &mtc_vision::layout::Placement, full: &mut MarkerReader, scope: &mut MarkerReader) -> (usize, usize) {
+    let started = Instant::now();
+    let text_px = marker_label_px(placement.layout);
+    let unit_px = placement.layout.game().map_scale() * placement.layout.d();
+    match mtc_overlay::render_marker_labels(text_px, unit_px) {
+        Ok(rendered) => {
+            let labels: Vec<DrawnLabel> = rendered
+                .into_iter()
+                .map(|d| DrawnLabel { text: d.text, width: d.width, height: d.height, rgba: d.rgba, point: d.point })
+                .collect();
+            let n_full = full.learn_labels_for(placement, MapView::Full, &labels);
+            let n_scope = scope.learn_labels_for(placement, MapView::Scope, &labels);
+            log::debug!(
+                "Marker label templates ({}x{}, {}%, {:.0} px): {} full, {} scope ({:.1} ms)",
+                placement.layout.width,
+                placement.layout.height,
+                placement.layout.dpi * 100 / 96,
+                text_px,
+                n_full,
+                n_scope,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            (n_full, n_scope)
+        }
+        Err(e) => {
+            log::warn!("Marker label templates could not be rendered for {}x{}: {e}", placement.layout.width, placement.layout.height);
+            (0, 0)
+        }
+    }
+}
+
 impl MapPipeline {
     /// The display configuration the views come mapped from: each view's map
     /// icons at `Placement::map_icon_scale` (1 at the reference; from the containers found on
     /// screen once they are).
     pub fn set_placement(&mut self, placement: &mtc_vision::layout::Placement) {
         self.elsewhere = !placement.is_reference();
+        self.book.set_clear_all(placement.clear_all());
+        let ui_px = f64::from(placement.layout.dpi) / 96.0 / placement.map_similarity(MapView::Full).s;
+        self.canvas.set_ui_px(ui_px);
+        self.book.set_marker_unit(ui_px * placement.layout.game().map_scale());
+        if std::mem::replace(&mut self.layout, placement.layout) != placement.layout {
+            self.reset_view("the window changed size");
+        }
         let scales = MapView::ALL.map(|v| placement.map_icon_scale(v));
-        if scales != self.icon_scales {
+        let objective_scales = MapView::ALL.map(|v| mtc_vision::map::objectives::objective_icon_scale(placement, v));
+        self.grid_label_k = if placement.is_reference() {
+            1.0
+        } else {
+            placement.layout.grid_label_px() / mtc_vision::layout::UiLayout::REFERENCE.grid_label_px() / placement.map_similarity(MapView::Full).s
+        };
+        let want_templates = (!placement.is_reference()).then_some((placement.layout, [scales[0], scales[1]]));
+        if scales != self.icon_scales || objective_scales != self.objective_scales || want_templates != self.marker_templates {
             self.icon_scales = scales;
-            self.markers = MarkerReader::with_icon_scale(scales[0]);
-            self.markers_scope = MarkerReader::with_icon_scale(scales[1]);
+            self.objective_scales = objective_scales;
+            self.markers = MarkerReader::with_icon_scale(scales[0]).with_objective_scale(objective_scales[0]);
+            self.markers_scope = MarkerReader::with_icon_scale(scales[1]).with_objective_scale(objective_scales[1]);
+            if !placement.is_reference() {
+                learn_marker_templates(placement, &mut self.markers, &mut self.markers_scope);
+            }
+            self.marker_templates = want_templates;
+            self.book.set_objective_scales(objective_scales);
         }
     }
 
     fn icon_scale(&self, view: MapView) -> f64 {
         self.icon_scales[MapView::ALL.iter().position(|&v| v == view).unwrap_or(0)]
+    }
+
+    fn objective_scale(&self, view: MapView) -> f64 {
+        self.objective_scales[MapView::ALL.iter().position(|&v| v == view).unwrap_or(0)]
     }
 
     /// `background`: the run's reference library, loaded once on a thread (live), or one loaded
@@ -890,10 +1016,14 @@ impl MapPipeline {
         Self {
             markers: MarkerReader::new(),
             markers_scope: MarkerReader::new(),
+            marker_templates: None,
             icon_scales: [1.0; 3],
             elsewhere: false,
+            objective_scales: [1.0; 3],
+            grid_label_k: 1.0,
             library,
             vote: MapVote::default(),
+            vote_generation: 0,
             current: None,
             held: false,
             view_seen: None,
@@ -901,6 +1031,7 @@ impl MapPipeline {
             unknown: None,
             book: TargetBook::default(),
             last_read: [None; 3],
+            last_drag_full_ms: None,
             last_check: None,
             last_attempt: None,
             signature: Vec::new(),
@@ -912,6 +1043,7 @@ impl MapPipeline {
             reported_gun: None,
             on_screen: None,
             last_motion: None,
+            last_wheel: None,
             rebase_streak: 0,
             rebases_total: 0,
             frame_delay_ms: FRAME_DELAY_MS,
@@ -924,6 +1056,9 @@ impl MapPipeline {
             canvas_stats: CanvasStats::default(),
             pending_zoom: None,
             full_gone_since: None,
+            foreground: true,
+            layout: mtc_vision::layout::UiLayout::REFERENCE,
+            reset_from: None,
             last_full_input: None,
             lap_totals: Vec::new(),
             opening: 0,
@@ -939,8 +1074,8 @@ impl MapPipeline {
             ident: {
                 let library = library_for_ident;
                 Worker::new(background, "map-ident", move |job: IdentJob| {
-                    let (outcome, letters, waiting) = identify_job(&library, &job);
-                    IdentResult { view: job.view, now_ms: job.now_ms, outcome, letters, waiting }
+                    let (outcome, letters, waiting, generation) = identify_job(&library, &job);
+                    IdentResult { view: job.view, now_ms: job.now_ms, outcome, generation, letters, waiting }
                 })
             },
             register: {
@@ -993,7 +1128,7 @@ impl MapPipeline {
         let (x, y) = t.to_frame(map.0, map.1);
         mtc_maps::objectives(&info.id).iter().find_map(|o| {
             let (ox, oy) = t.to_frame(o.u, o.v);
-            ((x - ox).abs() + (y - oy).abs() <= UNDER_ICON_PX).then(|| o.letter.chars().next()).flatten()
+            ((x - ox).abs() + (y - oy).abs() <= UNDER_ICON_PX * self.objective_scale(MapView::Mini)).then(|| o.letter.chars().next()).flatten()
         })
     }
 
@@ -1018,7 +1153,7 @@ impl MapPipeline {
     pub fn force_map(&mut self, info: &'static MapInfo) {
         self.set_current(info);
         self.forced = true;
-        self.no_reference = mtc_maps::by_id(&info.id).is_none();
+        self.no_reference = mtc_maps::by_id(&info.id).is_none() || (!mtc_maps::reference_path(info).is_file() && mtc_maps::load_game_reference(info).is_none());
         log::info!("Map: {} (given on the command line{})", info.name, if self.no_reference { "; no reference picture: the full map is tracked from the input and must be at 1x when the HUD opens" } else { "" });
     }
 
@@ -1037,8 +1172,9 @@ impl MapPipeline {
             log::info!("Map: {} (chosen in the settings; the full map is tracked from the input and must be at 1x when the HUD opens; a real map recognised takes over)", debug.name);
         } else if self.current.as_ref().is_some_and(|c| c.info.id == debug.id) {
             self.current = None;
-            self.held = false;
+            self.game_ref = None;
             self.no_reference = false;
+            self.clear_map_state();
             log::info!("Map: identified from the screen again (the debug map no longer chosen)");
         }
     }
@@ -1112,18 +1248,25 @@ impl MapPipeline {
     /// A registration against the canvas at rest: a clear disagreement (or no canvas yet) puts
     /// the canvas where recognition says, except that a reference-only read (`weak`) at another
     /// zoom waits for the next fresh registration to agree (`pending_zoom`, the frame left
-    /// unread meanwhile).
-    fn compare_canvas(&mut self, measured: &MapTransform, weak: bool, at: Instant) {
+    /// unread meanwhile). False: the frame shows V1 as it was before the game set it back.
+    fn compare_canvas(&mut self, measured: &MapTransform, weak: bool, at: Instant) -> bool {
         let Some(now) = self.canvas.transform() else {
             self.canvas.correct(*measured, at);
             self.pending_zoom = None;
-            return;
+            return true;
         };
+        if let Some((_, from)) = self.reset_from.filter(|(t, _)| at.saturating_duration_since(*t) < RESET_STALE)
+            && (from.zoom - measured.zoom).abs() < 1e-6
+            && difference_px(measured, &from) <= CANVAS_TOLERANCE_PX
+        {
+            return false;
+        }
+        self.reset_from = None;
         let d = difference_px(measured, &now);
         self.canvas_stats.rest.push(d);
         if d <= CANVAS_TOLERANCE_PX || self.canvas.panning() {
             self.pending_zoom = None;
-            return;
+            return true;
         }
         if weak && (measured.zoom - now.zoom).abs() > 1e-6 {
             let confirmed = self.pending_zoom.is_some_and(|p| (p.zoom - measured.zoom).abs() < 1e-6 && difference_px(&p, measured) <= CANVAS_TOLERANCE_PX);
@@ -1131,13 +1274,14 @@ impl MapPipeline {
                 log::info!("V1 registration {:.1}x disagrees with the canvas {:.1}x: this frame is skipped until the next registration confirms", measured.zoom, now.zoom);
                 self.pending_zoom = Some(*measured);
                 self.canvas_stats.held += 1;
-                return;
+                return true;
             }
         }
         self.pending_zoom = None;
         self.canvas.correct(*measured, at);
         self.canvas_stats.corrections += 1;
         self.canvas_stats.largest_correction = self.canvas_stats.largest_correction.max(d);
+        true
     }
 
     fn report_canvas(&mut self) {
@@ -1212,11 +1356,26 @@ impl MapPipeline {
         self.canvas.at(self.drawn_at()).or(self.canvas.transform())
     }
 
+    /// The V1 canvas state for overlay wheel-zoom follow: newest input timestamp, un-nudged
+    /// transform, and the current frame-px nudge applied to it.
+    pub fn v1_zoom_state(&self) -> Option<(Instant, MapTransform, (f64, f64))> {
+        if self.on_screen != Some(MapView::Full) || !self.scale_known() {
+            return None;
+        }
+        let at = self.drawn_at();
+        let raw = self.canvas.at(at).or(self.canvas.transform())?;
+        let nudge = match self.offsets[view_index(MapView::Full)] {
+            Some(o) if o.on == transform_key(&raw) => (o.dx, o.dy),
+            _ => (0.0, 0.0),
+        };
+        Some((at, raw, nudge))
+    }
+
     /// While V1 is dragged: the moment the marks drawn now are placed for, how far (px: left, up,
     /// right, down) the map can still follow the cursor from there before it stops at its edge
     /// (the canvas origin stays within 0..1 − 1/zoom; a cursor move of d px moves it −d/scale),
-    /// and where and when the button went down (frame px; the map waits for the cursor to pass
-    /// `DRAG_THRESHOLD_PX` from there).
+    /// and where and when the button went down (frame px; the map waits for the cursor to pass a
+    /// threshold from there, `mtc_vision::map::canvas::drag_start`).
     #[allow(clippy::type_complexity)]
     pub fn pan_follow(&self) -> Option<(Instant, (f32, f32, f32, f32), ((f64, f64), Instant))> {
         if self.on_screen != Some(MapView::Full) || !self.canvas.panning() {
@@ -1359,7 +1518,9 @@ impl MapPipeline {
     pub fn wheel(&mut self, notches: f32, cursor: (f64, f64), at: Instant) {
         if self.on_screen == Some(MapView::Full) {
             self.canvas.wheel(notches, cursor, at);
-            self.last_motion = Some(self.now());
+            let now = self.now();
+            self.last_motion = Some(now);
+            self.last_wheel = Some(now);
         }
     }
 
@@ -1451,6 +1612,8 @@ impl MapPipeline {
     /// the marks at the old zoom until two registrations agree (a 1× read against a zoomed canvas
     /// is held for confirmation, `compare_canvas`).
     pub fn see(&mut self, cues: &ViewCues, now_ms: u64) {
+        // A replay's input between frames is timed by the frame it comes with.
+        self.now_ms = now_ms;
         let view = cues.primary();
         if view.is_some() || cues.scoped() {
             self.view_seen = Some(now_ms);
@@ -1469,6 +1632,11 @@ impl MapPipeline {
             }
             if reopened {
                 self.opening += 1;
+                self.canvas.release();
+                self.end_marker_drag();
+                self.last_wheel = None;
+                self.last_motion = None;
+                self.rebase_streak = 0;
             }
             if reopened && let Some(t) = self.canvas.transform().filter(|t| t.zoom > 1.0 + 1e-6 || t.origin != (0.0, 0.0)) {
                 log::info!("V1 reopened: canvas reset from {:.1}x to 1.0x", t.zoom);
@@ -1476,10 +1644,48 @@ impl MapPipeline {
                 self.canvas.correct(MapTransform { zoom: 1.0, origin: (0.0, 0.0), ..t }, now);
                 self.pending_zoom = None;
             }
-        } else if self.full_gone_since.is_none() {
-            self.full_gone_since = Some(now_ms);
+        } else {
+            if self.on_screen == Some(MapView::Full) {
+                self.canvas.release();
+                self.end_marker_drag();
+                self.last_wheel = None;
+                self.last_motion = None;
+                self.rebase_streak = 0;
+            }
+            if self.full_gone_since.is_none() {
+                self.full_gone_since = Some(now_ms);
+            }
         }
         self.on_screen = view;
+    }
+
+    /// Whether the game is in front. When it stops being, the game sets V1 back to the whole map at
+    /// once (V1 stays open), so the canvas does too.
+    pub fn focus(&mut self, foreground: bool) {
+        if std::mem::replace(&mut self.foreground, foreground) && !foreground {
+            self.reset_view("the game lost focus");
+        }
+    }
+
+    /// The game has set V1 back to the whole map while it stays on screen.
+    fn reset_view(&mut self, why: &str) {
+        self.canvas.release();
+        self.last_wheel = None;
+        let Some(t) = self.canvas.transform().filter(|t| t.zoom > 1.0 + 1e-6 || t.origin != (0.0, 0.0)) else { return };
+        log::info!("V1 canvas reset from {:.1}x to 1.0x: {why}", t.zoom);
+        let now = self.now();
+        self.canvas.correct(MapTransform { zoom: 1.0, origin: (0.0, 0.0), ..t }, now);
+        self.pending_zoom = None;
+        self.reset_from = Some((now, t));
+    }
+
+    /// Development: the canvas put where V1 is known to be, as the wheel and drags keep it live (a
+    /// recording has neither).
+    pub fn place_canvas(&mut self, t: MapTransform) {
+        if self.canvas.transform().is_none_or(|c| difference_px(&c, &t) > 1e-6) {
+            let now = self.now();
+            self.canvas.correct(t, now);
+        }
     }
 
     /// The container to read back at `now_ms` (monotonic), if a map view is shown and due.
@@ -1539,14 +1745,14 @@ impl MapPipeline {
             }
         }
         let Some(info) = self.current.as_ref().map(|c| c.info) else { return };
-        if view == MapView::Full && self.v1_moving() {
+        if view == MapView::Full && self.v1_moving() && self.marker_drag.is_none() {
             let t0 = Instant::now();
             self.track_v1(frame, origin);
             self.add_lap("V1", "following motion", t0.elapsed().as_secs_f64() * 1000.0);
             return;
         }
         let transform = match view {
-            MapView::Full => match self.register_full(frame, origin, cursor) {
+            MapView::Full => match self.register_full(frame, origin, cursor, input.tracked) {
                 Some((t, fresh)) => {
                     self.full_at = Some(clock);
                     let method = self.last_method;
@@ -1562,8 +1768,8 @@ impl MapPipeline {
                         self.pending_zoom = None;
                         c
                     } else {
-                        if fresh {
-                            self.compare_canvas(&t, method == Some(Method::Reference), clock);
+                        if fresh && !self.compare_canvas(&t, method == Some(Method::Reference), clock) {
+                            return;
                         }
                         // A registration held for confirmation leaves the frame unread: the canvas
                         // still has the old zoom, and reading the arrow and markers with it put the
@@ -1582,40 +1788,49 @@ impl MapPipeline {
         if view == MapView::Full {
             self.offer_game_reference(frame, origin);
         }
-        // Following a dragged marker: the cheaper pass, every frame; the view stands still, so its
-        // nudge stays (a moving marker would only drag it along).
-        lap("identify and register", &mut t);
-        let candidates = player_arrow_candidates_at(frame, &transform, self.icon_scale(view));
-        match candidates.complete {
-            Some(arrow) => self.take_arrow(arrow, view, transform.scale(), transform.zoom),
-            // An arrow cut by the edge is fitted on the worker; one fit at a time.
-            None if !candidates.clipped.is_empty() && !self.arrow_fit.busy() => {
-                // From the last sighting when it is recent (the global search costs 167 ms a fit
-                // and runs back to back while the arrow stays cut by the edge).
-                let now = self.now();
-                let seed = self.last_arrow.filter(|(.., at)| now.saturating_duration_since(*at) <= ARROW_SEED_MAX_AGE).map(|(a, ..)| (a.map, a.heading_deg));
-                if self.arrow_fit.send((candidates.clipped, seed)) {
-                    self.arrow_fit_on = Some((view, transform.scale(), transform.zoom));
-                }
-                // Inline (replay): back at once.
-                self.collect_arrow_fit();
-            }
-            None => {}
+        // Following a dragged marker: every frame reads its diamonds, while arrow and impact reads
+        // stay at `FULL_INTERVAL_MS` so dragging does not run the full V1 pass at frame rate.
+        let drag_only = view == MapView::Full && self.marker_drag.is_some();
+        let full_pass = !drag_only || self.last_drag_full_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= FULL_INTERVAL_MS);
+        if full_pass && drag_only {
+            self.last_drag_full_ms = Some(now_ms);
         }
+        lap("identify and register", &mut t);
+        let arrow_frame = if full_pass {
+            let candidates = player_arrow_candidates_at(frame, &transform, self.icon_scale(view));
+            match candidates.complete {
+                Some(arrow) => self.take_arrow(arrow, view, transform.scale(), transform.zoom),
+                // An arrow cut by the edge is fitted on the worker; one fit at a time.
+                None if !candidates.clipped.is_empty() && !self.arrow_fit.busy() => {
+                    // From the last sighting when it is recent (the global search costs 167 ms a fit
+                    // and runs back to back while the arrow stays cut by the edge).
+                    let now = self.now();
+                    let seed = self.last_arrow.filter(|(.., at)| now.saturating_duration_since(*at) <= ARROW_SEED_MAX_AGE).map(|(a, ..)| (a.map, a.heading_deg));
+                    if self.arrow_fit.send((candidates.clipped, seed)) {
+                        self.arrow_fit_on = Some((info.id.as_str(), view, transform.scale(), transform.zoom));
+                    }
+                    // Inline (replay): back at once.
+                    self.collect_arrow_fit();
+                }
+                None => {}
+            }
+            crate::diag::note(crate::diag::Event::Health(crate::diag::Health::Arrow(view_index_of(view), candidates.complete.is_some())));
+            candidates.complete.map(|a| a.frame)
+        } else {
+            None
+        };
         lap("arrow", &mut t);
         let markers = if view == MapView::Scope { &self.markers_scope } else { &self.markers };
-        let mut found = if self.marker_drag.is_some() { markers.read_diamonds(frame, &transform) } else { markers.read(frame, &transform) };
+        let objectives = mtc_maps::objectives(&info.id);
+        let icons: Vec<(f64, f64)> = objectives.iter().map(|o| transform.to_frame(o.u, o.v)).collect();
+        let mut found = if self.marker_drag.is_some() { markers.read_diamonds(frame, &transform) } else { markers.read_among(frame, &transform, &icons) };
         // A label on the player's own vehicle icon is a piece of it (a squad's icons are green).
-        if let Some(icon) = candidates.complete.map(|a| a.frame) {
+        if let Some(icon) = arrow_frame {
             found.retain(|s| !markers.label_on_icon(s, icon));
         }
-        {
-            use crate::diag::{Event, Health, note};
-            note(Event::Health(Health::Arrow(view_index_of(view), candidates.complete.is_some())));
-            if view != MapView::Mini && self.marker_drag.is_none() {
-                let whole = found.iter().filter(|m| m.label.as_deref().is_some_and(|l| !l.starts_with(mtc_vision::map::markers::CUT_LETTER))).count();
-                note(Event::Health(Health::Markers(found.len() as u32, whole as u32)));
-            }
+        if view != MapView::Mini && self.marker_drag.is_none() {
+            let whole = found.iter().filter(|m| m.label.as_deref().is_some_and(|l| !l.starts_with(mtc_vision::map::markers::CUT_LETTER))).count();
+            crate::diag::note(crate::diag::Event::Health(crate::diag::Health::Markers(found.len() as u32, whole as u32)));
         }
         lap("markers", &mut t);
         let mut settled = false;
@@ -1626,7 +1841,7 @@ impl MapPipeline {
                     let c = MapView::Full.container();
                     let (left, top) = (c.x + f64::from(origin.0), c.y + f64::from(origin.1));
                     let on_map = cursor.is_some_and(|(x, y)| x >= left && x < left + c.size && y >= top && y < top + c.size);
-                    let moved = cursor.map_or(0.0, |(x, y)| (x - drag.pressed.0).hypot(y - drag.pressed.1));
+                    let moved = cursor.map_or(0.0, |(x, y)| (x - drag.pressed.0).hypot(y - drag.pressed.1)) / self.canvas.ui_px();
                     not_taken = drag.check.read(moved, on_map, input.captured, cues.hint_dimmed, clock);
                 }
                 let seen = found.iter().find(|s| s.complete && s.label.as_deref() == Some(drag.label.as_str())).map(|s| s.frame);
@@ -1666,44 +1881,47 @@ impl MapPipeline {
             client_origin: origin,
             spot_clear: (view == MapView::Mini).then_some(&spot as &dyn Fn((f64, f64)) -> bool),
             placed: if view == MapView::Full { input.placed } else { None },
+            right_clicked: if view == MapView::Full { input.right_clicked } else { None },
+            left_clicked: if view == MapView::Full { input.left_clicked } else { None },
         });
         lap("target book", &mut t);
-        // The objective icons are drawn over the X: an X beside one (often on the minimap) is
-        // read from the part in view.
-        let objectives = mtc_maps::objectives(&info.id);
-        let icons: Vec<(f64, f64)> = objectives.iter().map(|o| transform.to_frame(o.u, o.v)).collect();
-        let x_scale = self.icon_scale(view);
-        let mut sightings = read_impacts_among_at(frame, &transform, &icons, x_scale);
-        // An X mostly under an icon, read from its tips: only near a landing expected now (a
-        // landing's X shows ~2 s), and where no X beside the icon was read.
-        let px_per_m = transform.scale() / info.size_m();
-        let mut under: Vec<(char, ImpactSighting)> = Vec::new();
-        for (o, &icon) in objectives.iter().zip(&icons) {
-            let expected = self.under_all
-                || self.expected.iter().any(|e| {
-                    let (x, y) = transform.to_frame(e.map.0, e.map.1);
-                    (e.from_ms..=e.until_ms).contains(&now_ms) && (x - icon.0).hypot(y - icon.1) <= e.radius_m * px_per_m + UNDER_ICON_PX
-                });
-            if !expected || sightings.iter().any(|s| (s.frame.0 - icon.0).abs() + (s.frame.1 - icon.1).abs() <= UNDER_ICON_PX + 15.0) {
-                continue;
+        if full_pass {
+            // The objective icons are drawn over the X: an X beside one (often on the minimap) is
+            // read from the part in view.
+            let (x_scale, icon_k) = (self.icon_scale(view), self.objective_scale(view));
+            let under_icon_px = UNDER_ICON_PX * icon_k;
+            let mut sightings = read_impacts_among_at(frame, &transform, &icons, x_scale, icon_k);
+            // An X mostly under an icon, read from its tips: only near a landing expected now (a
+            // landing's X shows ~2 s), and where no X beside the icon was read.
+            let px_per_m = transform.scale() / info.size_m();
+            let mut under: Vec<(char, ImpactSighting)> = Vec::new();
+            for (o, &icon) in objectives.iter().zip(&icons) {
+                let expected = self.under_all
+                    || self.expected.iter().any(|e| {
+                        let (x, y) = transform.to_frame(e.map.0, e.map.1);
+                        (e.from_ms..=e.until_ms).contains(&now_ms) && (x - icon.0).hypot(y - icon.1) <= e.radius_m * px_per_m + under_icon_px
+                    });
+                if !expected || sightings.iter().any(|s| (s.frame.0 - icon.0).abs() + (s.frame.1 - icon.1).abs() <= under_icon_px + 15.0) {
+                    continue;
+                }
+                if let Some(s) = read_impact_under_at(frame, &transform, icon, &icons, x_scale, icon_k) {
+                    under.push((o.letter.chars().next().unwrap_or('?'), s));
+                }
             }
-            if let Some(s) = read_impact_under_at(frame, &transform, icon, &icons, x_scale) {
-                under.push((o.letter.chars().next().unwrap_or('?'), s));
+            sightings.extend(under.iter().map(|&(_, s)| s));
+            if view == MapView::Mini {
+                self.last_mini = Some(transform);
             }
+            for impact in self.impacts.observe(now_ms, &transform, &sightings) {
+                let (x, y) = transform.to_frame(impact.map.0, impact.map.1);
+                let note = under.iter().find(|(_, s)| (s.frame.0 - x).hypot(s.frame.1 - y) < 1.0).map(|(letter, s)| format!(" (under objective {letter}'s icon, {:.0}% of the arms seen)", s.arms * 100.0));
+                self.report_impact(&impact, view, info, note.as_deref().unwrap_or(""));
+                self.new_impacts.push(impact);
+            }
+            lap("impacts", &mut t);
+            self.swarms.observe(now_ms, frame, &transform, info.size_m(), 30.0 * x_scale);
+            lap("bomblets", &mut t);
         }
-        sightings.extend(under.iter().map(|&(_, s)| s));
-        if view == MapView::Mini {
-            self.last_mini = Some(transform);
-        }
-        for impact in self.impacts.observe(now_ms, &transform, &sightings) {
-            let (x, y) = transform.to_frame(impact.map.0, impact.map.1);
-            let note = under.iter().find(|(_, s)| (s.frame.0 - x).hypot(s.frame.1 - y) < 1.0).map(|(letter, s)| format!(" (under objective {letter}'s icon, {:.0}% of the arms seen)", s.arms * 100.0));
-            self.report_impact(&impact, view, info, note.as_deref().unwrap_or(""));
-            self.new_impacts.push(impact);
-        }
-        lap("impacts", &mut t);
-        self.swarms.observe(now_ms, frame, &transform, info.size_m(), 30.0 * x_scale);
-        lap("bomblets", &mut t);
         let view_key = view_name(view);
         for &(name, ms) in &laps {
             self.add_lap(view_key, name, ms);
@@ -1748,7 +1966,9 @@ impl MapPipeline {
     /// and scale it was read on.
     fn collect_arrow_fit(&mut self) {
         let Some(arrow) = self.arrow_fit.take() else { return };
-        if let (Some(arrow), Some((view, scale, zoom))) = (arrow, self.arrow_fit_on.take()) {
+        if let (Some(arrow), Some((map_id, view, scale, zoom))) = (arrow, self.arrow_fit_on.take())
+            && self.current.as_ref().is_some_and(|c| c.info.id == map_id)
+        {
             self.take_arrow(arrow, view, scale, zoom);
         }
     }
@@ -1761,10 +1981,17 @@ impl MapPipeline {
         let held = matches!(result.outcome, IdentOutcome::Held(_));
         let decided = match result.outcome {
             IdentOutcome::Decided(m, info) => Some((m, info)),
-            IdentOutcome::Scores(scores) => self.vote.push(scores).and_then(|m| {
-                let guard = self.library.lock().expect("library lock");
-                guard.as_ref().map(|l| (m, l.maps[m.index]))
-            }),
+            IdentOutcome::Scores(scores) => {
+                if result.generation != self.vote_generation {
+                    self.vote.clear();
+                    self.vote_generation = result.generation;
+                }
+                self.vote.push(scores).and_then(|m| {
+                    let guard = self.library.lock().expect("library lock");
+                    let l = guard.as_ref().filter(|l| l.generation == result.generation)?;
+                    l.maps.get(m.index).map(|&info| (m, info))
+                })
+            }
             IdentOutcome::Held((matched, elsewhere)) => {
                 // Tried again at the undecided rate (the layout may decide a moment later); told at
                 // most once a recheck interval.
@@ -1807,6 +2034,7 @@ impl MapPipeline {
     /// transform become the ones to compare and draw with.
     fn collect_registration(&mut self) {
         let Some(result) = self.register.take() else { return };
+        self.add_lap("V1", "registration on its thread", result.ms);
         if self.current.as_ref().is_none_or(|c| c.info.id != result.map.id) {
             return;
         }
@@ -1869,7 +2097,7 @@ impl MapPipeline {
             return;
         }
         self.last_attempt = Some(now_ms);
-        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view: MapView::Full, origin, icon_scales: self.icon_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some(), current: self.current_id() });
+        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view: MapView::Full, origin, icon_scales: self.objective_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some(), current: self.current_id() });
         self.collect_ident();
     }
 
@@ -1885,7 +2113,7 @@ impl MapPipeline {
         }
         self.last_attempt = Some(now_ms);
         // The objective layout decides at once; the thumbnail vote is the fallback.
-        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view, origin, icon_scales: self.icon_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some(), current: self.current_id() });
+        self.ident.send(IdentJob { frame: OwnedFrame::copy(frame), view, origin, icon_scales: self.objective_scales, elsewhere: self.elsewhere, now_ms, decided: self.current.is_some(), current: self.current_id() });
         self.collect_ident();
     }
 
@@ -1936,27 +2164,44 @@ impl MapPipeline {
         }
     }
 
-    /// `info` becomes the map: what was known about the last one goes.
-    fn set_current(&mut self, info: &'static MapInfo) {
-        self.current = Some(CurrentMap { info });
-        self.game_ref = Some(GameReference::for_map(info));
+    /// Clears all per-map transient state when switching maps or dropping the debug map.
+    fn clear_map_state(&mut self) {
+        self.held = false;
+        self.held_told = None;
         self.last_unzoomed = None;
         self.fresh_registration = false;
         self.last_method = None;
         self.book.reset();
-        self.book.set_objectives(mtc_maps::objectives(&info.id).iter().map(|o| (o.u, o.v)).collect());
         self.gun = None;
         self.reported_gun = None;
+        self.last_arrow = None;
+        self.arrow_fit_on = None;
+        self.marker_drag = None;
+        self.marker_sample = None;
         self.signature.clear();
         self.full_transform = None;
         self.full_at = None;
         self.offsets = [None; 3];
-        self.canvas = V1Canvas::default();
+        self.canvas.forget();
+        self.last_motion = None;
+        self.last_wheel = None;
         self.pending_zoom = None;
+        self.reset_from = None;
+        self.rebase_streak = 0;
         self.vote.clear();
         self.impacts = ImpactTracker::default();
         self.new_impacts.clear();
         self.swarms = SwarmWatch::default();
+    }
+
+    /// `info` becomes the map: what was known about the last one goes.
+    fn set_current(&mut self, info: &'static MapInfo) {
+        self.current = Some(CurrentMap { info });
+        self.game_ref = Some(GameReference::for_map(info));
+        self.clear_map_state();
+        self.book.set_objectives(mtc_maps::objectives(&info.id).iter().map(|o| (o.u, o.v)).collect());
+        // The debug map's size is measured off its signs, not exact enough for the lattice.
+        self.book.set_map_size((info.id != mtc_maps::debug_map().id).then(|| info.size_m()));
     }
 
     /// The nudge that puts the remembered markers on the diamonds just read on `t`: the median of
@@ -2020,11 +2265,17 @@ impl MapPipeline {
                 && let Some((k, _)) = fit
             {
                 let then = now.checked_sub(std::time::Duration::from_millis(CANVAS_DELAYS_MS[k])).unwrap_or(now);
-                let measured = MapTransform { left: seed.left, top: seed.top, size: seed.size, ..transform };
-                if self.canvas.rebase(measured, then, now) {
-                    self.track_stats.rebases += 1;
-                    self.rebases_total += 1;
-                    self.rebase_streak = 0;
+                let zooming = self.last_wheel.is_some_and(|w| now.saturating_duration_since(w) < STILL_AFTER);
+                if let Some(at_k) = self.canvas.at(then).map(|t| MapTransform { left: container.left, top: container.top, size: container.size, ..t })
+                    && let Some((fitted, scale_known, _)) = fit_robust(&pairs, &at_k, zooming)
+                    && scale_known
+                {
+                    let measured = MapTransform { left: seed.left, top: seed.top, size: seed.size, ..fitted };
+                    if self.canvas.rebase(measured, then, now) {
+                        self.track_stats.rebases += 1;
+                        self.rebases_total += 1;
+                        self.rebase_streak = 0;
+                    }
                 }
             }
         }
@@ -2065,7 +2316,7 @@ impl MapPipeline {
 
     /// The V1 registration of `frame`, and whether it was made afresh (not the last one again for an
     /// unchanged picture). A held zoom (`pending_zoom`) asks for a fresh one every time.
-    fn register_full(&mut self, frame: &FrameView, origin: (i32, i32), cursor: Option<(f64, f64)>) -> Option<(MapTransform, bool)> {
+    fn register_full(&mut self, frame: &FrameView, origin: (i32, i32), cursor: Option<(f64, f64)>, tracked: bool) -> Option<(MapTransform, bool)> {
         if self.no_reference {
             return Some(self.input_registration(origin));
         }
@@ -2088,7 +2339,7 @@ impl MapPipeline {
         // read waits for it (markers and arrow come with the next read on the same picture).
         let map = self.current.as_ref()?.info;
         let prior = self.canvas.transform();
-        if self.register.send(RegisterJob { frame: OwnedFrame::copy(frame), origin, cursor, map, signature, generation: self.reference_generation, prior, at: self.replay_base.map(|_| self.now()) }) {
+        if self.register.send(RegisterJob { frame: OwnedFrame::copy(frame), origin, cursor, map, signature, generation: self.reference_generation, prior, tracked, at: self.replay_base.map(|_| self.now()), grid_label_k: self.grid_label_k }) {
             self.fresh_registration = false;
             // Inline (replay): back at once.
             self.collect_registration();
@@ -2275,7 +2526,7 @@ mod tests {
     /// 1000 m apart, as the signs are.
     #[test]
     fn the_debug_map_puts_the_distance_signs_1000_m_apart() {
-        let session = mtc_dataset::datasets_dir().join("raw/20261117-135421/frames");
+        let session = mtc_dataset::raw_dir().join("20261117-135421/frames");
         if !session.is_dir() {
             return;
         }
@@ -2289,7 +2540,8 @@ mod tests {
             assert_eq!(c.primary(), Some(MapView::Full), "{file}");
             pipeline.process(&view, MapView::Full, &c, (0, 34), None, MapInput::default(), 0);
             let gun = pipeline.arrow().expect("arrow").map;
-            (gun.0 * 4788.0, gun.1 * 4788.0)
+            let side = mtc_maps::debug_map().size_m();
+            (gun.0 * side, gun.1 * side)
         };
         let (a, b) = (gun_at("000168697.png"), gun_at("000269989.png"));
         assert!((b.0 - a.0 - 1000.0).abs() < 3.0 && (b.1 - a.1).abs() < 3.0, "{a:?} {b:?}");
@@ -2299,7 +2551,7 @@ mod tests {
     /// real map identified takes over and says so once.
     #[test]
     fn the_debug_map_chosen_in_the_settings_gives_way_to_a_real_map() {
-        let session = mtc_dataset::datasets_dir().join("raw/20261117-135421/frames");
+        let session = mtc_dataset::raw_dir().join("20261117-135421/frames");
         if !session.is_dir() {
             return;
         }
@@ -2312,7 +2564,8 @@ mod tests {
             let c = cues.read(&view, (0, 34));
             pipeline.process(&view, MapView::Full, &c, (0, 34), None, MapInput::default(), 0);
             let gun = pipeline.arrow().expect("arrow").map;
-            (gun.0 * 4788.0, gun.1 * 4788.0)
+            let side = mtc_maps::debug_map().size_m();
+            (gun.0 * side, gun.1 * side)
         };
         let (a, b) = (gun_at("000168697.png"), gun_at("000269989.png"));
         assert!((b.0 - a.0 - 1000.0).abs() < 3.0 && (b.1 - a.1).abs() < 3.0, "{a:?} {b:?}");
@@ -2343,6 +2596,40 @@ mod tests {
         assert_eq!((t.left, t.top, t.size), { let f = MapTransform::fixed(MapView::Full, (0, 34)); (f.left, f.top, f.size) });
     }
 
+    /// The game sets V1 back to 1× when it loses focus and when its window changes size, with V1
+    /// staying open: the next frame is read at 1×. A registration of a frame captured before that
+    /// does not put the old view back.
+    #[test]
+    fn v1_is_back_at_1x_once_the_game_lost_focus_or_its_window_changed_size() {
+        let cue = ViewCues { ping_score: 1.0, m_key_score: 0.0, scope_black: 0.0, scope_lit: 0.0, remove_hint_lead: 0.0, hint_dimmed: None, m_key_min: 0.5 };
+        let zoomed = MapTransform::zoomed(MapView::Full, (0, 34), 5.0, (0.4, 0.3));
+        let whole = |p: &MapPipeline| p.canvas.transform().map(|t| (t.zoom, t.origin)) == Some((1.0, (0.0, 0.0)));
+        let mut pipeline = MapPipeline::new(false);
+        pipeline.replay_clock(Instant::now());
+        pipeline.see(&cue, 0);
+        pipeline.canvas.correct(zoomed, pipeline.now());
+        pipeline.focus(true);
+        assert!(!whole(&pipeline), "still in front: the view stays");
+        pipeline.canvas.press((1200.0, 700.0), false, pipeline.now());
+        pipeline.focus(false);
+        assert!(whole(&pipeline) && !pipeline.canvas.panning());
+        // The frame on its way then still shows 5×; one later showing 5× is a view zoomed again.
+        let old = MapTransform { origin: (0.4003, 0.3), ..zoomed };
+        assert!(!pipeline.compare_canvas(&old, false, pipeline.now() + Duration::from_millis(60)));
+        assert!(whole(&pipeline));
+        assert!(pipeline.compare_canvas(&zoomed, false, pipeline.now() + Duration::from_secs(2)));
+        assert!(!whole(&pipeline));
+        // Back in front, then out again at 1×: nothing to set back.
+        pipeline.focus(true);
+        assert!(!whole(&pipeline));
+
+        let placement = |width, height| mtc_vision::layout::Placement::new((0, 34), mtc_vision::layout::UiLayout { width, height, dpi: 144 });
+        pipeline.set_placement(&placement(2560, 1334));
+        assert!(!whole(&pipeline), "the same window size");
+        pipeline.set_placement(&placement(1920, 1009));
+        assert!(whole(&pipeline));
+    }
+
     #[test]
     fn diamonds_give_the_v1_transform() {
         let truth = MapTransform::zoomed(MapView::Full, (0, 34), 2.37, (0.31, 0.42));
@@ -2353,6 +2640,9 @@ mod tests {
         assert!(scale_known);
         assert!((t.zoom - 2.37).abs() < 1e-9 && (t.origin.0 - 0.31).abs() < 1e-9 && (t.origin.1 - 0.42).abs() < 1e-9);
         // One diamond: the offset at the seed's scale, which is not known while the zoom changes.
+        let (_, known_zooming, _) = fit_robust(&pairs[..1], &truth, true).expect("one diamond zooming");
+        let (_, known_panning, _) = fit_robust(&pairs[..1], &truth, false).expect("one diamond panning");
+        assert!(!known_zooming && known_panning);
         let seed = MapTransform::zoomed(MapView::Full, (0, 34), 2.37, (0.2, 0.2));
         let (t, scale_known) = fit_transform(&pairs[..1], &seed, true).expect("fit");
         assert!(!scale_known);
@@ -2362,6 +2652,30 @@ mod tests {
         // A pairing that implies a zoom outside 1–5 (two diamonds swapped) is a mismatch.
         let wrong = [(marks[0], pairs[1].1), (marks[1], pairs[0].1)];
         assert!(fit_transform(&wrong, &seed, true).is_none());
+    }
+
+    #[test]
+    fn non_reference_placement_learns_marker_templates() {
+        let mut pipeline = MapPipeline::new(true);
+        let ref_p = mtc_vision::layout::Placement::new((0, 34), mtc_vision::layout::UiLayout::REFERENCE);
+        pipeline.set_placement(&ref_p);
+        assert!(pipeline.marker_templates.is_none(), "reference uses built-in templates");
+
+        for (w, h, dpi, expect_px) in [(1280, 720, 96, 14.0), (2560, 1369, 96, 18.0), (2560, 1440, 120, 21.0), (2560, 1299, 192, 28.0)] {
+            let layout = mtc_vision::layout::UiLayout { width: w, height: h, dpi };
+            let other = mtc_vision::layout::Placement::new((0, 23), layout);
+            assert_eq!(marker_label_px(layout), expect_px, "{w}x{h} dpi {dpi}");
+            let mut full = MarkerReader::with_icon_scale(other.map_icon_scale(MapView::Full));
+            let mut scope = MarkerReader::with_icon_scale(other.map_icon_scale(MapView::Scope));
+            let (n_full, n_scope) = learn_marker_templates(&other, &mut full, &mut scope);
+            assert!(n_full >= 40 && n_scope >= 40, "{w}x{h} dpi {dpi}: full={n_full}, scope={n_scope}");
+            pipeline.set_placement(&other);
+            assert_eq!(pipeline.marker_templates, Some((layout, [other.map_icon_scale(MapView::Full), other.map_icon_scale(MapView::Scope)])));
+        }
+
+        // Switching back to reference restores the built-in templates.
+        pipeline.set_placement(&ref_p);
+        assert!(pipeline.marker_templates.is_none());
     }
 }
 

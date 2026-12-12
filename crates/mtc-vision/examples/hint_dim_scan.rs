@@ -5,13 +5,13 @@
 //!     cargo run --release -p mtc-vision --example hint_dim_scan [session...]
 
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::layout::{Placement, UiLayout};
 use mtc_vision::map::{CueReader, MapView};
 
 fn main() {
-    let raw = datasets_dir().join("raw");
+    let raw = raw_dir();
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     let mut ids: Vec<String> = std::fs::read_dir(&raw).expect("datasets").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     ids.sort();

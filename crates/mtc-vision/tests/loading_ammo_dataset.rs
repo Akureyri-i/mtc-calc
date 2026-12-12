@@ -87,7 +87,7 @@ fn weapons_and_shells_match_the_data() {
         // As the HUD before it has decided the weapon: the card names compared with what the
         // cards of the weapons the label names can show, the weapon told by label and cards.
         let label_weapons = text.as_deref().map(|t| data.label_weapons(t)).unwrap_or_default();
-        let texts = read_card_texts_among(&view, origin, &menu, &reader, &|| data.card_velocities(&label_weapons), &|v| data.card_texts(&label_weapons, v));
+        let texts = read_card_texts_among(&view, origin, &menu, &reader, &|| data.card_velocities(&label_weapons), &|v| data.card_texts(&label_weapons, v), &mtc_vision::layout::Screen { view, placement: mtc_vision::layout::Placement::new(origin, mtc_vision::layout::UiLayout::REFERENCE) });
         micros.push(started.elapsed().as_micros());
         let names: Vec<&str> = texts.iter().filter_map(|t| t.name.as_deref()).collect();
         let found = text.as_deref().and_then(|t| data.weapon_for_label_and_cards(t, &names));

@@ -2,7 +2,7 @@
 //! file,t_ms,view,zoom,count,markers (label@u:v[*incomplete] ...),arrow (u:v:heading:mounted),read_us,diamonds_us
 //!   cargo run --release -p mtc-vision --example marker_scan <session-id> <map-id> [from-ms to-ms]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::find_player_arrow_at;
 use mtc_vision::map::markers::MarkerReader;
@@ -11,7 +11,7 @@ use mtc_vision::map::{CueReader, MapReference, MapTransform, MapView};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let session = Session::open(datasets_dir().join("raw").join(&args[1])).expect("session");
+    let session = Session::open(raw_dir().join(&args[1])).expect("session");
     let info = mtc_maps::by_id(&args[2]).expect("map id");
     let img = mtc_maps::load_reference(info).expect("reference");
     let reference = MapReference::from_rgba(&info.id, info.size_m(), img.width, img.height, &img.data);

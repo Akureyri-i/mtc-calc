@@ -1,14 +1,16 @@
 //! Non-activating top-most popup windows: click-through ones for guidance drawn over the game,
 //! and interactive ones that take clicks without taking focus (the game keeps the keyboard).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Once;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
-/// WM_MOUSELEAVE (winuser.h; not exported by the windows crate).
+/// WM_MOUSELEAVE, WM_CAPTURECHANGED, WM_CANCELMODE (winuser.h).
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_CANCELMODE: u32 = 0x001F;
 use windows::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, IDC_ARROW, LoadCursorW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
@@ -34,10 +36,14 @@ pub enum Mouse {
     Leave(HWND),
     Down(HWND, i32, i32),
     Up(HWND, i32, i32),
+    Cancel(HWND),
 }
 
 thread_local! {
     static MOUSE: RefCell<Vec<Mouse>> = const { RefCell::new(Vec::new()) };
+    /// Set around our own `ReleaseCapture` in `WM_LBUTTONUP` so its synchronous
+    /// `WM_CAPTURECHANGED` does not enqueue a `Cancel` ahead of `Up`.
+    static RELEASING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Mouse input received since the last call (this thread's windows).
@@ -85,11 +91,20 @@ unsafe extern "system" fn interactive_wndproc(hwnd: HWND, msg: u32, wparam: WPAR
         }
         WM_LBUTTONUP => {
             let (x, y) = point(lparam);
+            RELEASING.with(|r| r.set(true));
             unsafe {
                 let _ = ReleaseCapture();
             }
+            RELEASING.with(|r| r.set(false));
             MOUSE.with(|m| m.borrow_mut().push(Mouse::Up(hwnd, x, y)));
             LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let keeping = msg == WM_CAPTURECHANGED && HWND(lparam.0 as *mut _) == hwnd;
+            if !RELEASING.with(Cell::get) && !keeping {
+                MOUSE.with(|m| m.borrow_mut().push(Mouse::Cancel(hwnd)));
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -208,6 +223,33 @@ pub fn pump_messages() {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SendMessageW};
+
+    #[test]
+    fn button_up_does_not_emit_cancel_before_up() {
+        let hwnd = create_interactive(120, 40).expect("interactive window");
+        let _ = take_mouse();
+        let pos = LPARAM(((12i32 & 0xFFFF) | ((8i32 & 0xFFFF) << 16)) as isize);
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(pos));
+            let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(pos));
+        }
+        assert_eq!(take_mouse(), vec![Mouse::Down(hwnd, 12, 8), Mouse::Up(hwnd, 12, 8)]);
+
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(pos));
+            let _ = SendMessageW(hwnd, WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(take_mouse(), vec![Mouse::Down(hwnd, 12, 8), Mouse::Cancel(hwnd)]);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

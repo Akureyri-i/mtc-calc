@@ -4,14 +4,14 @@
 //!   cargo run --release -p mtc-vision --example v1_fixed_score -- <session-id> <map-id> [reference.png]
 //! A reference image given replaces the map's (e.g. one made from the game's own V1).
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::map::zoom::ReferenceMatcher;
 use mtc_vision::map::{CueReader, MapReference, MapTransform, MapView};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let session = Session::open(datasets_dir().join("raw").join(&args[1])).expect("session");
+    let session = Session::open(raw_dir().join(&args[1])).expect("session");
     let info = mtc_maps::by_id(&args[2]).expect("map id");
     let reference = match args.get(3) {
         Some(path) => {

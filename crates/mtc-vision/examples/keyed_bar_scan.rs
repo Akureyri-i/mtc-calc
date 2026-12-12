@@ -3,7 +3,7 @@
 //! Reference configuration only (2560x1334 at 150 %). Seconds from the session's first frame.
 //!   cargo run --release -p mtc-vision --example keyed_bar_scan -- <session> [<session> ...]
 use mtc_dataset::image::RgbImage;
-use mtc_dataset::{Session, datasets_dir};
+use mtc_dataset::{Session, raw_dir};
 use mtc_vision::FrameView;
 use mtc_vision::aim::{AimReader, AimResult};
 use mtc_vision::bar::BarReader;
@@ -12,7 +12,7 @@ use mtc_vision::loading::{gunner_bar_bags, gunner_bar_highlight, gunner_bar_key_
 fn main() {
     let bar = BarReader::new();
     for id in std::env::args().skip(1) {
-        let session = Session::open(datasets_dir().join("raw").join(&id)).expect("session");
+        let session = Session::open(raw_dir().join(&id)).expect("session");
         let t0 = session.frames.first().map_or(0, |m| m.t_ms);
         let mut aim = AimReader::new();
         let mut label_x = None;
@@ -22,7 +22,7 @@ fn main() {
             let c = meta.geometry.client_in_frame();
             let origin = (c.x, c.y);
             match aim.read(&view, origin) {
-                AimResult::Read(r) => label_x = Some(r.label_x),
+                AimResult::Read(r) => label_x = Some(r.anchor_x),
                 AimResult::Unreadable { label_x: x, .. } => label_x = Some(x),
                 AimResult::Absent => {}
             }

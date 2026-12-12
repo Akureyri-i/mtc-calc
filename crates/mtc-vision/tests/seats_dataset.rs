@@ -9,6 +9,8 @@
 use mtc_dataset::eval::{Tally, labelled_frames};
 use mtc_dataset::labels::{SeatKind as LabelKind, SeatRowLabel};
 use mtc_vision::FrameView;
+use mtc_vision::game_ui::SeatColumn;
+use mtc_vision::layout::{Placement, UiLayout};
 use mtc_vision::seats::{SeatKind, SeatMenu, SeatReader};
 
 fn kind(k: LabelKind) -> SeatKind {
@@ -19,6 +21,11 @@ fn kind(k: LabelKind) -> SeatKind {
         LabelKind::Loader => SeatKind::Loader,
         LabelKind::Passenger => SeatKind::Passenger,
     }
+}
+
+fn placement(f: &mtc_dataset::FrameMeta) -> Placement {
+    let c = f.geometry.client_in_frame();
+    Placement::new((c.x, c.y), UiLayout { width: c.width as u32, height: c.height as u32, dpi: f.geometry.dpi })
 }
 
 fn describe(menu: &Option<SeatMenu>) -> String {
@@ -57,9 +64,8 @@ fn seat_menu_matches_labels() {
             let Some(own) = truth.iter().find(|r| r.me && matches!(r.kind, LabelKind::Gunner | LabelKind::Loader)) else { continue };
             let image = f.image().expect("frame image");
             let view = FrameView::rgb(&image.data, image.width, image.height);
-            let c = f.meta.geometry.client_in_frame();
-            let client = (c.x, c.y, c.width as u32, c.height as u32);
-            if let Some(menu) = reader.read(&view, client)
+            let placement = placement(&f.meta);
+            if let Some(menu) = reader.read(&view, &placement, &SeatColumn::ALL)
                 && reader.learn(&view, &menu, kind(own.kind))
             {
                 learned_from = Some(f.id());
@@ -73,9 +79,8 @@ fn seat_menu_matches_labels() {
             let truth = f.label.seats.as_ref().expect("filtered");
             let image = f.image().expect("frame image");
             let view = FrameView::rgb(&image.data, image.width, image.height);
-            let c = f.meta.geometry.client_in_frame();
-            let client = (c.x, c.y, c.width as u32, c.height as u32);
-            let menu = rows_ok.time(|| reader.read(&view, client));
+            let placement = placement(&f.meta);
+            let menu = rows_ok.time(|| reader.read(&view, &placement, &SeatColumn::ALL));
             let read: Vec<(SeatKind, bool)> = menu.iter().flat_map(|m| m.rows.iter().map(|r| (r.kind, r.taken))).collect();
             let want: Vec<(SeatKind, bool)> = truth.iter().map(|r| (kind(r.kind), r.occupied)).collect();
             rows_ok.check(&f.id(), read == want, || format!("read {} vs {}", describe(&menu), describe_label(truth)));

@@ -121,8 +121,8 @@ fn main() {
             distance_m: 2069.4,
             height_m: 42.7,
             azimuth: aim.map_or(297.77, |(_, a)| a),
-            low: Some(PanelArc { elevation: aim.map_or(12.98, |(e, _)| e), time_of_flight: 9.1, active: arc_auto != Some(false), beyond_reach: false }),
-            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: arc_auto == Some(false), beyond_reach: true }),
+            low: Some(PanelArc { elevation: aim.map_or(12.98, |(e, _)| e), time_of_flight: 9.1, active: arc_auto != Some(false), beyond_reach: false, airburst_short: false }),
+            high: Some(PanelArc { elevation: 71.40, time_of_flight: 44.6, active: arc_auto == Some(false), beyond_reach: true, airburst_short: false }),
         }),
         shell: full.then(|| "M107".into()),
         load: if full { PanelLoad::Loaded } else { PanelLoad::Empty },
@@ -145,6 +145,7 @@ fn main() {
         shell_kind: full.then(|| "HE".into()),
         charge_menu: full.then(|| charge_state(args.iter().position(|a| a == "--charge").and_then(|i| args.get(i + 1)).map(String::as_str))),
         arc_auto,
+        no_disperse: false,
     };
     // The shell's name as the list makes it: picked by hand shows the pick; no gun, unknown.
     let panel = match args.iter().position(|a| a == "--menu").and_then(|i| args.get(i + 1)).map(String::as_str) {
@@ -203,6 +204,7 @@ fn main() {
             pred: !impact,
             flight: true,
             flight_view: if impact { mtc_overlay::FlightView::Map } else { mtc_overlay::FlightView::Terrain },
+            scenery: !impact,
             mode: if impact { mtc_overlay::ToleranceMode::Impact } else { mtc_overlay::ToleranceMode::Angle },
             angle: (0.05, 0.05),
             impact: (5.0, 3.0),
@@ -432,8 +434,11 @@ fn sample_card(kind: &str, distance: f32, v: f32, high: bool, charge: Option<(&s
         path,
         salvo: false,
         blast: Some((20.7, 49.7)),
+        zone: None,
+        no_disperse: false,
         azimuth: 30.0,
         top: None,
+        scene: None,
         shells: shells
             .iter()
             .map(|&(share, landed)| mtc_overlay::FlightShell { fired_at: now - std::time::Duration::from_secs_f32(share * time_s), time_s, landed, offset_m: (0.0, 0.0), window_s: 0.0 })

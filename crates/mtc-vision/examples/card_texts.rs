@@ -34,7 +34,7 @@ fn main() {
         let weapons = ammo.label_weapons(&weapon_label);
         let glyphs: Vec<String> = read_card_texts(&view, (o.x, o.y), &menu, &reader).iter().map(|t| t.name.clone().unwrap_or_else(|| "-".into())).collect();
         let started = std::time::Instant::now();
-        let matched = read_card_texts_among(&view, (o.x, o.y), &menu, &reader, &|| ammo.card_velocities(&weapons), &|v| ammo.card_texts(&weapons, v));
+        let matched = read_card_texts_among(&view, (o.x, o.y), &menu, &reader, &|| ammo.card_velocities(&weapons), &|v| ammo.card_texts(&weapons, v), &mtc_vision::layout::Screen { view, placement: mtc_vision::layout::Placement::new((o.x, o.y), mtc_vision::layout::UiLayout::REFERENCE) });
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let matched: Vec<String> = matched
             .iter()

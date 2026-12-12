@@ -1,0 +1,6 @@
+{
+ "source": "Values the game defines for a shell that the wiki's data does not list; used only where the data has none, so the wiki's own take over once it lists them.",
+ "clusters": [
+  {"weapon": "220mm TOS-1A", "shell": "Incendiary", "cluster": {"submunitions": 35, "deployFactor": 0.7, "dispersion": 25}}
+ ]
+}
