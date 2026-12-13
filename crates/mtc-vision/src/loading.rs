@@ -188,6 +188,13 @@ const BAG_MAX_GAP: i32 = 6;
 /// A segment's lowest channel is at least this (segments are opaque white, 241–255 at their edges);
 /// the dividers between them show the ground through, up to 233 over snow (157–229 over grass).
 const BAG_MIN_BRIGHT: u8 = 240;
+/// On a keyed rocket bar cell (under an R key box), bilinear resampling at non-reference display
+/// scalings softens the outer pixels of thin white segments past the box slightly below
+/// `BAG_MIN_BRIGHT`, while the highlighted cell's dark fill keeps dividers well below 120.
+const KEYED_BAG_MIN_BRIGHT: u8 = 210;
+/// Minimum run length (px) for a keyed bag segment past the R key box: bilinear resampling at
+/// 1920x1000 (100 %) trims a 9 px segment's >=210 core to 7 px on most rows.
+const KEYED_BAG_MIN_LEN: i32 = 7;
 /// The same capsule on the gunner's bar, above each slot's shell icon: centre row (client y,
 /// rows 1222–1235 on the recorded bars) and where its first segment may start from the cell's
 /// left edge. White on the dark fill of the loaded (highlighted) slot; dim on the others.
@@ -451,25 +458,30 @@ fn detail_box_edge_step(view: &FrameView, centre_x: f64, row: i32) -> f64 {
 
 /// Charge bags on the card at `centre_x`: the most common segment count over the search rows.
 fn read_bags(view: &FrameView, centre_x: f64, top_y: i32) -> u32 {
-    bag_segments(view, (centre_x + BAG_WINDOW.0).round() as i32, BAG_WINDOW.1, top_y + BAG_ROW, BAG_FIRST_START)
+    bag_segments(view, (centre_x + BAG_WINDOW.0).round() as i32, BAG_WINDOW.1, top_y + BAG_ROW, BAG_FIRST_START, BAG_MIN_BRIGHT)
 }
 
 /// Charge bags on slot `slot` of the gunner's bar: read on the loaded slot, the one highlighted
 /// (`gunner_bar_highlight`). Bags are the charge: 1 Low, 2 Medium, 3 High on every recorded
 /// card; a teammate's loading shows here, with no menu on the gunner's screen.
 pub fn gunner_bar_bags(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> u32 {
-    bag_segments(view, layout.cell_x(slot), BarLayout::CELL_WIDTH, client_origin.1 + BAR_BAG_ROW, BAR_BAG_FIRST_START)
+    bag_segments(view, layout.cell_x(slot), BarLayout::CELL_WIDTH, client_origin.1 + BAR_BAG_ROW, BAR_BAG_FIRST_START, BAG_MIN_BRIGHT)
 }
 
 /// The R key box on a bar slot of a rocket whose charge is switched with R (one load fires
 /// several, and the shells come in charges): a white-edged square, its fill dark and half see-through,
 /// over the capsule's cap and first bag. Its edges' offsets from the cell's left edge, its top and
 /// bottom rows (client y), how far its place is searched (px), and how bright an edge is (lowest
-/// channel; the edges read 207–255, the dimmed capsule inside 115–150).
+/// channel; native edges read 207–255, resampled from non-reference scalings 175–220, while the
+/// dimmed interior reads at most ~125).
 const KEY_BOX_X: (i32, i32) = (5, 31);
 const KEY_BOX_Y: (i32, i32) = (1221, 1247);
 const KEY_BOX_SEARCH: i32 = 3;
-const KEY_EDGE_BRIGHT: u8 = 200;
+const KEY_EDGE_BRIGHT: u8 = 150;
+/// An edge pixel must also stand clearly brighter than the dark box interior beside it.
+const KEY_EDGE_STEP: i32 = 45;
+/// The box's dark interior (excluding the R glyph) stays below this brightness (lowest channel).
+const KEY_INTERIOR_MAX: u8 = 140;
 /// Share of an edge's rows (or columns) that must be bright.
 const KEY_EDGE_SHARE: f64 = 0.75;
 /// The R card that opens above the slot while the charge is switched: rows Low, Medium, High from
@@ -485,25 +497,87 @@ const KEY_CARD_MAX_FILL: f64 = 0.1;
 /// pixel nearer or farther apart from slot to slot (25–26 px on the recorded bars).
 fn key_box(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> Option<(i32, i32)> {
     let (top, bottom) = (client_origin.1 + KEY_BOX_Y.0, client_origin.1 + KEY_BOX_Y.1);
-    let bright = |x: i32, y: i32| view.covers(x, y, 1, 1) && {
-        let p = view.px(x, y);
-        p[0].min(p[1]).min(p[2]) >= KEY_EDGE_BRIGHT
+    let min_ch = |x: i32, y: i32| -> Option<u8> {
+        view.covers(x, y, 1, 1).then(|| {
+            let p = view.px(x, y);
+            p[0].min(p[1]).min(p[2])
+        })
     };
-    // A vertical edge: two columns, either bright, over the rows below the capsule's top.
-    let column = |x: i32| {
-        let rows = (top + 2..bottom - 1).filter(|&y| bright(x, y) || bright(x + 1, y)).count();
-        rows as f64 / f64::from(bottom - top - 3) >= KEY_EDGE_SHARE
+    let edge_px = |x: i32, y: i32, interior_max: u8| -> bool {
+        if !view.covers(x, y, 1, 1) {
+            return false;
+        }
+        let p = view.px(x, y);
+        let lo = p[0].min(p[1]).min(p[2]);
+        let hi = p[0].max(p[1]).max(p[2]);
+        if lo >= KEY_EDGE_BRIGHT && i32::from(lo) >= i32::from(interior_max) + KEY_EDGE_STEP {
+            return true;
+        }
+        // Thin white strokes lose bilinear peak when downsampled from larger scales: accept
+        // desaturated pixels whose source 2x2 peak stands out over the box interior.
+        hi - lo <= 40
+            && view.format == crate::view::PixelFormat::BgraPeak
+            && {
+                let peak = view.peak_luma(x, y).round() as i32;
+                peak >= i32::from(KEY_EDGE_BRIGHT) && peak >= i32::from(interior_max) + KEY_EDGE_STEP
+            }
     };
     let x0 = layout.cell_x(slot);
     let width = KEY_BOX_X.1 - KEY_BOX_X.0;
-    (x0 + KEY_BOX_X.0 - KEY_BOX_SEARCH..=x0 + KEY_BOX_X.0 + KEY_BOX_SEARCH).filter(|&left| column(left)).find_map(|left| {
-        let right = (left + width - 1..=left + width + 1).find(|&right| column(right))?;
-        let base = (-1..=1).any(|dy| {
-            let cols = (left..=right).filter(|&x| bright(x, bottom + dy)).count();
-            cols as f64 / f64::from(right - left + 1) >= KEY_EDGE_SHARE
-        });
-        base.then_some((left, right))
-    })
+    // Measure median brightness of the dark box fill away from the R glyph (lower band inside).
+    let interior = |left: i32, right: i32| -> Option<u8> {
+        let mut vals = Vec::new();
+        for y in (bottom - 5)..(bottom - 1) {
+            for x in (left + 3)..=(right - 3) {
+                if let Some(v) = min_ch(x, y) {
+                    vals.push(v);
+                }
+            }
+        }
+        if vals.is_empty() {
+            return None;
+        }
+        vals.sort_unstable();
+        let med = vals[vals.len() / 2];
+        (med <= KEY_INTERIOR_MAX).then_some(med)
+    };
+    // Pick the candidate with strongest direct edge support on `left` and `right`, breaking ties
+    // by closeness to the nominal box position so resampled 2-px edge spreads do not pull `right`
+    // inward away from the capsule segments beside it.
+    let mut best: Option<((usize, i32), (i32, i32))> = None;
+    let nom_left = x0 + KEY_BOX_X.0;
+    let nom_right = x0 + KEY_BOX_X.1;
+    for left in nom_left - KEY_BOX_SEARCH..=nom_left + KEY_BOX_SEARCH {
+        for right in left + width - 1..=left + width + 1 {
+            let Some(inside) = interior(left, right) else {
+                continue;
+            };
+            // Vertical edge: two columns, either bright, over the rows below the capsule's top.
+            let column = |x: i32| {
+                let rows = (top + 2..bottom - 1).filter(|&y| edge_px(x, y, inside) || edge_px(x + 1, y, inside)).count();
+                rows as f64 / f64::from(bottom - top - 3) >= KEY_EDGE_SHARE
+            };
+            if !column(left) || !column(right) {
+                continue;
+            }
+            // Bottom edge: two adjacent rows, either bright (matching bilinear vertical spread).
+            let base = (-1..=1).any(|dy| {
+                let cols = (left..=right).filter(|&x| edge_px(x, bottom + dy, inside) || edge_px(x, bottom + dy + 1, inside)).count();
+                cols as f64 / f64::from(right - left + 1) >= KEY_EDGE_SHARE
+            });
+            if !base {
+                continue;
+            }
+            let direct = (top + 2..bottom - 1).filter(|&y| edge_px(left, y, inside)).count()
+                + (top + 2..bottom - 1).filter(|&y| edge_px(right, y, inside)).count();
+            let dist = (left - nom_left).abs() + (right - nom_right).abs();
+            let key = (direct, -dist);
+            if best.is_none_or(|(bk, _)| key > bk) {
+                best = Some((key, (left, right)));
+            }
+        }
+    }
+    best.map(|(_, lr)| lr)
 }
 
 /// Charge bags on slot `slot` of the gunner's bar under an R key box (a rocket whose charge is
@@ -513,7 +587,7 @@ pub fn gunner_bar_keyed_bags(view: &FrameView, client_origin: (i32, i32), layout
     let (_, right) = key_box(view, client_origin, layout, slot)?;
     let row = client_origin.1 + BAR_BAG_ROW;
     // From the right edge: the edge itself is 2 px; a segment past it starts on it or right after.
-    let beyond = bag_segments(view, right - 1, BarLayout::CELL_WIDTH - (right - 1 - layout.cell_x(slot)), row, (0, 3));
+    let beyond = bag_segments_min(view, right - 1, BarLayout::CELL_WIDTH - (right - 1 - layout.cell_x(slot)), row, (0, 5), KEYED_BAG_MIN_BRIGHT, KEYED_BAG_MIN_LEN);
     Some(1 + beyond)
 }
 
@@ -554,7 +628,11 @@ pub fn gunner_bar_key_card(view: &FrameView, client_origin: (i32, i32), layout: 
 
 /// White capsule segments in a window `width` px from `x0` around row `row`: the most common
 /// count over the search rows.
-fn bag_segments(view: &FrameView, x0: i32, width: i32, row: i32, first_start: (i32, i32)) -> u32 {
+fn bag_segments(view: &FrameView, x0: i32, width: i32, row: i32, first_start: (i32, i32), min_bright: u8) -> u32 {
+    bag_segments_min(view, x0, width, row, first_start, min_bright, BAG_SEGMENT.0)
+}
+
+fn bag_segments_min(view: &FrameView, x0: i32, width: i32, row: i32, first_start: (i32, i32), min_bright: u8, min_len: i32) -> u32 {
     if !view.covers(x0, row - BAG_ROW_SEARCH, width, 2 * BAG_ROW_SEARCH + 1) {
         return 0;
     }
@@ -562,7 +640,7 @@ fn bag_segments(view: &FrameView, x0: i32, width: i32, row: i32, first_start: (i
     for y in row - BAG_ROW_SEARCH..=row + BAG_ROW_SEARCH {
         let bright = |x: i32| {
             let p = view.px(x0 + x, y);
-            p[0].min(p[1]).min(p[2]) >= BAG_MIN_BRIGHT
+            p[0].min(p[1]).min(p[2]) >= min_bright
         };
         let mut runs = Vec::new();
         let mut start = None;
@@ -580,10 +658,15 @@ fn bag_segments(view: &FrameView, x0: i32, width: i32, row: i32, first_start: (i
         let mut segments = 0;
         let mut last_end = None;
         for (a, b) in runs {
-            if b - a < BAG_SEGMENT.0 {
+            if b - a < min_len {
                 continue;
             }
-            let fits = b - a <= BAG_SEGMENT.1 && last_end.map_or((first_start.0..=first_start.1).contains(&a), |e| a - e <= BAG_MAX_GAP);
+            let max_len = if last_end.is_none() && first_start.0 == 0 && a == 0 {
+                BAG_SEGMENT.1 + 2
+            } else {
+                BAG_SEGMENT.1
+            };
+            let fits = b - a <= max_len && last_end.map_or((first_start.0..=first_start.1).contains(&a), |e| a - e <= BAG_MAX_GAP);
             if !fits {
                 break;
             }
@@ -1083,47 +1166,157 @@ fn digit_calibre(text: String, number: impl FnOnce() -> Option<u32>) -> String {
     }
 }
 
-/// The weapon box's frame colour. Amber, saturated: resampled from 100-125 % the 1 px line spreads
-/// over two rows at about 60 % (red 150-180, red minus blue 120-150), at 150 % on 2560x1334 (226,
-/// 174, 70).
+/// The weapon box's frame colour. Amber, saturated: at the reference (150 % on 2560x1334) the 1 px
+/// border is (226, 174, 70), HDR lifts it toward (255, 255, 106) with red >= green. Under bilinear
+/// resampling at non-reference display scalings (100 %–250 %) a 1 px border landing at half-pixel
+/// row phase mixes with the dark box interior (down to ~(111, 90, 47), red minus blue ~64, high
+/// saturation ~58 %) or bright snow (~(230, 204, 152), red minus blue ~78). Requiring either
+/// `r - b > 72` or high saturation (`(r - b) / r >= 38 %`) with amber hue (`g - b >= 0.5*(r - b)`
+/// and `g <= r + 8`) separates resampled amber from bright desaturated desert sand (`r - b` ~58–68,
+/// saturation ~25–31 %), rusty brown terrain (`g - b` small), and greenish-yellow notice pills
+/// (`g` well above `r`).
 fn is_weapon_frame(p: [u8; 3]) -> bool {
-    p[0] > 150 && i32::from(p[0]) - i32::from(p[2]) > 100
+    let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+    let rb = r - b;
+    let gb = g - b;
+    r > 105 && g <= r + 8 && gb * 2 >= rb && (rb > 72 || (rb > 55 && rb * 100 >= r * 38))
 }
 
-/// The longest run of frame colour at least `MIN_WEAPON_BOX_WIDTH` long on row `y` between `x0`
-/// and `x1` (left, right).
-fn frame_run(view: &FrameView, y: i32, x0: i32, x1: i32) -> Option<(i32, i32)> {
-    if !view.covers(x0, y, x1 - x0, 1) {
+/// Reject solid yellow/sand background patches: the weapon box interior is neutral dark grey, so
+/// rows just inside the top and bottom borders must not be amber.
+fn has_neutral_weapon_box_interior(view: &FrameView, l: i32, r: i32, y: i32, by: i32) -> bool {
+    let inner_rows = [y + 5, by - 5];
+    let (mut checked, mut non_amber) = (0usize, 0usize);
+    for iy in inner_rows {
+        if !view.covers(l, iy, r - l, 1) {
+            return false;
+        }
+        for x in (l + 4..r - 4).step_by(4) {
+            let p = view.px(x, iy);
+            checked += 1;
+            if i32::from(p[0]) - i32::from(p[2]) < 45 {
+                non_amber += 1;
+            }
+        }
+    }
+    checked > 0 && non_amber * 10 >= checked * 6
+}
+
+/// Returns the neutral-interior sub-span of an amber frame run `(l, r)`: trims any solid sunlit
+/// amber/sand wing (>= 12 px) attached to either outer edge when the run is already mostly neutral,
+/// or scans for the longest contiguous neutral-interior span when a wide sand merge drops overall
+/// neutrality below 60%.
+fn neutral_weapon_box_span(view: &FrameView, l: i32, r: i32, y: i32, by: i32) -> Option<(i32, i32)> {
+    let (iy0, iy1) = (y + 5, by - 5);
+    if !view.covers(l, iy0, r - l, 1) || !view.covers(l, iy1, r - l, 1) {
         return None;
     }
+    let is_neutral = |x: i32| {
+        let a = view.px(x, iy0);
+        let b = view.px(x, iy1);
+        i32::from(a[0]) - i32::from(a[2]) < 45 && i32::from(b[0]) - i32::from(b[2]) < 45
+    };
+    if has_neutral_weapon_box_interior(view, l, r, y, by) {
+        let mut nl = l;
+        let mut nr = r;
+        if r - l > 6 {
+            let left_amber = (l + 3..r - 3).take_while(|&x| !is_neutral(x)).count() as i32;
+            if left_amber >= 12 {
+                nl = (l + 3 + left_amber - 1).max(l);
+            }
+            let right_amber = (l + 3..r - 3).rev().take_while(|&x| !is_neutral(x)).count() as i32;
+            if right_amber >= 12 {
+                nr = (r - 3 - right_amber + 1).min(r);
+            }
+        }
+        if nr - nl >= MIN_WEAPON_BOX_WIDTH && has_neutral_weapon_box_interior(view, nl, nr, y, by) {
+            return Some((nl, nr));
+        }
+        return Some((l, r));
+    }
     let mut best: Option<(i32, i32)> = None;
+    let mut start: Option<i32> = None;
+    let mut gap = 0;
+    for x in l..r {
+        if is_neutral(x) {
+            if start.is_none() {
+                start = Some(x);
+            }
+            gap = 0;
+        } else if let Some(s) = start {
+            gap += 1;
+            if gap > 3 {
+                let end = x - gap + 1;
+                if end - s >= MIN_WEAPON_BOX_WIDTH && best.is_none_or(|(bl, br)| end - s > br - bl) {
+                    best = Some((s, end));
+                }
+                start = None;
+                gap = 0;
+            }
+        }
+    }
+    if let Some(s) = start {
+        let end = r - gap;
+        if end - s >= MIN_WEAPON_BOX_WIDTH && best.is_none_or(|(bl, br)| end - s > br - bl) {
+            best = Some((s, end));
+        }
+    }
+    let (nl, nr) = best?;
+    // Expand by 1 px on each side to include the left/right vertical amber borders.
+    let (nl, nr) = ((nl - 1).max(l), (nr + 1).min(r));
+    has_neutral_weapon_box_interior(view, nl, nr, y, by).then_some((nl, nr))
+}
+
+/// All runs of frame colour at least `MIN_WEAPON_BOX_WIDTH` long on row `y` between `x0` and `x1`.
+fn frame_runs(view: &FrameView, y: i32, x0: i32, x1: i32) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    if !view.covers(x0, y, x1 - x0, 1) {
+        return out;
+    }
     let mut start = None;
     for x in x0..=x1 {
         match (x < x1 && is_weapon_frame(view.px(x, y)), start) {
             (true, None) => start = Some(x),
             (false, Some(a)) => {
-                if x - a >= MIN_WEAPON_BOX_WIDTH && best.is_none_or(|(l, r)| x - a > r - l) {
-                    best = Some((a, x));
+                if x - a >= MIN_WEAPON_BOX_WIDTH {
+                    out.push((a, x));
                 }
                 start = None;
             }
             _ => {}
         }
     }
-    best
+    out
+}
+
+/// The longest run of frame colour at least `MIN_WEAPON_BOX_WIDTH` long on row `y` between `x0`
+/// and `x1` (left, right).
+fn frame_run(view: &FrameView, y: i32, x0: i32, x1: i32) -> Option<(i32, i32)> {
+    frame_runs(view, y, x0, x1).into_iter().max_by_key(|&(l, r)| r - l)
 }
 
 /// The text rect inside the gunner's yellow-framed weapon box above the bar, when it shows.
+/// Requires the matching bottom frame line `WEAPON_BOX_HEIGHT` below so taller bottom-centre game
+/// notice pills at the same row are not taken for the weapon box.
 pub fn weapon_box(view: &FrameView, client_origin: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let (ox, oy) = client_origin;
     let (sx0, sx1) = (WEAPON_BOX_SEARCH.0 + ox, WEAPON_BOX_SEARCH.1 + ox);
-    // The box's top frame line: the longest yellow run on the row (±1).
+    // The box's top frame line: the longest amber run with a matching bottom frame line.
     let mut best: Option<(i32, i32, i32)> = None;
     for y in oy + WEAPON_BOX_TOP - WEAPON_BOX_REACH..=oy + WEAPON_BOX_TOP + WEAPON_BOX_REACH {
-        if let Some((l, r)) = frame_run(view, y, sx0, sx1)
-            && best.is_none_or(|(_, bl, br)| r - l > br - bl)
-        {
-            best = Some((y, l, r));
+        for (l, r) in frame_runs(view, y, sx0, sx1) {
+            let bx0 = (l - 4).max(sx0);
+            let bx1 = (r + 4).min(sx1);
+            let matched = (y + WEAPON_BOX_HEIGHT - WEAPON_BOX_BOTTOM_SLACK..=y + WEAPON_BOX_HEIGHT + WEAPON_BOX_BOTTOM_SLACK).find_map(|by| {
+                let (nl, nr) = neutral_weapon_box_span(view, l, r, y, by)?;
+                let (bl, br) = frame_run(view, by, (nl - 4).max(bx0), (nr + 4).min(bx1))?;
+                (((br.min(nr) - bl.max(nl)) as f32) >= WEAPON_BOX_BOTTOM_SPAN * (nr - nl) as f32).then_some((nl, nr))
+            });
+            if let Some((nl, nr)) = matched
+                && best.is_none_or(|(_, bl, br)| nr - nl > br - bl)
+            {
+                best = Some((y, nl, nr));
+            }
         }
     }
     best.map(|(y, l, r)| (l + 3, y + 3, r - 2, y + WEAPON_BOX_HEIGHT - 2))
@@ -1139,12 +1332,19 @@ pub fn find_weapon_box_row(view: &FrameView, client_origin: (i32, i32)) -> Optio
     let rule = oy + WEAPON_BOX_TOP;
     let mut best: Option<(i32, i32)> = None;
     for y in rule - WEAPON_BOX_FIND_REACH..=rule + WEAPON_BOX_FIND_REACH {
-        let Some((l, r)) = frame_run(view, y, sx0, sx1) else { continue };
-        let closed = (y + WEAPON_BOX_HEIGHT - WEAPON_BOX_BOTTOM_SLACK..=y + WEAPON_BOX_HEIGHT + WEAPON_BOX_BOTTOM_SLACK).any(|by| {
-            frame_run(view, by, sx0, sx1).is_some_and(|(bl, br)| (br.min(r) - bl.max(l)) as f32 >= WEAPON_BOX_BOTTOM_SPAN * (r - l) as f32)
-        });
-        if closed && best.is_none_or(|(_, width)| r - l > width) {
-            best = Some((y - rule, r - l));
+        for (l, r) in frame_runs(view, y, sx0, sx1) {
+            let bx0 = (l - 4).max(sx0);
+            let bx1 = (r + 4).min(sx1);
+            let matched = (y + WEAPON_BOX_HEIGHT - WEAPON_BOX_BOTTOM_SLACK..=y + WEAPON_BOX_HEIGHT + WEAPON_BOX_BOTTOM_SLACK).find_map(|by| {
+                let (nl, nr) = neutral_weapon_box_span(view, l, r, y, by)?;
+                let (bl, br) = frame_run(view, by, (nl - 4).max(bx0), (nr + 4).min(bx1))?;
+                (((br.min(nr) - bl.max(nl)) as f32) >= WEAPON_BOX_BOTTOM_SPAN * (nr - nl) as f32).then_some((nl, nr))
+            });
+            if let Some((nl, nr)) = matched
+                && best.is_none_or(|(_, width)| nr - nl > width)
+            {
+                best = Some((y - rule, nr - nl));
+            }
         }
     }
     best.map(|(dy, _)| dy)
@@ -1357,8 +1557,24 @@ pub fn countdown_shown_in(view: &FrameView, client_origin: (i32, i32), bar: &Cou
         let sharp = (y0..y1)
             .filter(|&y| {
                 let (i, d, o) = (view.px(inside, y), view.px(deeper, y), view.px(outside, y));
-                let bar = if bar_pixel(i) { Some(i) } else { bar_pixel(d).then_some(d) };
-                bar.is_some_and(|b| !bar_pixel(o) || (mean(b) - mean(o)).abs() >= COUNTDOWN_EDGE_STEP)
+                let edge_ok = |b: [u8; 3]| {
+                    if !bar_pixel(b) {
+                        return false;
+                    }
+                    if !bar_pixel(o) {
+                        return true;
+                    }
+                    let max_diff = b[0].abs_diff(o[0]).max(b[1].abs_diff(o[1])).max(b[2].abs_diff(o[2]));
+                    if i32::from(max_diff) >= COUNTDOWN_EDGE_STEP {
+                        return true;
+                    }
+                    // Pure black unfilled bar against dark dusk trees or shadow: outside is visibly
+                    // brighter or tinted green/brown even when mean contrast stays below 40.
+                    let b_black = b[0].max(b[1]).max(b[2]) <= COUNTDOWN_BLACK_MAX;
+                    let o_chroma = o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2]);
+                    b_black && (o_chroma >= 12 || mean(o) - mean(b) >= 20)
+                };
+                edge_ok(i) || edge_ok(d)
             })
             .count();
         sharp as f64 >= MIN_EDGE_SHARE * f64::from(y1 - y0)
@@ -1491,5 +1707,221 @@ mod label_tests {
                 assert_eq!(matched.kind, *want_kind, "seat {seat:?} slot {}", i + 1);
             }
         }
+    }
+
+    #[test]
+    fn weapon_box_rejects_notice_pills_and_accepts_hdr_amber() {
+        use super::{LOADING_REGION, WEAPON_BOX_HEIGHT, WEAPON_BOX_TOP, find_weapon_box_row, weapon_box};
+        use crate::layout::{Placement, UiLayout};
+        use crate::view::FrameView;
+
+        let configs = [
+            UiLayout { width: 1280, height: 720, dpi: 96 },
+            UiLayout { width: 1920, height: 1009, dpi: 96 },
+            UiLayout { width: 1920, height: 1080, dpi: 96 },
+            UiLayout { width: 2560, height: 1440, dpi: 96 },
+            UiLayout { width: 1920, height: 991, dpi: 120 },
+            UiLayout { width: 1920, height: 1080, dpi: 120 },
+            UiLayout { width: 2560, height: 1440, dpi: 120 },
+            UiLayout { width: 2560, height: 1334, dpi: 144 },
+            UiLayout { width: 2560, height: 1494, dpi: 144 },
+            UiLayout { width: 2560, height: 1600, dpi: 144 },
+            UiLayout { width: 3840, height: 2160, dpi: 144 },
+            UiLayout { width: 2560, height: 1440, dpi: 168 },
+            UiLayout { width: 2880, height: 1800, dpi: 192 },
+            UiLayout { width: 3840, height: 2160, dpi: 192 },
+            UiLayout { width: 3840, height: 2160, dpi: 240 },
+        ];
+        for layout in configs {
+            let placement = Placement::new((0, 0), layout);
+            let bo = placement.bottom_origin();
+            let sim = layout.bottom();
+            let s = layout.hud_scale();
+            let to_s = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
+            // Roblox UIStroke(Thickness=1) is at least floor(dpi/96) physical px (1 px at 100%–175%,
+            // 2 px at 200%–250%); also test a 1-px border on dark ground at every config.
+            let min_stroke = (layout.dpi / 96).max(1) as i32;
+            let cases: &[(&str, f64, f64, i32, [u8; 3], [u8; 3], i32, [u8; 3], bool)] = &[
+                ("amber_1px_dark", 1117.0, 1250.0, WEAPON_BOX_HEIGHT, [226, 174, 70], [32, 34, 38], 1, [32, 32, 32], true),
+                ("amber_snow", 1117.0, 1250.0, WEAPON_BOX_HEIGHT, [226, 174, 70], [54, 58, 62], min_stroke, [235, 235, 235], true),
+                ("amber_desert", 1117.0, 1250.0, WEAPON_BOX_HEIGHT, [226, 174, 70], [74, 69, 59], min_stroke, [231, 207, 170], true),
+                ("amber_scaled", 1117.0, 1250.0, WEAPON_BOX_HEIGHT, [226, 174, 70], [32, 34, 38], (s.round() as i32).max(1), [32, 32, 32], true),
+                ("hdr_amber", 1117.0, 1250.0, WEAPON_BOX_HEIGHT, [255, 255, 106], [32, 34, 38], min_stroke, [32, 32, 32], true),
+                ("green_notice", 1100.0, 1460.0, 42, [208, 230, 110], [45, 50, 55], min_stroke, [235, 235, 235], false),
+                ("yellow_tall_notice", 1100.0, 1460.0, 42, [220, 220, 40], [45, 50, 55], min_stroke, [32, 32, 32], false),
+                ("solid_sand_patch", 1117.0, 1250.0, WEAPON_BOX_HEIGHT, [226, 174, 70], [226, 174, 70], min_stroke, [220, 220, 220], false),
+            ];
+            for &(name, rl, rr, h_ref, rgb, fill, stroke, bg, want) in cases {
+                let mut img = Vec::with_capacity((layout.width * layout.height * 3) as usize);
+                for _ in 0..(layout.width * layout.height) {
+                    img.extend_from_slice(&bg);
+                }
+                let mut put = |x: i32, y: i32, c: [u8; 3]| {
+                    if x >= 0 && y >= 0 && x < layout.width as i32 && y < layout.height as i32 {
+                        let i = (y as usize * layout.width as usize + x as usize) * 3;
+                        img[i..i + 3].copy_from_slice(&c);
+                    }
+                };
+                let (fl, ft) = to_s(rl, f64::from(WEAPON_BOX_TOP));
+                let (fr, fb) = to_s(rr, f64::from(WEAPON_BOX_TOP + h_ref));
+                let (x0, y0, x1, y1) = (fl.round() as i32, ft.round() as i32, fr.round() as i32, fb.round() as i32);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        put(x, y, fill);
+                    }
+                }
+                for d in 0..stroke {
+                    for x in x0..=x1 {
+                        put(x, y0 + d, rgb);
+                        put(x, y1 - d, rgb);
+                    }
+                    for y in y0..=y1 {
+                        put(x0 + d, y, rgb);
+                        put(x1 - d, y, rgb);
+                    }
+                }
+                let raw = FrameView::rgb(&img, layout.width, layout.height);
+                let rect = (bo.0 + LOADING_REGION.0, bo.1 + LOADING_REGION.1, LOADING_REGION.2, LOADING_REGION.3);
+                let (sx, sy, sw, sh) = placement.bottom_source(rect, (layout.width, layout.height));
+                let rem = (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(sx, sy, sw as u32, sh as u32), rect));
+                let view = rem.as_ref().map_or(raw, |r| r.view());
+                assert_eq!(weapon_box(&view, bo).is_some(), want, "weapon_box {layout:?} {name}");
+                if name == "solid_sand_patch" {
+                    assert_eq!(find_weapon_box_row(&view, bo), None, "find_weapon_box_row {layout:?} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_rocket_r_box_reads_all_charges_across_display_configs() {
+        use super::{BAR_BAG_ROW, KEY_BOX_X, KEY_BOX_Y, gunner_bar_keyed_bags};
+        use crate::bar::BarLayout;
+        use crate::layout::{Placement, UiLayout};
+        use crate::view::FrameView;
+
+        let configs = [
+            UiLayout { width: 1280, height: 720, dpi: 96 },
+            UiLayout { width: 1920, height: 1080, dpi: 96 },
+            UiLayout { width: 2560, height: 1440, dpi: 96 },
+            UiLayout { width: 1920, height: 1080, dpi: 120 },
+            UiLayout { width: 2560, height: 1440, dpi: 120 },
+            UiLayout { width: 2560, height: 1334, dpi: 144 },
+            UiLayout { width: 2560, height: 1494, dpi: 144 },
+            UiLayout { width: 2560, height: 1600, dpi: 144 },
+            UiLayout { width: 3840, height: 2160, dpi: 144 },
+            UiLayout { width: 2560, height: 1440, dpi: 168 },
+            UiLayout { width: 2880, height: 1800, dpi: 192 },
+            UiLayout { width: 3840, height: 2160, dpi: 192 },
+            UiLayout { width: 3840, height: 2160, dpi: 240 },
+        ];
+        let bar = BarLayout { cells: 3, shell_slots: 2, first_cell_x: 1117 };
+        for layout in configs {
+            let placement = Placement::new((0, 0), layout);
+            let bo = placement.bottom_origin();
+            let sim = layout.bottom();
+            let s = layout.hud_scale();
+            let to_s = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
+            let cell_x = bar.cell_x(1);
+            let scaled_stroke = (s.round() as i32).max(1);
+            let strokes: &[i32] = if scaled_stroke == 1 { &[1] } else { &[1, scaled_stroke] };
+            for &stroke in strokes {
+                for bags in 1u32..=3 {
+                    for bg in [32u8, 88u8, 235u8] {
+                        let mut img = vec![bg; (layout.width * layout.height * 3) as usize];
+                        let mut put = |x: i32, y: i32, rgb: [u8; 3]| {
+                            if x >= 0 && y >= 0 && x < layout.width as i32 && y < layout.height as i32 {
+                                let i = (y as usize * layout.width as usize + x as usize) * 3;
+                                img[i..i + 3].copy_from_slice(&rgb);
+                            }
+                        };
+                        // Semi-transparent dark cell backdrop of the gunner's bar (~55 % dark over ground).
+                        let cell_bg = (f64::from(bg) * 0.45 + 24.0 * 0.55).round() as u8;
+                        let (cl, ct) = to_s(f64::from(cell_x), f64::from(KEY_BOX_Y.0 - 4));
+                        let (cr, cb) = to_s(f64::from(cell_x + BarLayout::CELL_WIDTH), f64::from(KEY_BOX_Y.1 + 20));
+                        for y in (ct.round() as i32)..=(cb.round() as i32) {
+                            for x in (cl.round() as i32)..=(cr.round() as i32) {
+                                put(x, y, [cell_bg, cell_bg, cell_bg]);
+                            }
+                        }
+                        let (fl, ft) = to_s(f64::from(cell_x + KEY_BOX_X.0), f64::from(KEY_BOX_Y.0));
+                        let (fr, fb) = to_s(f64::from(cell_x + KEY_BOX_X.1), f64::from(KEY_BOX_Y.1));
+                        let (x0, y0, x1, y1) = (fl.round() as i32, ft.round() as i32, fr.round() as i32, fb.round() as i32);
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                put(x, y, [45, 45, 45]);
+                            }
+                        }
+                        for d in 0..stroke {
+                            for x in x0..=x1 {
+                                put(x, y0 + d, [238, 238, 238]);
+                                put(x, y1 - d, [238, 238, 238]);
+                            }
+                            for y in y0..=y1 {
+                                put(x0 + d, y, [238, 238, 238]);
+                                put(x1 - d, y, [238, 238, 238]);
+                            }
+                        }
+                        for seg in 0..(bags - 1) {
+                            let rx0 = f64::from(cell_x + KEY_BOX_X.1 + 1 + seg as i32 * 14);
+                            let rx1 = rx0 + 10.0;
+                            let (sl, st) = to_s(rx0, f64::from(BAR_BAG_ROW - 4));
+                            let (sr, sb) = to_s(rx1, f64::from(BAR_BAG_ROW + 4));
+                            for y in (st.round() as i32)..=(sb.round() as i32) {
+                                for x in (sl.round() as i32)..=(sr.round() as i32) {
+                                    put(x, y, [248, 248, 248]);
+                                }
+                            }
+                        }
+                        let raw = FrameView::rgb(&img, layout.width, layout.height);
+                        let rect = (bo.0 + 1000, bo.1 + 1180, 500, 140);
+                        let (sx, sy, sw, sh) = placement.bottom_source(rect, (layout.width, layout.height));
+                        let rem = (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(sx, sy, sw as u32, sh as u32), rect));
+                        let view = rem.as_ref().map_or(raw, |r| r.view());
+                        let got = gunner_bar_keyed_bags(&view, bo, &bar, 1);
+                        assert_eq!(got, Some(bags), "layout {layout:?} stroke {stroke} bg {bg} bags {bags}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weapon_box_trims_medium_amber_sand_wing() {
+        use super::{WEAPON_BOX_HEIGHT, WEAPON_BOX_TOP, find_weapon_box_row, weapon_box};
+        use crate::FrameView;
+        let (w, h) = (2560u32, 1334u32);
+        let mut img = vec![40u8; (w * h * 3) as usize];
+        let mut put = |x: i32, y: i32, c: [u8; 3]| {
+            let i = (y as usize * w as usize + x as usize) * 3;
+            img[i..i + 3].copy_from_slice(&c);
+        };
+        let (l, r, top, bot) = (1117, 1250, WEAPON_BOX_TOP, WEAPON_BOX_TOP + WEAPON_BOX_HEIGHT);
+        // Dark neutral weapon box interior + amber frame.
+        for y in top..=bot {
+            for x in l..=r {
+                put(x, y, [38, 40, 44]);
+            }
+        }
+        // Attach a 55-px sunlit amber sand wing right onto the right side (combined run ~70% neutral).
+        for y in top..=bot {
+            for x in (r + 1)..=(r + 55) {
+                put(x, y, [226, 174, 70]);
+            }
+        }
+        for x in l..=r {
+            put(x, top, [226, 174, 70]);
+            put(x, top + 1, [226, 174, 70]);
+            put(x, bot, [226, 174, 70]);
+            put(x, bot - 1, [226, 174, 70]);
+        }
+        for y in top..=bot {
+            put(l, y, [226, 174, 70]);
+            put(r, y, [226, 174, 70]);
+        }
+        let view = FrameView::rgb(&img, w, h);
+        let rect = weapon_box(&view, (0, 0)).expect("box with sand wing found");
+        assert!((rect.2 - rect.0 - (r - l - 5)).abs() <= 4, "sand wing must be trimmed: got rect {rect:?}, expected width ~{}", r - l - 5);
+        assert_eq!(find_weapon_box_row(&view, (0, 0)), Some(0));
     }
 }

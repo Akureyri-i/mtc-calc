@@ -14,9 +14,14 @@ const ANGLES: usize = 120;
 const ARC_OF_WHITE: f32 = 0.5;
 /// The label's white below which the picture is too dark to tell.
 const WHITE_MIN: f32 = 60.0;
+/// Minimum luma standard deviation inside the label box (white "GUN" over its dark disc exceeds
+/// 30 even when darkened; smooth snow or shadow gradients stay near zero and can otherwise spuriously
+/// correlate with the template).
+const LABEL_MIN_SPREAD: f32 = 10.0;
 /// How well the label has to match ("GUN" 0.90 and above on every client size recorded, the other
-/// rings' labels 0.60 and below), and the share of the angles that have to fit one arc from the top.
-const LABEL_MIN: f32 = 0.75;
+/// rings' labels 0.60 and below, textured forest scenery up to 0.78), and the share of the angles
+/// that have to fit one arc from the top.
+const LABEL_MIN: f32 = 0.80;
 const FITS_MIN: f32 = 0.9;
 /// Sizes of the label tried about the one the ring's scale gives: the game draws text in whole
 /// pixels, a pixel off at small sizes.
@@ -119,7 +124,8 @@ fn label_match(view: &FrameView, (cx, cy): (f64, f64), unit: f64, text: f64, (rx
                     }
                 }
                 let var = (sq - sum * sum / (w * h) as f32).max(0.0);
-                if var > 1.0 && dot / (var.sqrt() * norm) > best {
+                let min_var = LABEL_MIN_SPREAD * LABEL_MIN_SPREAD * (w * h) as f32;
+                if var > min_var && dot / (var.sqrt() * norm) > best {
                     (best, at) = (dot / (var.sqrt() * norm), (left + dx, top + dy, w, h));
                 }
             }
@@ -149,10 +155,16 @@ fn red(view: &FrameView, x: f64, y: f64) -> f32 {
 /// rule's: the change from arc to track that explains the samples best, going clockwise from the top.
 fn arc(view: &FrameView, (cx, cy): (f64, f64), radius: f64, level: f32) -> (f32, f32) {
     let around: Vec<(f64, f64)> = (0..ANGLES).map(|i| ((i as f64 + 0.5) * std::f64::consts::TAU / ANGLES as f64).sin_cos()).collect();
-    // Health, share of the circle that fits it, and the samples' summed distance from the middle.
-    let mut best = (0.0f32, -1.0f32, 0.0f32);
+    // Health, share of the circle that fits it, margin, and squared shift from the rule centre.
+    let mut best = (0.0f32, -1.0f32, 0.0f32, i32::MAX);
+    // Keep the best lit-arc candidate separately (with its squared shift distance) so a far-shifted
+    // centre cannot dodge a short damaged arc into the dark interior disc (`end == 0`), while also
+    // refusing to let a shifted bright-snow leak override an unshifted destroyed (`0%`) ring.
+    let mut best_lit: Option<(f32, f32, f32, i32)> = None;
+    let mut min_zero_shift = i32::MAX;
     for dy in -CENTRE_REACH..=CENTRE_REACH {
         for dx in -CENTRE_REACH..=CENTRE_REACH {
+            let shift_sq = dx * dx + dy * dy;
             let (cx, cy) = (cx + f64::from(dx) / 2.0, cy + f64::from(dy) / 2.0);
             let mut samples = [0.0f32; ANGLES];
             for (v, (sin, cos)) in samples.iter_mut().zip(&around) {
@@ -166,12 +178,31 @@ fn arc(view: &FrameView, (cx, cy): (f64, f64), radius: f64, level: f32) -> (f32,
                 }
             }
             let fits = samples.iter().enumerate().filter(|&(i, &v)| (v > 0.0) == (i < end)).count() as f32 / ANGLES as f32;
-            // Among centres that fit as well, the one whose samples are furthest from the middle.
+            // Among centres that fit as well, prefer the one closer to the rule centre so shifting
+            // onto bright snow outside a thin destroyed ring cannot out-margin the true centre.
             let margin = samples.iter().map(|v| v.abs()).sum::<f32>();
-            if fits > best.1 || (fits == best.1 && margin > best.2) {
-                best = (end as f32 / ANGLES as f32, fits, margin);
+            if fits > best.1 || (fits == best.1 && (shift_sq < best.3 || (shift_sq == best.3 && margin > best.2))) {
+                best = (end as f32 / ANGLES as f32, fits, margin, shift_sq);
+            }
+            if end == 0 && fits >= FITS_MIN {
+                min_zero_shift = min_zero_shift.min(shift_sq);
+            }
+            if end > 0
+                && dx.abs() <= 1
+                && dy.abs() <= 1
+                && fits >= FITS_MIN
+                && top >= f32::from(end as u16) * 0.15 * level
+                && best_lit.is_none_or(|b| fits > b.1 || (fits == b.1 && (shift_sq < b.3 || (shift_sq == b.3 && margin > b.2))))
+            {
+                best_lit = Some((end as f32 / ANGLES as f32, fits, margin, shift_sq));
             }
         }
+    }
+    if best.0 == 0.0
+        && let Some(lit) = best_lit
+        && lit.3 < min_zero_shift
+    {
+        return (lit.0, lit.1);
     }
     (best.0, best.1)
 }
@@ -261,5 +292,47 @@ mod tests {
         for ground in [[235, 238, 240], [40, 60, 30], [0, 0, 0]] {
             assert_eq!(read_drawn(UiLayout::REFERENCE, 1.0, [238, 240, 243], ground, false), None, "{ground:?}");
         }
+    }
+
+    /// A thin 0% destroyed ring over bright white snow must stay 0% rather than picking up a shifted
+    /// bright-snow leak outside the outer edge.
+    #[test]
+    fn thin_destroyed_ring_on_bright_snow_stays_zero() {
+        let layout = UiLayout { width: 1280, height: 720, dpi: 96 };
+        let (w, h) = (400u32, layout.height + 34);
+        let placement = Placement::new((0, 34), layout);
+        let ((cx, cy), unit) = place(&placement);
+        let radius = 21.0 * unit;
+        let ground = [245u8, 248, 250];
+        let mut data: Vec<u8> = (0..w * h).flat_map(|_| ground).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let (px, py) = (f64::from(x) + 0.5 - cx, f64::from(y) + 0.5 - cy);
+                let r = px.hypot(py);
+                if r > radius + 1.5 {
+                    continue;
+                }
+                let i = (y * w + x) as usize * 3;
+                let mut c = if r < radius { [56.0, 56.0, 56.0] } else { [245.0, 248.0, 250.0] };
+                let cover = (1.0 - (r - radius).abs()).clamp(0.0, 1.0);
+                for k in 0..3 {
+                    c[k] = c[k] * (1.0 - cover) + 31.0 * cover;
+                }
+                data[i..i + 3].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8]);
+            }
+        }
+        let f = unit / LABEL_UNIT;
+        let (lw, lh) = ((LABEL_W as f64 * f).round() as i32, (LABEL_H as f64 * f).round() as i32);
+        let (left, top) = ((cx - f64::from(lw) / 2.0).round() as i32, (cy - f64::from(lh) / 2.0).round() as i32);
+        for ty in 0..lh {
+            for tx in 0..lw {
+                let (sx, sy) = (((f64::from(tx) + 0.5) / f) as usize, ((f64::from(ty) + 0.5) / f) as usize);
+                let v = LABEL[sy.min(LABEL_H - 1) * LABEL_W + sx.min(LABEL_W - 1)];
+                let i = ((top + ty) as u32 * w + (left + tx) as u32) as usize * 3;
+                data[i..i + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let got = read(&FrameView::rgb(&data, w, h), &placement, 1.0).expect("destroyed ring read");
+        assert!(got.health <= 0.02, "destroyed ring on bright snow must stay 0%, got {}", got.health);
     }
 }

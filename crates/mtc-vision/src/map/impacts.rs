@@ -493,6 +493,55 @@ pub fn read_impacts_among_at(frame: &FrameView, t: &MapTransform, icons: &[(f64,
         let (w, h) = ((gx1 - gx0 + 1) * stride, (gy1 - gy0 + 1) * stride);
         w <= n + 8 && h <= n + 8 && w >= n / 3 && h >= n / 3 && (count as i32) * stride * stride >= n * n / 12
     };
+    // Oversized clusters happen when a stray yellow terrain speck or a neighbouring salvo X lies
+    // 5-6 px from a real X (linked by `LINK = 3`). Re-cluster only their seeds at `LINK = 2` so
+    // distant specks detach while an X's own arms stay joined.
+    let mut extra_clusters: Vec<(i32, i32, i32, i32, u32)> = Vec::new();
+    let min_seeds = ((n * n + 11) / 12 + stride * stride - 1) / (stride * stride);
+    for (ci, &(cx0, cy0, cx1, cy1, count)) in clusters.iter().enumerate() {
+        let (w, h) = ((cx1 - cx0 + 1) * stride, (cy1 - cy0 + 1) * stride);
+        if (w <= n + 8 && h <= n + 8) || w > 4 * n || h > 4 * n || (count as i32) < min_seeds {
+            continue;
+        }
+        let cid = ci as u32 + 1;
+        let sub_w = (cx1 - cx0 + 1) as usize;
+        let sub_h = (cy1 - cy0 + 1) as usize;
+        let mut sub_seed = vec![false; sub_w * sub_h];
+        for gy in cy0..=cy1 {
+            for gx in cx0..=cx1 {
+                if label[gy as usize * gw + gx as usize] == cid {
+                    sub_seed[(gy - cy0) as usize * sub_w + (gx - cx0) as usize] = true;
+                }
+            }
+        }
+        let mut seen = vec![false; sub_w * sub_h];
+        let mut st = Vec::new();
+        for s in 0..sub_w * sub_h {
+            if !sub_seed[s] || seen[s] {
+                continue;
+            }
+            seen[s] = true;
+            st.push(s);
+            let mut c = (i32::MAX, i32::MAX, i32::MIN, i32::MIN, 0u32);
+            while let Some(i) = st.pop() {
+                let (lx, ly) = ((i % sub_w) as i32, (i / sub_w) as i32);
+                c = (c.0.min(cx0 + lx), c.1.min(cy0 + ly), c.2.max(cx0 + lx), c.3.max(cy0 + ly), c.4 + 1);
+                for ny in (ly - 2).max(0)..=(ly + 2).min(sub_h as i32 - 1) {
+                    for nx in (lx - 2).max(0)..=(lx + 2).min(sub_w as i32 - 1) {
+                        let j = ny as usize * sub_w + nx as usize;
+                        if sub_seed[j] && !seen[j] {
+                            seen[j] = true;
+                            st.push(j);
+                        }
+                    }
+                }
+            }
+            if x_sized(&c) {
+                extra_clusters.push(c);
+            }
+        }
+    }
+    clusters.extend(extra_clusters);
     // An X whose middle is under vehicle icons or a death mark leaves the ends of its arms as
     // separate clusters, each too small: those that together fit in the X's box are tried as one
     // too.
@@ -615,7 +664,14 @@ pub fn read_impacts_among_at(frame: &FrameView, t: &MapTransform, icons: &[(f64,
         // opacity 0.12, where real Xs that faint show 0.93 or more and the half-covered ones are
         // strong.
         let min_arms = MIN_ARMS + 0.3 * (1.0 - (strength / 0.41).min(1.0));
-        if arm_share < min_arms || gap_share > MAX_GAPS || strength < MIN_ALPHA {
+        // Bilinear upscaling from smaller screens spills bright arm edges ~1 px into adjacent gap
+        // cells; allow slight gap bleed only when nearly all arm pixels match strongly.
+        let max_gaps = if frame.format == crate::PixelFormat::BgraPeak && arm_share >= 0.92 && strength >= 0.40 {
+            0.26
+        } else {
+            MAX_GAPS
+        };
+        if arm_share < min_arms || gap_share > max_gaps || strength < MIN_ALPHA {
             continue;
         }
         let (strength, rest) = opacity(frame, at, &arms, &gaps, &hidden_at);

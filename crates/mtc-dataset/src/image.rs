@@ -12,6 +12,34 @@ pub struct RgbImage {
     pub data: Vec<u8>,
 }
 
+/// Minimal RGBA image for UI icon sprites composited onto test frames.
+#[derive(Clone, Debug)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major RGBA bytes (straight alpha).
+    pub data: Vec<u8>,
+}
+
+impl RgbaImage {
+    pub fn load_png(path: &Path) -> io::Result<Self> {
+        let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().map_err(io::Error::other)?;
+        let mut buffer = vec![0; reader.output_buffer_size().ok_or_else(|| io::Error::other("image too large"))?];
+        let info = reader.next_frame(&mut buffer).map_err(io::Error::other)?;
+        buffer.truncate(info.buffer_size());
+        let data = match info.color_type.samples() {
+            4 => buffer,
+            3 => buffer.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+            2 => buffer.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+            1 => buffer.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            _ => return Err(io::Error::other("unsupported PNG layout")),
+        };
+        Ok(Self { width: info.width, height: info.height, data })
+    }
+}
+
 impl RgbImage {
     pub fn new(width: u32, height: u32) -> Self {
         Self {

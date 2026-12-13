@@ -850,7 +850,9 @@ impl GraphicsCaptureApiHandler for Hud {
         rects.extend(self.cues.regions(origin).iter().map(|&(x, y, w, h)| (x, y, w as u32, h as u32)));
         // Strips round the map containers not found on screen yet (`locator`).
         let probes_from = rects.len();
-        rects.extend(self.locator.wanted(placement.layout, self.started.elapsed().as_millis() as u64).into_iter().map(|(x, y, w, h)| (x + geometry_origin.0, y + geometry_origin.1, w as u32, h as u32)));
+        let full_wanted = self.last_view.is_some_and(|(v, _)| v == Some(mtc_vision::map::MapView::Full))
+            && self.maps.canvas().is_some_and(|t| t.zoom <= 1.0 + 1e-6);
+        rects.extend(self.locator.wanted(placement.layout, full_wanted, self.started.elapsed().as_millis() as u64).into_iter().map(|(x, y, w, h)| (x + geometry_origin.0, y + geometry_origin.1, w as u32, h as u32)));
         // The band under the full map, while its hint row is looked for along it.
         let band_at = rects.len();
         let cue_ms = self.started.elapsed().as_millis() as u64;
@@ -865,7 +867,7 @@ impl GraphicsCaptureApiHandler for Hud {
         let views: Vec<FrameView> = self.regions.iter().map(region_view).collect();
         let decode_start = Instant::now();
         let mut area_bytes = 0;
-        let result = if read_aim {
+        let (result, readout_fresh) = if read_aim {
             self.last_aim = Instant::now();
             // Expected at the gunner seat or right after a reading: a search there tries both
             // planes the labels are looked for on.
@@ -873,15 +875,17 @@ impl GraphicsCaptureApiHandler for Hud {
             self.aim.set_expected(expected);
             // The translated labels, looked for once a second while the readout does not read: not
             // only at the gunner seat, as the seat menu does not read translated either.
-            // Once found, the translated labels stand until an English reading: no more looks.
-            let foreign_due = !self.status.not_english() && self.foreign_checked_ms.is_none_or(|t| cue_ms.saturating_sub(t) >= status::FOREIGN_CHECK_MS);
+            // Once confirmed English or already flagged, skip translated-label checks.
+            let foreign_due = !self.status.not_english()
+                && !self.status.english_confirmed()
+                && self.foreign_checked_ms.is_none_or(|t| cue_ms.saturating_sub(t) >= status::FOREIGN_CHECK_MS);
             let mut foreign = None;
             // The region's text as on the frame last decoded, with the reader set as then: that
             // result stands, and neither the resampling nor the decode is done again.
             let mask = readout_skip::TextMask::of(&views[0], (x, y, w as u32, h as u32));
             let settings = (self.aim.scale(), self.aim.line_offset());
-            let r = match self.readout_skip.reuse(mask.as_ref(), settings, Instant::now()) {
-                Some(r) => r,
+            let (r, fresh) = match self.readout_skip.reuse(mask.as_ref(), settings, Instant::now()) {
+                Some(r) => (r, false),
                 None => {
                     let remapped = (!placement.is_reference()).then(|| rp.bottom_remap(&views[0], aim_rect));
                     cyc = self.stats.part(stats::Part::Remap, cyc);
@@ -919,7 +923,7 @@ impl GraphicsCaptureApiHandler for Hud {
                         self.status.foreign_labels(found, cue_ms);
                     }
                     self.readout_skip.decoded(mask.filter(|_| this_region), settings, &r, Instant::now());
-                    r
+                    (r, true)
                 }
             };
             // A reading that moved faster than the gun turns is a misread: not read.
@@ -951,9 +955,9 @@ impl GraphicsCaptureApiHandler for Hud {
             if let Some(kind) = kind.filter(|k| self.fail_shots.wants(k, now_s)) {
                 self.fail_shots.add(kind, now_s, &[&self.regions[0]]);
             }
-            r
+            (r, fresh)
         } else {
-            AimResult::Absent
+            (AimResult::Absent, false)
         };
         // Read poorly at the rule's scale: the scale and line offset found on screen
         // (`readout_fit`), from the whole area read back on the frame a try starts.
@@ -984,8 +988,10 @@ impl GraphicsCaptureApiHandler for Hud {
         }
         let cues = self.cues.read_views(&views[1..probes_from], origin);
         let cues = self.hint_row.after_read(&mut self.cues, cues, views.get(band_at), &views[1..probes_from], origin, cue_ms);
-        // A container found: the cues and the map views from it on.
-        if band_at > probes_from && self.locator.take(&views[probes_from..band_at], geometry_origin) {
+        // A whole-picture offset found from the minimap: the cues and the map views move with it.
+        let full_open = cues.shows(mtc_vision::map::MapView::Full)
+            && self.maps.canvas().is_some_and(|t| t.zoom <= 1.0 + 1e-6);
+        if band_at > probes_from && self.locator.take(&views[probes_from..band_at], geometry_origin, full_open) {
             placement.origin = geometry_origin;
             self.locator.place(&mut placement);
             self.cues = CueReader::for_placement(&placement);
@@ -1278,6 +1284,8 @@ impl GraphicsCaptureApiHandler for Hud {
             map_data_failed: self.fire.heights_failed(),
             map_unknown: self.maps.unrecognised(),
             readout_read: matches!(result, AimResult::Read(_)),
+            readout_fresh: readout_fresh && matches!(result, AimResult::Read(_)),
+            now_ms,
         });
         let c = stats::cycles();
         for action in self.flags.overlay.take_actions() {
@@ -2284,7 +2292,7 @@ impl Hud {
         let read_lately = self.readout_seen_ms.is_some_and(|t| now_ms.saturating_sub(t) <= 10_000) && !self.status.not_english();
         let language = if self.status.not_english() {
             item(t("checklist.language"), t("check.not_english").to_owned(), CheckStatus::Problem, Some(t("fix.language")))
-        } else if read_lately {
+        } else if read_lately || self.status.english_confirmed() {
             item(t("checklist.language"), t("check.english").to_owned(), CheckStatus::Ok, None)
         } else {
             item(t("checklist.language"), t("check.unknown").to_owned(), CheckStatus::Waiting, None)
@@ -3133,7 +3141,7 @@ fn replay(id: &str) {
             hint_row.reset();
             pipeline.set_placement(&placement);
         }
-        if !locator.wanted(placement.layout, meta.t_ms).is_empty() && locator.take(&[view], geometry_origin) {
+        if !locator.wanted(placement.layout, false, meta.t_ms).is_empty() && locator.take(&[view], geometry_origin, false) {
             placement.origin = geometry_origin;
             locator.place(&mut placement);
             origin = placement.origin;
@@ -3146,6 +3154,11 @@ fn replay(id: &str) {
         let band = hint_row.due(meta.t_ms).then_some(view);
         let c = cues.read(&view, origin);
         let c = hint_row.after_read(&mut cues, c, band.as_ref(), std::slice::from_ref(&view), origin, meta.t_ms);
+        let full_open = c.shows(mtc_vision::map::MapView::Full)
+            && pipeline.canvas().is_some_and(|t| t.zoom <= 1.0 + 1e-6);
+        if full_open && !locator.wanted(placement.layout, true, meta.t_ms).is_empty() {
+            locator.take(&[view], geometry_origin, true);
+        }
         // V1 or V2 opened from V3, or V3 again, as live (a press on the map waits for V3).
         {
             use mtc_vision::map::MapView;
@@ -3262,7 +3275,11 @@ fn replay(id: &str) {
         let expected = seat_watch.may_be_gunner(meta.t_ms, SEAT_MENU_RECENT_MS) || last_read_ms.is_some_and(|t| meta.t_ms.saturating_sub(t) <= READOUT_LOST_WITHIN.as_millis() as u64);
         aim.set_expected(expected);
         let result = aim.read(&aim_view, aim_origin);
-        if !matches!(result, AimResult::Read(_)) && foreign_checked_ms.is_none_or(|t| meta.t_ms.saturating_sub(t) >= status::FOREIGN_CHECK_MS) {
+        if !matches!(result, AimResult::Read(_))
+            && !status_watch.not_english()
+            && !status_watch.english_confirmed()
+            && foreign_checked_ms.is_none_or(|t| meta.t_ms.saturating_sub(t) >= status::FOREIGN_CHECK_MS)
+        {
             foreign_checked_ms = Some(meta.t_ms);
             let f = aim.foreign_labels(&aim_view, aim_origin);
             if let Some(f) = f.filter(|f| f.found) {
@@ -3420,7 +3437,15 @@ fn replay(id: &str) {
         let gunner = seat_watch.gunner_now() && !c.shows(mtc_vision::map::MapView::Full);
         let readout_scale = aim.scale().label.1 / aim_layout.readout_text().label.1;
         watch_missing(&mut missing_watch, &bottom_locator, readout_rows.shift().1, gunner, (loading.is_artillery(), !matches!(result, AimResult::Absent)), readout_scale, meta.t_ms);
-        status_watch.update(status::Seen { admin: false, readout_missing: missing_watch.missing_long(meta.t_ms), map_data_failed: false, map_unknown: pipeline.unrecognised(), readout_read: matches!(result, AimResult::Read(_)) });
+        status_watch.update(status::Seen {
+            admin: false,
+            readout_missing: missing_watch.missing_long(meta.t_ms),
+            map_data_failed: false,
+            map_unknown: pipeline.unrecognised(),
+            readout_read: matches!(result, AimResult::Read(_)),
+            readout_fresh: matches!(result, AimResult::Read(_)),
+            now_ms: meta.t_ms,
+        });
         if let Some(d) = stats_record.as_mut() {
             d.config((placement.layout.width, placement.layout.height), placement.layout.dpi, None, None);
             d.take_events();

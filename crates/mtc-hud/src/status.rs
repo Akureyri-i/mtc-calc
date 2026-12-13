@@ -12,10 +12,16 @@
 use mtc_overlay::lang::t;
 use mtc_overlay::{PanelAlert, StatusCard};
 
-/// Translated labels must be seen this many times, these far apart at most, before the card says
-/// the game's text is not English; one English reading clears it.
-const FOREIGN_SIGHTINGS: u32 = 2;
+/// Translated labels must be seen this many consecutive checks in a row, at most this far apart
+/// between consecutive sightings, before the card says the game's text is not English; any check
+/// that does not find them resets the streak, and one English reading clears the alert.
+const FOREIGN_SIGHTINGS: u32 = 3;
 const FOREIGN_WITHIN_MS: u64 = 10_000;
+/// Once this many fresh English angle readout frames (spaced at least `ENGLISH_CONFIRM_GAP_MS`
+/// apart) have been decoded in this run, the session is confirmed to be in English and
+/// translated-label checks stop for the rest of the run.
+const ENGLISH_CONFIRM_READS: u32 = 5;
+const ENGLISH_CONFIRM_GAP_MS: u64 = 250;
 /// The translated labels are looked for at most this often, while the readout is not read.
 pub const FOREIGN_CHECK_MS: u64 = 1_000;
 
@@ -99,16 +105,23 @@ pub struct Seen {
     pub readout_missing: bool,
     pub map_data_failed: bool,
     pub map_unknown: bool,
-    /// The readout was read this frame (English labels).
+    /// The readout was read this frame (English labels, including reused cached reads).
     pub readout_read: bool,
+    /// The readout was freshly decoded this frame (not reused from the skip cache).
+    pub readout_fresh: bool,
+    /// Frame timestamp in milliseconds.
+    pub now_ms: u64,
 }
 
 #[derive(Default)]
 pub struct StatusWatch {
     active: Vec<Problem>,
     dismissed: Vec<Problem>,
-    /// Translated labels: sightings in a row and the last one's time.
+    /// Translated labels: consecutive sightings in a row and the last one's time.
     foreign: (u32, u64),
+    /// Distinct fresh English angle readout frames decoded in this run, and the last one's time.
+    english_reads: u32,
+    last_english_ms: Option<u64>,
     not_english: bool,
     /// Per problem (`Problem::ALL` order): times it came up, times it went away again.
     shown: [u32; 5],
@@ -118,7 +131,11 @@ pub struct StatusWatch {
 impl StatusWatch {
     /// The translated labels were found (`true`) or looked for and not found at `now_ms`.
     pub fn foreign_labels(&mut self, found: bool, now_ms: u64) {
+        if self.english_confirmed() {
+            return;
+        }
         if !found {
+            self.foreign = (0, 0);
             return;
         }
         let (n, last) = self.foreign;
@@ -126,13 +143,19 @@ impl StatusWatch {
         self.foreign = (n, now_ms);
         if n >= FOREIGN_SIGHTINGS && !self.not_english {
             self.not_english = true;
-            log::info!("Status: the readout's labels found in another language {n} times within {} s", FOREIGN_WITHIN_MS / 1000);
+            log::info!("Status: the readout's labels found in another language {n} times in a row");
         }
     }
 
     /// The problems this frame; returns them, logging and counting the ones that came up or went.
     pub fn update(&mut self, seen: Seen) {
         if seen.readout_read {
+            if seen.readout_fresh
+                && self.last_english_ms.is_none_or(|t| seen.now_ms.saturating_sub(t) >= ENGLISH_CONFIRM_GAP_MS)
+            {
+                self.english_reads = self.english_reads.saturating_add(1);
+                self.last_english_ms = Some(seen.now_ms);
+            }
             if self.not_english {
                 log::info!("Status: the readout read with its English labels");
             }
@@ -185,6 +208,12 @@ impl StatusWatch {
         self.not_english
     }
 
+    /// True once enough English readout frames have been read in this run to rule out a
+    /// non-English interface.
+    pub fn english_confirmed(&self) -> bool {
+        self.english_reads >= ENGLISH_CONFIRM_READS
+    }
+
     /// The status card while the panel does not show: the first problem the player has not
     /// closed, at the panel's anchor.
     pub fn card(&self, anchor: (i32, i32), scale: f32) -> Option<StatusCard> {
@@ -214,23 +243,53 @@ impl StatusWatch {
 mod tests {
     use super::*;
 
-    /// Two sightings of translated labels within ten seconds make the problem; an English reading
-    /// clears it and the readout-not-found problem it stood in for comes back.
+    /// Three consecutive sightings of translated labels make the problem; a non-finding resets the
+    /// streak, an English reading clears it, and once confirmed English the alert never comes back.
     #[test]
-    fn translated_labels_need_two_sightings() {
+    fn translated_labels_need_consecutive_sightings_and_lock_out_after_english() {
         let mut w = StatusWatch::default();
         w.foreign_labels(true, 0);
+        w.foreign_labels(true, 1_000);
         w.update(Seen { readout_missing: true, ..Seen::default() });
-        assert_eq!(w.active(), &[Problem::ReadoutMissing]);
+        assert_eq!(w.active(), &[Problem::ReadoutMissing], "two sightings are not enough");
+        // An intervening miss resets the streak.
+        w.foreign_labels(false, 2_000);
+        w.foreign_labels(true, 3_000);
+        w.foreign_labels(true, 4_000);
+        w.update(Seen { readout_missing: true, ..Seen::default() });
+        assert_eq!(w.active(), &[Problem::ReadoutMissing], "streak was reset by miss");
+        // A gap beyond FOREIGN_WITHIN_MS also resets the streak.
         w.foreign_labels(true, 20_000);
         w.update(Seen { readout_missing: true, ..Seen::default() });
         assert_eq!(w.active(), &[Problem::ReadoutMissing], "too far apart");
-        w.foreign_labels(true, 25_000);
+        // Three consecutive sightings within the window trigger the alert.
+        w.foreign_labels(true, 21_000);
+        w.foreign_labels(true, 22_000);
         w.update(Seen { readout_missing: true, ..Seen::default() });
         assert_eq!(w.active(), &[Problem::NotEnglish]);
-        w.update(Seen { readout_read: true, ..Seen::default() });
+        // One English reading clears the alert immediately, even if reused.
+        w.update(Seen { readout_read: true, readout_fresh: true, now_ms: 23_000, ..Seen::default() });
         assert!(w.active().is_empty());
-        assert_eq!((w.shown, w.cleared), ([0, 1, 1, 0, 0], [0, 1, 1, 0, 0]));
+        assert!(!w.english_confirmed());
+        // Cached/reused frames and rapid reads under ENGLISH_CONFIRM_GAP_MS do not advance confirmation.
+        for t in [23_033, 23_066, 23_099, 23_132, 23_200, 23_500] {
+            w.update(Seen { readout_read: true, readout_fresh: false, now_ms: t, ..Seen::default() });
+        }
+        w.update(Seen { readout_read: true, readout_fresh: true, now_ms: 23_100, ..Seen::default() });
+        assert!(!w.english_confirmed(), "reused or closely spaced reads must not lock out foreign checks");
+        // After ENGLISH_CONFIRM_READS distinct fresh English frames spaced >= ENGLISH_CONFIRM_GAP_MS apart,
+        // subsequent foreign sightings are ignored.
+        for i in 1..ENGLISH_CONFIRM_READS {
+            let t = 23_000 + u64::from(i) * ENGLISH_CONFIRM_GAP_MS;
+            w.update(Seen { readout_read: true, readout_fresh: true, now_ms: t, ..Seen::default() });
+        }
+        assert!(w.english_confirmed());
+        for t in [30_000, 31_000, 32_000, 33_000] {
+            w.foreign_labels(true, t);
+        }
+        w.update(Seen { readout_missing: true, ..Seen::default() });
+        assert_eq!(w.active(), &[Problem::ReadoutMissing]);
+        assert_eq!((w.shown, w.cleared), ([0, 1, 2, 0, 0], [0, 1, 1, 0, 0]));
     }
 
     /// A closed card does not come back this run; the next problem shows instead.

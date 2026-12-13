@@ -12,3 +12,4 @@ serde_json = "1.0.154"
 mtc-dataset = { path = "../mtc-dataset" }
 mtc-maps = { path = "../mtc-maps" }
 mtc-ammo = { path = "../mtc-ammo" }
+mtc-overlay = { path = "../mtc-overlay" }

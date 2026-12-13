@@ -37,7 +37,7 @@ use std::time::Duration;
 pub use aim_strip::{AimRow, AimStrip, Axis, hud_right};
 pub use flight::{CardScene, FlightCard, FlightShell, FlightState, Landing, TopView as FlightTopView, GAP as FLIGHT_GAP, MAX_CARDS as FLIGHT_MAX_CARDS, SCENE_ROOM as FLIGHT_SCENE_ROOM, WIDTH as FLIGHT_WIDTH};
 pub use charge_marks::{ChargeDot, ChargeMarks};
-pub use marker_font::{MarkerLabelImage, MarkerRenderOptions, render_marker_labels, render_marker_labels_with};
+pub use marker_font::{MarkerLabelImage, MarkerRenderOptions, render_marker_labels, render_marker_labels_with, render_texts};
 pub use map_marks::{Blast, CHARGE_COLORS, DragMark, Hover, MapMark, MapMarks, NO_GUN, PanFollow, Planning, RangeRing, RingKind, TargetLabel, ZoomFollow};
 pub use zone::Zone;
 pub use panel::{ConsentChoice, DiagAction, MenuItem, MenuPick, PanelAction, PanelAlert, PanelArc, PanelLoad, PanelMenu, PanelSolution, PanelState, PanelTarget, WIDTH as PANEL_WIDTH};

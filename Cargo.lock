@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "mtc-hud"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ctrlc",
  "embed-resource",
@@ -726,6 +726,7 @@ dependencies = [
  "mtc-ammo",
  "mtc-dataset",
  "mtc-maps",
+ "mtc-overlay",
  "serde",
  "serde_json",
 ]

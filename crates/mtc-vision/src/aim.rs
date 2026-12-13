@@ -105,8 +105,10 @@ const GLYPH_BLUR: f32 = 0.6;
 const W_SHAPE: f32 = 30.0;
 const W_EXTRA: f32 = 2.0;
 const NOISE_PER_PX: f32 = 0.4;
-/// The most of the digit height a sign's ink may span ("+" spans about 0.57 of it).
+/// The most of the digit height a "+" or "-" sign's ink may span ("+" spans about 0.57 of it;
+/// "-" is a thin horizontal bar spanning at most ~0.35, never a tall broken digit half).
 const SIGN_MAX_HEIGHT: f32 = 0.8;
+const MINUS_MAX_HEIGHT: f32 = 0.45;
 /// Columns a run may be wider than the glyph it is read as.
 const RUN_SPARE: usize = 3;
 const TALL_NOISE: f32 = 3.0;
@@ -117,8 +119,16 @@ const MISSING_DEGREE: f32 = 6.0;
 const MISSING_OTHER: f32 = 60.0;
 const MAX_COST: f32 = 60.0;
 const G_MAX_DIGIT: f32 = 12.0;
+/// Tighter per-digit ceiling under the forward shadow model: genuine shadow-model digits score
+/// 0.6–7.5 (and narrow "1" scores 0.6–4.5), while a split half-digit or degree+noise shard read
+/// as "1" scores >= 7.5.
+const G_MAX_DIGIT_FWD: f32 = 8.5;
+const G_MAX_ONE_FWD: f32 = 7.2;
 const G_MAX_OTHER: f32 = 15.0;
 const M_MIN: f32 = 3.0;
+/// Minimum runner-up margin even for a loose cross-check read so an exact tie (0.0 margin) on a
+/// blurry low-res digit cannot be rubber-stamped by coincidence.
+const M_LOOSE: f32 = 0.4;
 /// A sign with more ink than the runner-up ("+" over "-") must lead by this much: specks add
 /// strokes, they never take them away, and a flipped sign is the worst misreading.
 const M_SUPERSET: f32 = 8.0;
@@ -149,24 +159,46 @@ const STRAY_GAP: usize = 2;
 /// into runs is sensitive to it.
 const PHASES: [f32; 2] = [-1.0 / 3.0, 1.0 / 3.0];
 /// Translated labels: the elevation label along the strip and the azimuth label under it score at
-/// least these, the English label at the same place at least `FOREIGN_OVER_ENGLISH` lower; then
-/// the value lines must decode under them, a little above or below the reference rows
-/// (`FOREIGN_LINE_DYS`, px on top of the learnt offset).
-const FOREIGN_MIN_SCORE: f32 = 0.55;
-const FOREIGN_MIN_AZIMUTH: f32 = 0.6;
-const FOREIGN_OVER_ENGLISH: f32 = 0.15;
+/// least these, the English label at the same place stays below `FOREIGN_MAX_ENGLISH` and at least
+/// `FOREIGN_OVER_ENGLISH` lower; then the value lines must decode under them, a little above or
+/// below the reference rows (`FOREIGN_LINE_DYS`, px on top of the learnt offset).
+const FOREIGN_MIN_SCORE: f32 = 0.65;
+const FOREIGN_MIN_AZIMUTH: f32 = 0.62;
+const FOREIGN_OVER_ENGLISH: f32 = 0.25;
+const FOREIGN_MAX_ENGLISH: f32 = 0.45;
 const FOREIGN_LINE_DYS: [i32; 5] = [0, 1, -1, 2, -2];
 /// A readout that does not decode is reported as there (`Unreadable`) only with labels this sure.
 const UNREADABLE_LABEL: f32 = 0.7;
 const UNREADABLE_AZ: f32 = 0.55;
-/// Labels this sure are read again from the digits' drop shadow when the digits do not decode:
-/// on snow the grey labels wash out too (the "Elevation" label scores 0.6–0.7 there at 100 %);
-/// the decode's own checks keep wrong readings out.
-const SHADOW_LABEL: f32 = 0.6;
-const SHADOW_AZ: f32 = 0.45;
-/// The best this many label candidates of a search are read again from the shadow (each costs a
-/// decode per shadow offset; a frame of snow without the readout would try them all).
-const SHADOW_CANDIDATES: usize = 2;
+/// Labels this sure are read again with the forward shadow model when the plain decode fails:
+/// on bright snow or across brightness cliffs the grey labels lose contrast; the value-line
+/// decode's own checks keep wrong readings out.
+const SHADOW_LABEL: f32 = 0.45;
+const SHADOW_AZ: f32 = 0.30;
+const SHADOW_PAIR_MAX: f32 = 0.55;
+/// The best this many label candidates of a search are read with the forward shadow model.
+const SHADOW_CANDIDATES: usize = 3;
+/// Soft-clipping scale for high-pass label strips on the fallback rescue pass so strong
+/// background brightness cliffs do not drown out faint grey labels.
+const LABEL_SOFT_CLIP: f32 = 16.0;
+/// Maximum blank column gap allowed between two consecutive matched format slots (when no
+/// punctuation slot was skipped): a wider gap means a narrow digit (like "1") was erased by a
+/// background cliff.
+const MAX_ADJ_GAP: usize = 6;
+/// Extra columns right and rows below a glyph's ink canvas that hold its drop shadow in the
+/// forward-model templates.
+const FWD_PAD_R: usize = 1;
+const FWD_EXTRA_ROWS: usize = 2;
+/// Above this local ground brightness, the plain positive-only line decoder is bypassed in
+/// favour of the forward shadow model when forward offsets are active so low-contrast positive ink
+/// cannot drop thin digits.
+const PLAIN_MAX_GROUND: f32 = 210.0;
+/// Vertical difference between top and bottom clean border strips that marks a horizontal or
+/// diagonal brightness cliff in that column (handled with a local 2D median background).
+const BG_CLIFF_DIFF: f32 = 28.0;
+const BG_MEDIAN_RADIUS: usize = 5;
+/// Label ink brightness (grey RGB ~(201, 208, 211), lowest channel ~201).
+const LABEL_INK_BRIGHT: f32 = 201.0;
 /// The glyph chain's centre relative to the label centre, and between the two lines.
 const POS_X_RANGE: (f32, f32) = (-20.0, 10.0);
 const PAIR_TOL_X: f32 = 8.0;
@@ -288,6 +320,122 @@ struct GlyphPatch {
     widths: Vec<Plane>,
 }
 
+/// Forward-model templates for one glyph width and one shadow offset: blurred ink coverage `a`
+/// and blurred self-occluded drop shadow `s = -(1 - a) * a_shift`, padded right by `FWD_PAD_R`
+/// and below by `FWD_EXTRA_ROWS`, plus precomputed moments for each right-shadow margin `0..=FWD_PAD_R`.
+struct ForwardGlyphWidth {
+    width: usize,
+    a: Plane,
+    s: Plane,
+    /// `[sum_a, sum_s, dot_aa, dot_ss, dot_as]` over `0..(width + extra_r)` columns.
+    stats: [[f32; 5]; FWD_PAD_R + 1],
+}
+
+/// All 14 symbols' forward-model templates for one drop-shadow offset `(sdx, sdy)` in line-window px.
+struct ForwardSet {
+    sdx: f32,
+    sdy: f32,
+    glyphs: Vec<Vec<ForwardGlyphWidth>>,
+}
+
+/// Bilinear sample of a [`Plane`] (0 outside).
+fn sample_plane(p: &Plane, x: f32, y: f32) -> f32 {
+    if x < -1.0 || y < -1.0 || x > p.width as f32 || y > p.height as f32 {
+        return 0.0;
+    }
+    let at = |ix: i32, iy: i32| -> f32 {
+        if ix < 0 || iy < 0 || ix >= p.width as i32 || iy >= p.height as i32 {
+            0.0
+        } else {
+            p.data[iy as usize * p.width + ix as usize]
+        }
+    };
+    let (fx, fy) = (x.floor(), y.floor());
+    let (ax, ay) = (x - fx, y - fy);
+    let (ix, iy) = (fx as i32, fy as i32);
+    let top = at(ix, iy) * (1.0 - ax) + at(ix + 1, iy) * ax;
+    let bottom = at(ix, iy + 1) * (1.0 - ax) + at(ix + 1, iy + 1) * ax;
+    top * (1.0 - ay) + bottom * ay
+}
+
+/// Label template blurred, high-passed, and zero-meaned at full and half resolution.
+fn highpass_label(raw: &Plane) -> ((Plane, f32), (Plane, f32)) {
+    let b = blur(raw, LABEL_BLUR);
+    let ramp = blur(&b, LABEL_HIGHPASS);
+    let t = Plane {
+        data: b.data.iter().zip(&ramp.data).map(|(a, r)| a - r).collect(),
+        ..b
+    };
+    let half = centred(resize(&t, t.width.div_ceil(2), t.height.div_ceil(2)));
+    (centred(t), half)
+}
+
+/// Exact label residual `(I - B)` on uniform ground `bg` with ink over its `(+dx, +dy)` drop shadow.
+fn label_rendered_on(ink_255: &Plane, bg: f32, dx: f32, dy: f32) -> Plane {
+    let mut out = Plane::new(ink_255.width, ink_255.height);
+    for y in 0..ink_255.height {
+        for x in 0..ink_255.width {
+            let a = (ink_255.data[y * ink_255.width + x] / 255.0).clamp(0.0, 1.0);
+            let a_sh = (sample_plane(ink_255, x as f32 - dx, y as f32 - dy) / 255.0).clamp(0.0, 1.0);
+            out.data[y * ink_255.width + x] = (LABEL_INK_BRIGHT - bg) * a - SHADOW_ALPHA * bg * (1.0 - a) * a_sh;
+        }
+    }
+    out
+}
+
+/// Builds the forward-model glyph templates for drop-shadow offset `(sdx, sdy)` in line-window px.
+fn build_forward_set(raw_glyphs: &[Vec<Plane>], sdx: f32, sdy: f32) -> ForwardSet {
+    let glyphs = raw_glyphs
+        .iter()
+        .map(|variants| {
+            variants
+                .iter()
+                .map(|raw| {
+                    let w = raw.width;
+                    let w_ext = w + FWD_PAD_R;
+                    let h_ext = raw.height + FWD_EXTRA_ROWS;
+                    let mut a_raw = Plane::new(w_ext, h_ext);
+                    for r in 0..raw.height {
+                        for c in 0..w {
+                            a_raw.data[r * w_ext + c] = raw.data[r * w + c];
+                        }
+                    }
+                    let mut s_raw = Plane::new(w_ext, h_ext);
+                    for r in 0..h_ext {
+                        for c in 0..w_ext {
+                            let a = a_raw.data[r * w_ext + c];
+                            let a_sh = sample_plane(&a_raw, c as f32 - sdx, r as f32 - sdy);
+                            s_raw.data[r * w_ext + c] = -(1.0 - a) * a_sh;
+                        }
+                    }
+                    let a = blur(&a_raw, GLYPH_BLUR);
+                    let s = blur(&s_raw, GLYPH_BLUR);
+                    let mut stats = [[0.0f32; 5]; FWD_PAD_R + 1];
+                    for (extra_r, st) in stats.iter_mut().enumerate() {
+                        let cw = w + extra_r;
+                        let (mut sa, mut ss, mut aa, mut s2, mut as_) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for r in 0..h_ext {
+                            let arow = &a.data[r * w_ext..][..cw];
+                            let srow = &s.data[r * w_ext..][..cw];
+                            for c in 0..cw {
+                                let (av, sv) = (arow[c], srow[c]);
+                                sa += av;
+                                ss += sv;
+                                aa += av * av;
+                                s2 += sv * sv;
+                                as_ += av * sv;
+                            }
+                        }
+                        *st = [sa, ss, aa, s2, as_];
+                    }
+                    ForwardGlyphWidth { width: w, a, s, stats }
+                })
+                .collect()
+        })
+        .collect();
+    ForwardSet { sdx, sdy, glyphs }
+}
+
 /// A place the "Elevation" label may be.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Candidate {
@@ -365,12 +513,13 @@ fn pad_plane(p: &Plane, pad: usize) -> Plane {
     out
 }
 
-/// Builds the 14 value-line glyph templates and their ink totals from [`GameFont`] for screen line
-/// height `line`: digits are drawn at the reference height (`REF_DIGIT_H` px native, avoiding
-/// upscale blur of small counters), while signs and punctuation are drawn at `line` and normalised
-/// to `'0'`'s hinted height at `line` so their light-hinted proportions (`+`, `-`, `.`, `°`) match
-/// what Roblox draws there.
-fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, [f32; 14]) {
+/// Builds the 14 value-line glyph templates, their unblurred patches (for forward shadow
+/// modelling), and their ink totals from [`GameFont`] for screen line height `line`: digits are
+/// drawn at the reference height (`REF_DIGIT_H` px native, avoiding upscale blur of small
+/// counters), while signs and punctuation are drawn at `line` and normalised to `'0'`'s hinted
+/// height at `line` so their light-hinted proportions (`+`, `-`, `.`, `°`) match what Roblox
+/// draws there.
+fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, Vec<Vec<Plane>>, [f32; 14]) {
     let font = GameFont::get();
     let ref_line = TextScale::REFERENCE.lines.1;
     let zero_at = |l: i32| {
@@ -387,6 +536,7 @@ fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, [f32; 14]) {
     let ph = hi - lo;
 
     let mut glyphs = Vec::with_capacity(SYMBOLS.len());
+    let mut raw_glyphs = Vec::with_capacity(SYMBOLS.len());
     let mut ink = [0.0f32; 14];
     for (i, &ch) in SYMBOLS.iter().enumerate() {
         let d_ref = font.glyph(Weight::Medium, ch, ref_line, 0).expect("ref readout symbol in font");
@@ -424,6 +574,7 @@ fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, [f32; 14]) {
         let natural = make_patch(tw);
         ink[i] = natural.data.iter().sum();
 
+        let mut raw_variants = Vec::new();
         let widths = [tw.saturating_sub(1).max(2), tw, tw + 1]
             .into_iter()
             .fold(Vec::new(), |mut v: Vec<usize>, w| {
@@ -435,6 +586,7 @@ fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, [f32; 14]) {
             .into_iter()
             .map(|w| {
                 let patch = if w == tw { natural.clone() } else { make_patch(w) };
+                raw_variants.push(patch.clone());
                 let (mut t, ss) = centred(blur(&patch, GLYPH_BLUR));
                 let n = ss.sqrt().max(1e-6);
                 t.data.iter_mut().for_each(|v| *v /= n);
@@ -442,8 +594,9 @@ fn build_glyphs(line: i32) -> (Vec<GlyphPatch>, [f32; 14]) {
             })
             .collect();
         glyphs.push(GlyphPatch { widths });
+        raw_glyphs.push(raw_variants);
     }
-    (glyphs, ink)
+    (glyphs, raw_glyphs, ink)
 }
 
 pub struct AimReader {
@@ -454,13 +607,29 @@ pub struct AimReader {
     foreign_half: (Plane, f32),
     foreign_full: (Plane, f32),
     foreign_az: Plane,
+    /// Scaled padded raw ink planes (0–255) for "Elevation" and "Azimuth", retained so shadow-aware
+    /// label templates can be rebuilt when `set_shadow_offsets` updates the shadow offset.
+    elev_ink: Plane,
+    az_ink: Plane,
     /// The "Elevation" label at the current scale, blurred and high-passed, zero mean (with its sum
-    /// of squares), and the same at half resolution; the "Azimuth" label at the current scale,
-    /// blurred.
+    /// of squares), at full and half resolution; plus shadow-aware dipole (mid-light grey ground)
+    /// and bright/white-ground templates, and the matching set for "Azimuth".
     label: (Plane, f32),
     label_half: (Plane, f32),
-    az: Plane,
+    label_mid: (Plane, f32),
+    label_mid_half: (Plane, f32),
+    label_bright: (Plane, f32),
+    label_bright_half: (Plane, f32),
+    az: (Plane, f32),
+    az_half: (Plane, f32),
+    az_mid: (Plane, f32),
+    az_mid_half: (Plane, f32),
+    az_bright: (Plane, f32),
+    az_bright_half: (Plane, f32),
     glyphs: Vec<GlyphPatch>,
+    /// Unblurred glyph ink patches for building forward-model shadow templates lazily per offset.
+    raw_glyphs: Vec<Vec<Plane>>,
+    forward_sets: std::cell::RefCell<Vec<Option<std::sync::Arc<ForwardSet>>>>,
     /// Each symbol's template ink (sum of its mean coverage).
     ink: [f32; 14],
     /// Line height (px) that `glyphs` were built for, avoiding redundant rebuilds.
@@ -468,8 +637,8 @@ pub struct AimReader {
     /// Template digit height and the canvas row of the digits' bottom.
     digit_h: usize,
     base: usize,
-    /// The candidate that read last, tried first on the next frame, and whether it read from the
-    /// shadow-corrected plane (`Area::shadow_corrected`).
+    /// The candidate that read last, tried first on the next frame, and whether it read through
+    /// the forward shadow model.
     last: Option<Candidate>,
     last_corrected: bool,
     /// The drop shadow's offsets to try (view px; `set_shadow_offsets`), empty for the reference
@@ -479,7 +648,7 @@ pub struct AimReader {
     shadow_first: usize,
     /// How each value line read last (elevation, azimuth), tried first.
     line_paths: std::cell::Cell<[Option<LinePath>; 2]>,
-    /// Searches of the whole area so far: each reads from one shadow offset, the next one in turn.
+    /// Searches of the whole area so far.
     searches: usize,
     /// The plane the labels were last found on (whiteness rather than the lowest channel), tried
     /// first; searches since a reading, the other plane taken on every other one.
@@ -526,8 +695,8 @@ struct Area {
     digits_white: bool,
 }
 
-/// How a value line was read: strictly on the plain plane or on a shadow plane (its offset's
-/// index), or the same text loosely on the plain plane and a shadow plane.
+/// How a value line was read: strictly on the plain plane or through the forward shadow model
+/// (its offset's index), or the same text loosely on both.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LinePath {
     Plain,
@@ -535,42 +704,24 @@ enum LinePath {
     Loose(usize),
 }
 
-/// An area's shadow-corrected planes (`Area::shadow_corrected`), one per shadow offset, each made
-/// the first time it is tried; which one read a line (`hit`).
+/// Drop-shadow offsets to try with the forward shadow model during a decode, and which offset read.
 struct Shadows {
-    base: Option<Area>,
-    offsets: Vec<(f32, f32)>,
-    radius: usize,
     order: Vec<usize>,
-    planes: Vec<std::cell::OnceCell<Area>>,
     hit: std::cell::Cell<Option<usize>>,
 }
 
 impl Shadows {
     fn none() -> Self {
-        Self { base: None, offsets: Vec::new(), radius: 0, order: Vec::new(), planes: Vec::new(), hit: std::cell::Cell::new(None) }
+        Self { order: Vec::new(), hit: std::cell::Cell::new(None) }
     }
 
     fn is_empty(&self) -> bool {
-        self.base.is_none() || self.offsets.is_empty()
-    }
-
-    /// Only one offset tried: the `turn`th in the order.
-    fn only_turn(&mut self, turn: usize) {
-        if !self.order.is_empty() {
-            self.order = vec![self.order[turn % self.order.len()]];
-        }
+        self.order.is_empty()
     }
 
     /// The offsets' indices in the order they are tried.
     fn order(&self) -> impl Iterator<Item = usize> + '_ {
-        self.order.iter().copied().filter(|_| !self.is_empty())
-    }
-
-    /// The plane for offset `i`, made now if it was not yet.
-    fn plane(&self, i: usize) -> Option<&Area> {
-        let base = self.base.as_ref()?;
-        Some(self.planes.get(i)?.get_or_init(|| base.shadow_corrected(self.offsets[i], self.radius)))
+        self.order.iter().copied()
     }
 }
 
@@ -658,29 +809,6 @@ impl Area {
             }
         }
         p
-    }
-
-    /// The frame columns `x0..x1` of this area (within it).
-    fn columns(&self, x0: i32, x1: i32) -> Self {
-        let a = ((x0 - self.x0).max(0) as usize).min(self.w.saturating_sub(1));
-        let b = ((x1 - self.x0).max(0) as usize).min(self.w);
-        let w = b.saturating_sub(a).max(1).min(self.w - a);
-        let cut = |plane: &[f32]| -> Vec<f32> {
-            if plane.is_empty() {
-                return Vec::new();
-            }
-            (0..self.h).flat_map(|y| plane[y * self.w + a..y * self.w + a + w].iter().copied()).collect()
-        };
-        Self {
-            x0: self.x0 + a as i32,
-            y0: self.y0,
-            w,
-            h: self.h,
-            data: std::rc::Rc::new(cut(&self.data)),
-            white: std::rc::Rc::new(cut(&self.white)),
-            labels_white: self.labels_white,
-            digits_white: self.digits_white,
-        }
     }
 
     /// The glyphs' coverage estimated from both things they leave on the ground, scaled to 0–255
@@ -979,7 +1107,7 @@ struct Run {
 /// Column runs of `cov > SEG` cut between glyphs (`split_run`, at most 31 wide), the inkiest chain
 /// of runs at most `CHAIN_GAP_ANY` apart (`CHAIN_GAP`, or `DOT_BRIDGE` over a faint dot on
 /// `dot_rows`, between runs within `text_rows`), and the degree ring's broken columns joined.
-fn runs_of(cov: &Plane, dot_rows: (usize, usize), text_rows: (usize, usize)) -> Vec<Run> {
+fn runs_of_inner(cov: &Plane, dot_rows: (usize, usize), text_rows: (usize, usize), forward: bool) -> Vec<Run> {
     let (w, h) = (cov.width, cov.height);
     let ink = |x: usize, y: usize| cov.data[y * w + x] > SEG;
     let col = |x: usize| (0..h).any(|y| ink(x, y));
@@ -994,7 +1122,8 @@ fn runs_of(cov: &Plane, dot_rows: (usize, usize), text_rows: (usize, usize)) -> 
         while x < w && col(x) {
             x += 1;
         }
-        for (a, b) in split_run(cov, s, x) {
+        let spans = if forward { split_run_forward(cov, s, x, dot_rows) } else { split_run(cov, s, x) };
+        for (a, b) in spans {
             for a in (a..b).step_by(31) {
                 let b = (a + 31).min(b);
                 let rows: Vec<usize> = (0..h).filter(|&y| (a..b).any(|c| ink(c, y))).collect();
@@ -1129,6 +1258,109 @@ fn split_run(cov: &Plane, s: usize, e: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// Forward-model variant of `split_run`: on bright white ground, self-occlusion and bilinear
+/// resampling can dim a 1-px bridge inside a single digit (`'0'`, `'7'`, `'4'`) below `SEG`,
+/// so connectivity is traced at a softer bridge threshold (`0.35`) and a run narrower than
+/// `NARROW_PAIR` is only split when a piece is punctuation (dot/degree) rather than two halves
+/// of one digit.
+fn split_run_forward(cov: &Plane, s: usize, e: usize, dot_rows: (usize, usize)) -> Vec<(usize, usize)> {
+    const BRIDGE: f32 = 0.35;
+    let (w, h) = (cov.width, cov.height);
+    let ink = |x: usize, y: usize| cov.data[y * w + x] > BRIDGE;
+    let mut seen = vec![false; (e - s) * h];
+    // (first_col, last_col, top_row, bottom_row, px)
+    let mut pieces: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    for x0 in s..e {
+        for y0 in 0..h {
+            if !ink(x0, y0) || seen[(x0 - s) * h + y0] {
+                continue;
+            }
+            seen[(x0 - s) * h + y0] = true;
+            let mut stack = vec![(x0, y0)];
+            let mut p = (x0, x0, y0, y0, 0usize);
+            while let Some((x, y)) = stack.pop() {
+                p = (p.0.min(x), p.1.max(x), p.2.min(y), p.3.max(y), p.4 + 1);
+                for nx in x.saturating_sub(1).max(s)..(x + 2).min(e) {
+                    for ny in y.saturating_sub(1)..(y + 2).min(h) {
+                        if ink(nx, ny) && !seen[(nx - s) * h + ny] {
+                            seen[(nx - s) * h + ny] = true;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            // Only keep pieces that have at least one core pixel above `SEG`.
+            let has_core = (p.0..=p.1).any(|cx| (p.2..=p.3).any(|cy| cov.data[cy * w + cx] > SEG));
+            if has_core {
+                pieces.push(p);
+            }
+        }
+    }
+    let shared = |p: (usize, usize, usize, usize, usize), q: (usize, usize, usize, usize, usize)| (p.1.min(q.1) + 1).saturating_sub(p.0.max(q.0));
+    let gap = |p: (usize, usize, usize, usize, usize), q: (usize, usize, usize, usize, usize)| p.0.max(q.0).saturating_sub(p.1.min(q.1));
+    let join = |pieces: &mut Vec<(usize, usize, usize, usize, usize)>, i: usize, j: usize| {
+        let q = pieces.remove(j.max(i));
+        let p = &mut pieces[i.min(j)];
+        *p = (p.0.min(q.0), p.1.max(q.1), p.2.min(q.2), p.3.max(q.3), p.4 + q.4);
+    };
+    while let Some((i, j)) = (0..pieces.len()).flat_map(|i| (i + 1..pieces.len()).map(move |j| (i, j))).find(|&(i, j)| shared(pieces[i], pieces[j]) > SPLIT_OVERLAP) {
+        join(&mut pieces, i, j);
+    }
+    while pieces.len() > 1
+        && let Some(i) = pieces.iter().position(|p| p.4 < SPLIT_MIN_INK)
+    {
+        let j = (0..pieces.len()).filter(|&j| j != i).min_by_key(|&j| gap(pieces[i], pieces[j])).expect("another piece");
+        join(&mut pieces, i, j);
+    }
+    if pieces.len() <= 1 {
+        return vec![(s, e)];
+    }
+    let is_punct = |p: &(usize, usize, usize, usize, usize)| {
+        let w = p.1 - p.0 + 1;
+        let dot = w <= 4 && p.2 >= dot_rows.0 + 1;
+        let deg = w <= 7 && p.3 <= 12;
+        let minus = w <= 7 && p.2 >= 11 && p.3 <= 15 && p.3 - p.2 <= 3;
+        dot || deg || minus
+    };
+    // Never cut a single-digit-width run (`<= GW`) into two tall halves (self-occluded '0', '4',
+    // or '7'): narrow touching pairs (`11..=15` px) are already tested as two glyphs by `decode_with`,
+    // so only split here when a narrow merged piece sits strictly in the dot or degree zone.
+    if e - s <= GW && !pieces.iter().any(is_punct) {
+        return vec![(s, e)];
+    }
+    pieces.sort_by_key(|p| p.0);
+    // Merge adjacent tall non-punctuation pieces inside a wider touching run (e.g. '74') when they
+    // touch/overlap and fit inside a single digit's width (`<= GW`), rejoining a self-occluded
+    // digit without merging genuine wide pairs.
+    let mut pi = 0;
+    while pi + 1 < pieces.len() {
+        let (p, q) = (pieces[pi], pieces[pi + 1]);
+        if !is_punct(&p) && !is_punct(&q) && q.0 <= p.1 + 2 && q.1.max(p.1) - p.0 + 1 <= GW {
+            pieces[pi] = (p.0, p.1.max(q.1), p.2.min(q.2), p.3.max(q.3), p.4 + q.4);
+            pieces.remove(pi + 1);
+        } else {
+            pi += 1;
+        }
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (k, p) in pieces.iter().enumerate() {
+        let end = match pieces.get(k + 1) {
+            Some(q) if q.0 > p.1 => q.0,
+            Some(q) => (q.0 + p.1 + 1).div_ceil(2),
+            None => e,
+        };
+        let start = out.last().map_or(s, |l| l.1);
+        if end <= start {
+            continue;
+        }
+        out.push((start, end));
+    }
+    if let Some(l) = out.last_mut() {
+        l.1 = e;
+    }
+    out
+}
+
 /// Zeroes a piece's row ink outside its text segment: segments are parted by at least `STRAY_GAP`
 /// empty rows, the text one has the most ink on rows `lo..=hi`.
 fn keep_text_segment(row_ink: &mut [f32], lo: usize, hi: usize) {
@@ -1158,6 +1390,160 @@ fn keep_text_segment(row_ink: &mut [f32], lo: usize, hi: usize) {
             *v = 0.0;
         }
     }
+}
+
+/// Like `keep_text_segment`, but retains every segment overlapping the digit band `lo..=hi` so
+/// self-occlusion gaps inside a glyph on bright white ground do not chop the glyph in half while
+/// stray blobs wholly outside the digit band are still discarded.
+fn keep_text_segment_in_band(row_ink: &mut [f32], lo: usize, hi: usize) {
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut last: Option<usize> = None;
+    for (y, v) in row_ink.iter().enumerate() {
+        if *v <= 0.0 {
+            continue;
+        }
+        match (last, segments.last_mut()) {
+            (Some(l), Some(s)) if y - l <= STRAY_GAP => s.1 = y,
+            _ => segments.push((y, y)),
+        }
+        last = Some(y);
+    }
+    if segments.len() < 2 {
+        return;
+    }
+    let (mut keep_lo, mut keep_hi) = (usize::MAX, 0usize);
+    for &(a, b) in &segments {
+        if b >= lo && a <= hi {
+            keep_lo = keep_lo.min(a);
+            keep_hi = keep_hi.max(b);
+        }
+    }
+    if keep_lo > keep_hi {
+        let on_digits = |&(a, b): &(usize, usize)| -> f32 { (a.max(lo)..=b.min(hi)).map(|y| row_ink[y]).sum() };
+        (keep_lo, keep_hi) = segments
+            .iter()
+            .copied()
+            .max_by(|p, q| on_digits(p).total_cmp(&on_digits(q)))
+            .expect("segments");
+    }
+    for (y, v) in row_ink.iter_mut().enumerate() {
+        if y < keep_lo || y > keep_hi {
+            *v = 0.0;
+        }
+    }
+}
+
+/// Bilinear sample of a [`Plane`] with coordinates clamped to its interior.
+fn sample_plane_clamped(p: &Plane, x: f32, y: f32) -> f32 {
+    let x = x.clamp(0.0, (p.width - 1) as f32);
+    let y = y.clamp(0.0, (p.height - 1) as f32);
+    let (ix, iy) = (x.floor() as usize, y.floor() as usize);
+    let (jx, jy) = ((ix + 1).min(p.width - 1), (iy + 1).min(p.height - 1));
+    let (ax, ay) = (x - ix as f32, y - iy as f32);
+    let top = p.data[iy * p.width + ix] * (1.0 - ax) + p.data[iy * p.width + jx] * ax;
+    let bottom = p.data[jy * p.width + ix] * (1.0 - ax) + p.data[jy * p.width + jx] * ax;
+    top * (1.0 - ay) + bottom * ay
+}
+
+/// Smooth soft-clip of a high-pass plane so sharp background brightness cliffs do not dominate
+/// normalised cross-correlation over faint grey labels.
+fn soft_clip_plane(p: &Plane, scale: f32) -> Plane {
+    Plane {
+        width: p.width,
+        height: p.height,
+        data: p.data.iter().map(|&v| scale * (v / scale).tanh()).collect(),
+    }
+}
+
+/// Edge-preserving local background on a 24-row value-line window sampled with 2 extra bottom rows
+/// (`win_ext`, height 26): rows 0..=3 sit above the digits and rows 22..=25 below their drop
+/// shadow. Smooth and vertically-split columns are linearly interpolated between their top and
+/// bottom clean strips (using a single-column median right on vertical cliffs to match sub-pixel
+/// blending); columns crossed by a horizontal or diagonal cliff use an 11x11 local median.
+/// Returns `(bg_24, bg_mad, centre_bg_span)`.
+fn estimate_line_bg(win_ext: &Plane) -> (Plane, f32, f32) {
+    let w = win_ext.width;
+    let rows = ROWS + 2 * MARGIN;
+    let col_med = |col: usize, r0: usize, r1: usize| -> f32 {
+        let mut v = [0.0f32; 4];
+        let mut n = 0;
+        for r in r0..=r1 {
+            v[n] = win_ext.data[r * w + col];
+            n += 1;
+        }
+        v[..n].sort_by(f32::total_cmp);
+        if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+    };
+    let top_raw: Vec<f32> = (0..w).map(|c| col_med(c, 0, 3)).collect();
+    let bot_raw: Vec<f32> = (0..w).map(|c| col_med(c, 22, 25)).collect();
+    let smooth_strip = |raw: &[f32], r0: usize, r1: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; w];
+        let mut buf = Vec::with_capacity(12);
+        for c in 0..w {
+            let cliff_l = c > 0 && (raw[c] - raw[c - 1]).abs() > 25.0;
+            let cliff_r = c + 1 < w && (raw[c] - raw[c + 1]).abs() > 25.0;
+            if cliff_l || cliff_r {
+                out[c] = raw[c];
+            } else {
+                buf.clear();
+                for cc in c.saturating_sub(1)..=(c + 1).min(w - 1) {
+                    for r in r0..=r1 {
+                        buf.push(win_ext.data[r * w + cc]);
+                    }
+                }
+                out[c] = median(std::mem::take(&mut buf));
+                buf = Vec::with_capacity(12);
+            }
+        }
+        out
+    };
+    let b_top = smooth_strip(&top_raw, 0, 3);
+    let b_bot = smooth_strip(&bot_raw, 22, 25);
+
+    let mut devs = Vec::with_capacity(w * 4);
+    for c in (0..w).step_by(2) {
+        for r in 0..=3 {
+            devs.push((win_ext.data[r * w + c] - b_top[c]).abs());
+        }
+        for r in 22..=25 {
+            devs.push((win_ext.data[r * w + c] - b_bot[c]).abs());
+        }
+    }
+    let bg_mad = median(devs);
+
+    let mut centre_vals = Vec::with_capacity(160);
+    for c in (w / 6)..(5 * w / 6) {
+        centre_vals.push(b_top[c]);
+        centre_vals.push(b_bot[c]);
+    }
+    let bg_span = percentile(centre_vals.clone(), 90.0) - percentile(centre_vals, 10.0);
+
+    let mut bg = Plane::new(w, rows);
+    let mut patch = Vec::with_capacity((2 * BG_MEDIAN_RADIUS + 1).pow(2));
+    for col in 0..w {
+        if (b_top[col] - b_bot[col]).abs() <= BG_CLIFF_DIFF {
+            for r in 0..rows {
+                let t = ((r as f32 - 1.5) / 22.0).clamp(0.0, 1.0);
+                bg.data[r * w + col] = b_top[col] * (1.0 - t) + b_bot[col] * t;
+            }
+        } else {
+            let x0 = col.saturating_sub(BG_MEDIAN_RADIUS);
+            let x1 = (col + BG_MEDIAN_RADIUS).min(w - 1);
+            for r in 0..rows {
+                let y0 = r.saturating_sub(BG_MEDIAN_RADIUS);
+                let y1 = (r + BG_MEDIAN_RADIUS).min(win_ext.height - 1);
+                patch.clear();
+                for yy in y0..=y1 {
+                    let row = &win_ext.data[yy * w + x0..=yy * w + x1];
+                    patch.extend_from_slice(row);
+                }
+                let n = patch.len();
+                let (_, hi, _) = patch.select_nth_unstable_by(n / 2, f32::total_cmp);
+                bg.data[r * w + col] = *hi;
+            }
+        }
+    }
+    (bg, bg_mad, bg_span)
 }
 
 /// What a run can be read as: one glyph; two (wider than one glyph); a digit, a dot and a digit (the
@@ -1223,9 +1609,11 @@ enum Step {
     Three(usize, usize),
 }
 
-/// One assignment of a run in the cheapest decode: run index, its slots, its symbols.
+/// One assignment of a run in the cheapest decode: run index, its starting format slot, its slots,
+/// and its symbols.
 struct Pick {
     run: usize,
+    slot: usize,
     slots: Vec<char>,
     symbols: Vec<usize>,
 }
@@ -1319,14 +1707,14 @@ fn fit(costs: &[RunCosts], noise: &[f32], digit_like: &[bool], format: &[char]) 
                 text.push(SYMBOLS[s]);
                 i -= 1;
                 j -= 1;
-                picks.push(Pick { run: i, slots: vec![format[j]], symbols: vec![s] });
+                picks.push(Pick { run: i, slot: j, slots: vec![format[j]], symbols: vec![s] });
             }
             Step::Two(a, b) => {
                 text.push(SYMBOLS[b]);
                 text.push(SYMBOLS[a]);
                 i -= 1;
                 j -= 2;
-                picks.push(Pick { run: i, slots: vec![format[j], format[j + 1]], symbols: vec![a, b] });
+                picks.push(Pick { run: i, slot: j, slots: vec![format[j], format[j + 1]], symbols: vec![a, b] });
             }
             Step::Three(a, b) => {
                 text.push(SYMBOLS[b]);
@@ -1334,7 +1722,7 @@ fn fit(costs: &[RunCosts], noise: &[f32], digit_like: &[bool], format: &[char]) 
                 text.push(SYMBOLS[a]);
                 i -= 1;
                 j -= 3;
-                picks.push(Pick { run: i, slots: vec!['d', '.', 'd'], symbols: vec![a, 12, b] });
+                picks.push(Pick { run: i, slot: j, slots: vec!['d', '.', 'd'], symbols: vec![a, 12, b] });
             }
             Step::Start => return None,
         }
@@ -1349,7 +1737,7 @@ impl AimReader {
     }
 
     pub fn with_scale(scale: TextScale) -> Self {
-        let (glyphs, ink) = build_glyphs(scale.lines.1);
+        let (glyphs, raw_glyphs, ink) = build_glyphs(scale.lines.1);
         let empty = (Plane::new(1, 1), 0.0);
         let mut reader = Self {
             scale,
@@ -1360,10 +1748,23 @@ impl AimReader {
             foreign_half: (Plane::new(1, 1), 0.0),
             foreign_full: (Plane::new(1, 1), 0.0),
             foreign_az: Plane::new(1, 1),
+            elev_ink: Plane::new(1, 1),
+            az_ink: Plane::new(1, 1),
             label: empty.clone(),
-            label_half: empty,
-            az: Plane::new(1, 1),
+            label_half: empty.clone(),
+            label_mid: empty.clone(),
+            label_mid_half: empty.clone(),
+            label_bright: empty.clone(),
+            label_bright_half: empty.clone(),
+            az: empty.clone(),
+            az_half: empty.clone(),
+            az_mid: empty.clone(),
+            az_mid_half: empty.clone(),
+            az_bright: empty.clone(),
+            az_bright_half: empty,
             glyphs,
+            raw_glyphs,
+            forward_sets: std::cell::RefCell::new(Vec::new()),
             ink,
             glyphs_line: scale.lines.1,
             digit_h: REF_DIGIT_H,
@@ -1384,11 +1785,39 @@ impl AimReader {
         reader
     }
 
+    /// Rebuilds the shadow-aware label templates (mid-light dipole and bright/white shadow) and
+    /// clears lazily built forward-model digit templates for the active scale and shadow offsets.
+    fn rebuild_shadow_templates(&mut self) {
+        let (dx, dy) = self.offsets().first().copied().unwrap_or((SHADOW_OFFSET, SHADOW_OFFSET));
+        (self.label_mid, self.label_mid_half) = highpass_label(&label_rendered_on(&self.elev_ink, 160.0, dx, dy));
+        (self.label_bright, self.label_bright_half) = highpass_label(&label_rendered_on(&self.elev_ink, 225.0, dx, dy));
+        (self.az_mid, self.az_mid_half) = highpass_label(&label_rendered_on(&self.az_ink, 160.0, dx, dy));
+        (self.az_bright, self.az_bright_half) = highpass_label(&label_rendered_on(&self.az_ink, 225.0, dx, dy));
+        self.forward_sets.borrow_mut().clear();
+    }
+
+    /// Forward-model glyph templates for shadow offset index `i`, built once on first use.
+    fn forward_set(&self, i: usize) -> Option<std::sync::Arc<ForwardSet>> {
+        let offsets = self.offsets();
+        let (ox, oy) = *offsets.get(i)?;
+        let mut cache = self.forward_sets.borrow_mut();
+        if cache.len() != offsets.len() {
+            *cache = vec![None; offsets.len()];
+        }
+        if let Some(set) = &cache[i] {
+            return Some(std::sync::Arc::clone(set));
+        }
+        let (sx, sy) = self.scale.digits;
+        let set = std::sync::Arc::new(build_forward_set(&self.raw_glyphs, ox / sx.max(1e-3), oy / sy.max(1e-3)));
+        cache[i] = Some(std::sync::Arc::clone(&set));
+        Some(set)
+    }
+
     /// The configuration's text scale; the label and glyph templates are redrawn for it.
     pub fn set_scale(&mut self, scale: TextScale) {
         self.scale = scale;
         if self.glyphs_line != scale.lines.1 {
-            (self.glyphs, self.ink) = build_glyphs(scale.lines.1);
+            (self.glyphs, self.raw_glyphs, self.ink) = build_glyphs(scale.lines.1);
             self.glyphs_line = scale.lines.1;
         }
         let (sx, sy) = scale.label;
@@ -1401,18 +1830,13 @@ impl AimReader {
         let az_src = render_label_ink("Azimuth", scale.lines.0);
         let elev_w = ((ref_elev.width as f32 * sx).round() as usize).max(6);
         let elev_h = ((ref_elev.height as f32 * sy).round() as usize).max(4);
-        let elev_padded = pad_plane(&resize(&elev_src, elev_w, elev_h), LABEL_PAD);
-        let b = blur(&elev_padded, LABEL_BLUR);
-        let ramp = blur(&b, LABEL_HIGHPASS);
-        let t = Plane {
-            data: b.data.iter().zip(&ramp.data).map(|(a, r)| a - r).collect(),
-            ..b
-        };
-        self.label_half = centred(resize(&t, t.width.div_ceil(2), t.height.div_ceil(2)));
-        self.label = centred(t);
+        self.elev_ink = pad_plane(&resize(&elev_src, elev_w, elev_h), LABEL_PAD);
+        (self.label, self.label_half) = highpass_label(&self.elev_ink);
         let az_w = ((ref_az.width as f32 * sx).round() as usize).max(6);
         let az_h = ((ref_az.height as f32 * sy).round() as usize).max(4);
-        self.az = blur(&pad_plane(&resize(&az_src, az_w, az_h), LABEL_PAD), LABEL_BLUR);
+        self.az_ink = pad_plane(&resize(&az_src, az_w, az_h), LABEL_PAD);
+        (self.az, self.az_half) = highpass_label(&self.az_ink);
+        self.rebuild_shadow_templates();
 
         let b = blur(&self.foreign_src.0, LABEL_BLUR);
         let ramp = blur(&b, LABEL_HIGHPASS);
@@ -1438,6 +1862,7 @@ impl AimReader {
     pub fn set_shadow_offsets(&mut self, offsets: Vec<(f32, f32)>) {
         self.shadow_offsets = offsets;
         self.shadow_first = 0;
+        self.rebuild_shadow_templates();
         self.last = None;
     }
 
@@ -1464,7 +1889,7 @@ impl AimReader {
             let Some(&c) = reader.candidates(&area, ox, oy).first() else { continue };
             for dy in dys.clone() {
                 reader.line_dy = dy;
-                if let Some(r) = reader.decode_at(&area, &Shadows::none(), oy, c)
+                if let Some(r) = reader.decode_at(&area, &Shadows::none(), oy, c, false)
                     && best.is_none_or(|b| r.cost < b.cost)
                 {
                     best = Some(ReadoutFit { factor, dy, cost: r.cost });
@@ -1514,10 +1939,17 @@ impl AimReader {
             }
             // The rows next to the label's own first; farther only when none of them decodes.
             let at = c.y - oy - LABEL_TOP;
-            let decode = |rows: &mut dyn Iterator<Item = i32>| {
-                rows.filter_map(|s| self.decode_at(&area, &Shadows::none(), oy + s, c).map(|r| (s, r))).min_by_key(|(s, r)| (r.cost, (s - at).abs()))
+            let will_shadow = c.score >= SHADOW_LABEL && az >= SHADOW_AZ && c.score.max(az) >= SHADOW_PAIR_MAX;
+            let decode = |rows: &mut dyn Iterator<Item = i32>, sh: &Shadows, skip_bright: bool| {
+                rows.filter_map(|s| self.decode_at(&area, sh, oy + s, c, skip_bright).map(|r| (s, r))).min_by_key(|(s, r)| (r.cost, (s - at).abs()))
             };
-            let best = decode(&mut (at - 1..=at + 1)).or_else(|| decode(&mut (2..=ROW_FINE).flat_map(|d| [at - d, at + d])));
+            let best = decode(&mut (at - 1..=at + 1), &Shadows::none(), will_shadow)
+                .or_else(|| decode(&mut (2..=ROW_FINE).flat_map(|d| [at - d, at + d]), &Shadows::none(), will_shadow))
+                .or_else(|| {
+                    will_shadow
+                        .then(|| decode(&mut (at - 1..=at + 1), &self.shadows_for_search(0), true))
+                        .flatten()
+                });
             if best.is_some() {
                 return best;
             }
@@ -1525,8 +1957,8 @@ impl AimReader {
         None
     }
 
-    /// Whether the last reading came from the shadow-corrected plane (ground about as bright as the
-    /// glyphs).
+    /// Whether the last reading came from the forward shadow model (ground about as bright as the
+    /// glyphs or crossed by a brightness cliff).
     pub fn last_from_shadow(&self) -> bool {
         self.last.is_some() && self.last_corrected
     }
@@ -1568,7 +2000,7 @@ impl AimReader {
     fn near(&self, c: Candidate, ax: i32, aw: i32) -> (i32, i32) {
         let cx = self.centre(c);
         let line = HALF as f32 * self.scale.digits.0 + 2.0;
-        let az = self.az.width as f32 / 2.0 + 6.0 + (LABEL_BLUR * 4.0).ceil() + 1.0;
+        let az = self.az.0.width as f32 / 2.0 + 6.0 + (LABEL_BLUR * 4.0).ceil() + 1.0;
         let half = line.max(az) + NEAR_MARGIN as f32;
         let x0 = ((cx - half).floor() as i32).max(ax);
         let x1 = ((cx + half).ceil() as i32).min(ax + aw);
@@ -1590,22 +2022,25 @@ impl AimReader {
         let (x0, x1) = self.near(c, ax, aw);
         let area = Area::from_view(view, x0, ay, (x1 - x0) as usize, ah as usize);
         let az = self.az_score(&area, self.centre(c), c.y as f32);
-        // The shadow planes are made only when the plain one does not decode: at the last place,
-        // reading from the shadow costs less than searching the whole area again.
         // At the last place the digits are read whatever the "Azimuth" label scores: on bright
-        // sand the small grey label washes out while the white digits still read. The decode's
-        // own checks keep wrong readings out.
-        for white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
-            let area = area.digits_on(white);
-            let shadows = self.shadows(area.clone());
-            if let Some(r) = self.decode_at(&area, &shadows, client_origin.1, c) {
-                if let Some(i) = shadows.hit.get() {
-                    self.shadow_first = i;
-                }
-                self.last_corrected = shadows.hit.get().is_some();
-                self.digits_on_whiteness = white;
-                return Some(AimResult::Read(r));
+        // sand or cliffs the small grey label washes out while the white digits still read. The
+        // decode's own checks keep wrong readings out.
+        // Try the last-used plain plane with the forward shadow model first, then the alternate
+        // plain plane (without repeating the forward model, which always reads the lowest channel).
+        let shadows = self.shadows();
+        let first = area.digits_on(self.digits_on_whiteness);
+        if let Some(r) = self.decode_at(&first, &shadows, client_origin.1, c, true) {
+            if let Some(i) = shadows.hit.get() {
+                self.shadow_first = i;
             }
+            self.last_corrected = shadows.hit.get().is_some();
+            return Some(AimResult::Read(r));
+        }
+        let alt = area.digits_on(!self.digits_on_whiteness);
+        if let Some(r) = self.decode_at(&alt, &Shadows::none(), client_origin.1, c, true) {
+            self.last_corrected = false;
+            self.digits_on_whiteness = !self.digits_on_whiteness;
+            return Some(AimResult::Read(r));
         }
         if debug_on() {
             eprintln!("  cached place {c:?} failed (az {az:.2})");
@@ -1687,8 +2122,11 @@ impl AimReader {
         let c = Candidate { score, x: (centre - lt.width as f32 / 2.0).round() as i32, y: top };
         // The game's value-line offset is learnt from English readings, which a translated game
         // never gives: the lines are tried a little above and below the reference rows.
-        let labels = score >= FOREIGN_MIN_SCORE && azimuth >= FOREIGN_MIN_AZIMUTH && score - english >= FOREIGN_OVER_ENGLISH;
-        let digits = labels && FOREIGN_LINE_DYS.iter().any(|&dy| [false, true].into_iter().any(|white| self.decode_lines(&area.digits_on(white), &Shadows::none(), oy, c, self.line_dy + dy).is_some()));
+        let labels = score >= FOREIGN_MIN_SCORE
+            && azimuth >= FOREIGN_MIN_AZIMUTH
+            && english <= FOREIGN_MAX_ENGLISH
+            && score - english >= FOREIGN_OVER_ENGLISH;
+        let digits = labels && FOREIGN_LINE_DYS.iter().any(|&dy| [false, true].into_iter().any(|white| self.decode_lines(&area.digits_on(white), &Shadows::none(), oy, c, self.line_dy + dy, false).is_some()));
         Some(ForeignLabels { score, azimuth, english, digits, centre: centre.round() as i32, found: digits })
     }
 
@@ -1701,22 +2139,20 @@ impl AimReader {
     pub fn read(&mut self, view: &FrameView, client_origin: (i32, i32)) -> AimResult {
         let (ox, oy) = client_origin;
         let (ax, ay, aw, ah) = (ox + AREA.0, oy + AREA.1, AREA.2, AREA.3);
-        // The last place, already read again by `read_near`, plainly and from the shadow.
+        // The last place, already read again by `read_near`, plainly and with the forward model.
         let tried = self.last;
         if let Some(r) = self.read_near(view, client_origin) {
             return r;
         }
-        // A frame the readout does not read on would try every offset at every candidate; one in
-        // turn per search finds the readout within as many frames.
         let turn = self.searches;
         self.searches = self.searches.wrapping_add(1);
         let base = Area::from_view(view, ax, ay, aw as usize, ah as usize);
         // The labels are looked for on the plane they were last found on, and on the other one
         // every other search until they read: on bright sand the grey labels wash out of the lowest
-        // channel and stand out of the sand's whiteness, while on snow at small sizes they are
-        // found by their shadow in the lowest channel. Where the readout is expected a search that
-        // finds nothing on one plane tries the other in the same frame; elsewhere one plane a
-        // search keeps looking for an absent readout as cheap as it was.
+        // channel and stand out of the sand's whiteness, while on snow they are found by their drop
+        // shadow in the lowest channel. Where the readout is expected a search that finds nothing on
+        // one plane tries the other in the same frame; elsewhere one plane a search keeps looking
+        // for an absent readout cheap.
         let first = self.labels_on_whiteness != (self.searches_unread % 2 == 1);
         self.searches_unread += 1;
         let planes = if self.expected { vec![first, !first] } else { vec![first] };
@@ -1741,36 +2177,61 @@ impl AimReader {
                 if tried_here {
                     continue;
                 }
+                let will_shadow = c.score >= SHADOW_LABEL && az >= SHADOW_AZ && c.score.max(az) >= SHADOW_PAIR_MAX && shadow_tries < SHADOW_CANDIDATES;
                 for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
-                    if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c) {
+                    if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c, will_shadow) {
                         self.last = Some(c);
                         self.last_corrected = false;
                         (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
                         return AimResult::Read(r);
                     }
                 }
-                // The label is likely there but the digits do not decode: on ground about as bright as
-                // the glyphs (snow) their drop shadow carries them; read again with it, around the
-                // label only (rare, so the extra plane costs little).
-                if c.score >= SHADOW_LABEL && az >= SHADOW_AZ && shadow_tries < SHADOW_CANDIDATES {
+                // The label is likely there but plain positive digits did not decode: on bright
+                // white/snow ground or across brightness cliffs the forward shadow model carries them.
+                if will_shadow {
                     shadow_tries += 1;
                     if debug_on() {
-                        eprintln!("  shadow-corrected digits under the label at {}", c.x);
+                        eprintln!("  forward-model digits under the label at {}", c.x);
                     }
-                    for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
-                        let area = area.digits_on(digits_white);
-                        let mut shadows = self.corrected_near(&area, cx);
-                        shadows.only_turn(turn);
-                        if let Some(r) = self.decode_at(&area, &shadows, oy, c) {
-                            if let Some(i) = shadows.hit.get() {
-                                self.shadow_first = i;
-                            }
-                            self.last = Some(c);
-                            self.last_corrected = true;
-                            (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
-                            return AimResult::Read(r);
+                    let shadows = self.shadows_for_search(turn);
+                    if let Some(r) = self.decode_at(&base.digits_on(false), &shadows, oy, c, true) {
+                        if let Some(i) = shadows.hit.get() {
+                            self.shadow_first = i;
                         }
+                        self.last = Some(c);
+                        self.last_corrected = shadows.hit.get().is_some();
+                        (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, false);
+                        return AimResult::Read(r);
                     }
+                }
+            }
+        }
+        // Fallback label rescue pass: runs only when the fast pass found no reading, searching
+        // soft-clamped high-pass strips with shadow-aware dipole/bright templates and Azimuth-first
+        // projection so mid-light grey ground, pure white snow, and bright/dark cliffs are covered.
+        if self.expected || turn % 2 == 0 {
+            let shadows = self.shadows_for_search(turn);
+            for (c, elev_sc, az_sc) in self.rescue_candidates(&base, ox, oy) {
+                if debug_on() {
+                    eprintln!("  rescue candidate x {} y {} elev {:.2} az {:.2}", c.x, c.y, elev_sc, az_sc);
+                }
+                if tried.is_some_and(|l| l.x == c.x && l.y == c.y) {
+                    continue;
+                }
+                if let Some(r) = self.decode_at(&base.digits_on(false), &shadows, oy, c, true) {
+                    if let Some(i) = shadows.hit.get() {
+                        self.shadow_first = i;
+                    }
+                    self.last = Some(c);
+                    self.last_corrected = shadows.hit.get().is_some();
+                    (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (false, 0, false);
+                    return AimResult::Read(r);
+                }
+                if let Some(r) = self.decode_at(&base.digits_on(true), &Shadows::none(), oy, c, true) {
+                    self.last = Some(c);
+                    self.last_corrected = false;
+                    (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (false, 0, true);
+                    return AimResult::Read(r);
                 }
             }
         }
@@ -1782,18 +2243,6 @@ impl AimReader {
             },
             None => AimResult::Absent,
         }
-    }
-
-    /// The columns of `area` the value lines under a label centred at frame x `cx` are read from,
-    /// with the glyphs rebuilt from their drop shadow (`Area::shadow_corrected`), one plane per
-    /// shadow offset.
-    fn corrected_near(&self, area: &Area, cx: f32) -> Shadows {
-        let (sx, _) = self.scale.digits;
-        let widest = self.offsets().iter().map(|o| o.0).fold(0.0f32, f32::max);
-        let reach = (HALF as f32 + GROUND_RADIUS + 4.0) * sx + widest;
-        let x0 = ((cx - reach).floor() as i32).max(area.x0);
-        let x1 = ((cx + reach).ceil() as i32).min(area.x0 + area.w as i32);
-        self.shadows(area.columns(x0, x1))
     }
 
     /// The shadow offsets to try (view px). Development: `MTC_AIM_SHADOW="x,y;x,y"` gives them
@@ -1822,16 +2271,28 @@ impl AimReader {
         self.shadow_offsets.clone()
     }
 
-    /// `area`'s shadow-corrected planes, made as they are tried, the offset that read last first.
-    fn shadows(&self, area: Area) -> Shadows {
-        let offsets = self.offsets();
-        let first = if self.shadow_first < offsets.len() { self.shadow_first } else { 0 };
-        let order = std::iter::once(first).chain((0..offsets.len()).filter(|&i| i != first)).collect();
+    /// All shadow offsets in priority order (last-working offset first).
+    fn shadows(&self) -> Shadows {
+        let n = self.offsets().len();
+        let first = if self.shadow_first < n { self.shadow_first } else { 0 };
+        let order = std::iter::once(first).chain((0..n).filter(|&i| i != first)).collect();
         Shadows {
-            planes: offsets.iter().map(|_| std::cell::OnceCell::new()).collect(),
-            base: Some(area),
-            offsets,
-            radius: (GROUND_RADIUS * self.scale.digits.0).round() as usize,
+            order,
+            hit: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Shadow offsets to try during a full-area search: the two primary offsets immediately
+    /// (nearest rounded screen offsets) plus one rotating extra offset per search when more exist.
+    fn shadows_for_search(&self, turn: usize) -> Shadows {
+        let all = self.shadows();
+        if all.order.len() <= 2 {
+            return all;
+        }
+        let mut order = vec![all.order[0], all.order[1]];
+        let extra = all.order[2 + turn % (all.order.len() - 2)];
+        order.push(extra);
+        Shadows {
             order,
             hit: std::cell::Cell::new(None),
         }
@@ -1939,18 +2400,22 @@ impl AimReader {
     /// (`x0`, `y0`)) refined at full resolution, on a strip as tall as the label's from `y0`;
     /// `None` when no place near it scores.
     fn refine(&self, area: &Area, x0: i32, y0: i32, hx: usize, hy: usize, sign: f32) -> Option<Candidate> {
-        let (t, tt) = &self.label;
+        let mut best: Option<Candidate> = None;
+        let (t, tt, use_sign, range) = if sign < 0.0 {
+            (&self.label_bright.0, self.label_bright.1, 1.0f32, -4i32..=2)
+        } else {
+            (&self.label.0, self.label.1, sign, -2i32..=2)
+        };
         let lx0 = x0 + 2 * hx as i32 - REFINE_MARGIN;
         let local = self.prepared_strip(area, lx0, y0, t.width + 2 * REFINE_MARGIN as usize, false);
-        let mut best: Option<Candidate> = None;
-        for dy in -2i32..=2 {
-            for dx in -2i32..=2 {
+        for dy in range.clone() {
+            for dx in range.clone() {
                 let (x, y) = (REFINE_MARGIN + dx, 2 * hy as i32 + dy);
                 if x < 0 || y < 0 || x as usize + t.width > local.width || y as usize + t.height > local.height {
                     continue;
                 }
-                let (v, s) = ncc_at(&local, x as usize, y as usize, t, *tt);
-                let v = sign * v;
+                let (v, s) = ncc_at(&local, x as usize, y as usize, t, tt);
+                let v = use_sign * v;
                 if s < LABEL_MIN_STD || v < LABEL_MIN {
                     continue;
                 }
@@ -2016,47 +2481,231 @@ impl AimReader {
         out
     }
 
-    /// The "Azimuth" label where it belongs under an "Elevation" label whose top is at `ly`.
+    /// Best NCC of a 3-template family (`plain ±1`, `mid +1`, `bright +1`) across a prepared window.
+    fn best_label_match(win: &Plane, plain: &(Plane, f32), mid: &(Plane, f32), bright: &(Plane, f32), min_sd: f32) -> f32 {
+        let mut best = -1.0f32;
+        for (tmpl, abs_sign) in [(plain, true), (mid, false), (bright, false)] {
+            if tmpl.0.width > win.width || tmpl.0.height > win.height {
+                continue;
+            }
+            let (res, sd) = match_template(win, &tmpl.0, tmpl.1);
+            for (v, s) in res.data.iter().zip(&sd.data) {
+                if *s < min_sd {
+                    continue;
+                }
+                let score = if abs_sign { v.abs() } else { *v };
+                if score > best {
+                    best = score;
+                }
+            }
+        }
+        best
+    }
+
+    /// The "Azimuth" label where it belongs under an "Elevation" label whose top is at `ly`,
+    /// high-passed identically to the "Elevation" strip and scored across plain, mid-light dipole,
+    /// and bright/white shadow templates.
     fn az_score(&self, area: &Area, cx: f32, ly: f32) -> f32 {
-        let t = &self.az;
-        // the labels' spacing is layout, already at the reference size; only the glyphs scale
+        self.az_score_inner(area, cx, ly, false)
+    }
+
+    fn az_score_inner(&self, area: &Area, cx: f32, ly: f32, soft_clip: bool) -> f32 {
+        let t = &self.az.0;
         let top = ly + (AZIMUTH_TOP - ELEVATION_TOP) as f32;
         let (y0, x0) = (
             top.round() as i32 - 5,
             (cx - t.width as f32 / 2.0).round() as i32 - 6,
         );
-        let win = blur(&area.crop(x0, y0, t.width + 12, t.height + 10), LABEL_BLUR);
-        let (t, tt) = centred(t.clone());
-        let (res, _) = match_template(&win, &t, tt);
-        res.data.iter().fold(-1.0f32, |m, v| m.max(v.abs()))
+        let mut win = self.prepared_rows(area, x0, y0, t.width + 12, t.height + 10, false);
+        if soft_clip {
+            win = soft_clip_plane(&win, LABEL_SOFT_CLIP);
+        }
+        Self::best_label_match(&win, &self.az, &self.az_mid, &self.az_bright, LABEL_MIN_STD * 0.5)
     }
 
-    /// Both lines decoded under candidate `c`, aligned under one label. With shadow-corrected
-    /// planes `shadows` (one per shadow offset), a line that does not decode on `area` is read on
-    /// each in turn; and where none reads it with the margins a decode needs, the same text from
-    /// the plain plane and a shadow one (two looks at different pixels: the glyphs and their
-    /// shadow) is taken.
-    fn decode_at(&self, area: &Area, shadows: &Shadows, oy: i32, c: Candidate) -> Option<AimReading> {
-        self.decode_lines(area, shadows, oy, c, self.line_dy)
+    fn elev_score_clamped(&self, area: &Area, c: Candidate) -> f32 {
+        let t = &self.label.0;
+        let win = soft_clip_plane(
+            &self.prepared_rows(area, c.x - 4, c.y - 4, t.width + 8, t.height + 8, false),
+            LABEL_SOFT_CLIP,
+        );
+        Self::best_label_match(&win, &self.label, &self.label_mid, &self.label_bright, LABEL_MIN_STD * 0.5)
+    }
+
+    /// Searches one soft-clamped high-pass strip across `plain ±1`, `mid +1`, and `bright +1`
+    /// label templates at half resolution and refines the top seeds at full resolution.
+    fn search_clamped_strip(
+        &self,
+        area: &Area,
+        x0: i32,
+        y0: i32,
+        full_set: [&(Plane, f32); 3],
+        half_set: [&(Plane, f32); 3],
+    ) -> Vec<Candidate> {
+        let half = soft_clip_plane(
+            &self.prepared_strip(area, x0, y0, (LABEL_SEARCH.1 - LABEL_SEARCH.0) as usize, true),
+            LABEL_SOFT_CLIP,
+        );
+        // (score, half_x, half_y, tmpl_idx, sign)
+        let mut coarse: Vec<(f32, usize, usize, usize, f32)> = Vec::new();
+        for (ti, (ht, htt)) in half_set.iter().enumerate() {
+            if ht.height > half.height || ht.width > half.width {
+                continue;
+            }
+            let (res, sd) = match_template(&half, ht, *htt);
+            let signs: &[f32] = if ti == 0 { &[1.0, -1.0] } else { &[1.0] };
+            for &sign in signs {
+                for x in 0..res.width {
+                    let (mut best, mut row) = (-1.0f32, 0usize);
+                    for y in 0..res.height {
+                        let v = if sd.at(x, y) < LABEL_MIN_STD * COARSE_STD * 0.6 {
+                            -1.0
+                        } else {
+                            sign * res.at(x, y)
+                        };
+                        if v > best {
+                            best = v;
+                            row = y;
+                        }
+                    }
+                    if best >= COARSE_MIN {
+                        coarse.push((best, x, row, ti, sign));
+                    }
+                }
+            }
+        }
+        coarse.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut seeds: Vec<(f32, usize, usize, usize, f32)> = Vec::new();
+        for c in coarse {
+            if seeds.iter().all(|s| (c.1 as i32 - s.1 as i32).abs() >= COARSE_APART || s.3 != c.3) {
+                seeds.push(c);
+                if seeds.len() == COARSE_SEEDS + 4 {
+                    break;
+                }
+            }
+        }
+        let mut peaks = Vec::new();
+        for (_, hx, hy, ti, sign) in seeds {
+            let (t, tt) = full_set[ti];
+            let lx0 = x0 + 2 * hx as i32 - REFINE_MARGIN;
+            let local = soft_clip_plane(
+                &self.prepared_strip(area, lx0, y0, t.width + 2 * REFINE_MARGIN as usize, false),
+                LABEL_SOFT_CLIP,
+            );
+            let mut best: Option<Candidate> = None;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let (x, y) = (REFINE_MARGIN + dx, 2 * hy as i32 + dy);
+                    if x < 0 || y < 0 || x as usize + t.width > local.width || y as usize + t.height > local.height {
+                        continue;
+                    }
+                    let (v, s) = ncc_at(&local, x as usize, y as usize, t, *tt);
+                    let v = sign * v;
+                    if s < LABEL_MIN_STD * 0.6 || v < 0.42 {
+                        continue;
+                    }
+                    if best.is_none_or(|b| v > b.score) {
+                        best = Some(Candidate { score: v, x: lx0 + x, y: y0 + y });
+                    }
+                }
+            }
+            if let Some(p) = best {
+                peaks.push(p);
+            }
+        }
+        peaks.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.x.cmp(&a.x)));
+        let mut out: Vec<Candidate> = Vec::new();
+        for p in peaks {
+            if out.iter().all(|q| (p.x - q.x).abs() >= LABEL_APART / 2) {
+                out.push(p);
+                if out.len() == 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Fallback label search combining soft-clamped "Elevation" and "Azimuth" strip matches
+    /// across plain, mid-light dipole, and bright/white shadow templates.
+    fn rescue_candidates(&self, area: &Area, ox: i32, oy: i32) -> Vec<(Candidate, f32, f32)> {
+        let x0 = ox + LABEL_SEARCH.0;
+        let elev_y0 = oy + LABEL_TOP + LABEL_STRIP.0;
+        let az_y0 = oy + LABEL_TOP + (AZIMUTH_TOP - ELEVATION_TOP) + LABEL_STRIP.0;
+        let mut raw = self.search_clamped_strip(
+            area,
+            x0,
+            elev_y0,
+            [&self.label, &self.label_mid, &self.label_bright],
+            [&self.label_half, &self.label_mid_half, &self.label_bright_half],
+        );
+        let az_peaks = self.search_clamped_strip(
+            area,
+            x0,
+            az_y0,
+            [&self.az, &self.az_mid, &self.az_bright],
+            [&self.az_half, &self.az_mid_half, &self.az_bright_half],
+        );
+        for a in az_peaks {
+            let cx = a.x as f32 + self.az.0.width as f32 / 2.0;
+            let ex = (cx - self.label.0.width as f32 / 2.0).round() as i32;
+            let ey = a.y - (AZIMUTH_TOP - ELEVATION_TOP);
+            raw.push(Candidate { score: a.score, x: ex, y: ey });
+        }
+        raw.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.x.cmp(&a.x)));
+        let mut dedup: Vec<Candidate> = Vec::new();
+        for c in raw {
+            if dedup.iter().all(|q| (c.x - q.x).abs() >= LABEL_APART / 2) {
+                dedup.push(c);
+            }
+        }
+        let mut scored: Vec<(Candidate, f32, f32)> = dedup
+            .into_iter()
+            .filter_map(|c| {
+                let elev_sc = self.elev_score_clamped(area, c);
+                let az_sc = self.az_score_inner(area, self.centre(c), c.y as f32, true);
+                let hi = elev_sc.max(az_sc);
+                let lo = elev_sc.min(az_sc);
+                (hi >= 0.52 && (lo >= 0.22 || hi >= 0.65)).then_some((
+                    Candidate { score: elev_sc, ..c },
+                    elev_sc,
+                    az_sc,
+                ))
+            })
+            .collect();
+        scored.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
+        scored.truncate(4);
+        scored
+    }
+
+    /// Both lines decoded under candidate `c`, aligned under one label. With forward-model offsets
+    /// `shadows`, a line that does not decode plainly is read through the forward shadow model for
+    /// each offset in turn; and where neither passes strict margins alone, the same text decoded
+    /// loosely from both is taken.
+    fn decode_at(&self, area: &Area, shadows: &Shadows, oy: i32, c: Candidate, skip_bright_plain: bool) -> Option<AimReading> {
+        self.decode_lines(area, shadows, oy, c, self.line_dy, skip_bright_plain)
     }
 
     /// `decode_at` with the value lines `line_dy` px below the reference rows.
-    fn decode_lines(&self, area: &Area, shadows: &Shadows, oy: i32, c: Candidate, line_dy: i32) -> Option<AimReading> {
+    fn decode_lines(&self, area: &Area, shadows: &Shadows, oy: i32, c: Candidate, line_dy: i32, skip_bright_plain: bool) -> Option<AimReading> {
+        shadows.hit.set(None);
         let cx = self.centre(c);
         let preferred = self.line_paths.get();
-        // Each line: the way it read last first, then plainly, from each shadow plane, and
-        // loosely from both; the checks of each way are the same whatever the order.
+        let lowest = area.digits_on(false);
+        let skip_bright_plain = skip_bright_plain || !shadows.is_empty();
+        // Each line: the way it read last first, then plainly, through each forward shadow offset,
+        // and loosely from both; the checks of each way are the same whatever the order.
         let line = |which: usize, base: f32, signed: bool| -> Option<((String, f32, f32), LinePath)> {
             let plain_loose = std::cell::OnceCell::new();
             let via = |path: LinePath| -> Option<(String, f32, f32)> {
                 let r = match path {
-                    LinePath::Plain => self.read_line(area, cx, base, signed, true),
-                    LinePath::Shadow(i) => self.read_line(shadows.plane(i)?, cx, base, signed, true),
+                    LinePath::Plain => self.read_line(area, cx, base, signed, true, skip_bright_plain),
+                    LinePath::Shadow(i) => self.read_line_forward(&lowest, cx, base, signed, true, i),
                     LinePath::Loose(i) => {
-                        let plain = plain_loose.get_or_init(|| self.read_line(area, cx, base, signed, false)).as_ref()?;
-                        let corrected = self.read_line(shadows.plane(i)?, cx, base, signed, false)?;
+                        let plain = plain_loose.get_or_init(|| self.read_line(area, cx, base, signed, false, skip_bright_plain)).as_ref()?;
+                        let corrected = self.read_line_forward(&lowest, cx, base, signed, false, i)?;
                         if debug_on() {
-                            eprintln!("  loose reads: {} and {} from the shadow", plain.0, corrected.0);
+                            eprintln!("  loose reads: {} and {} from the forward model", plain.0, corrected.0);
                         }
                         (plain.0 == corrected.0).then(|| (plain.0.clone(), plain.1.max(corrected.1), plain.2))
                     }
@@ -2101,17 +2750,18 @@ impl AimReader {
         base_in: f32,
         signed: bool,
         strict: bool,
+        skip_bright: bool,
     ) -> Option<(String, f32, f32)> {
-        if let Some(r) = self.read_line_at(area, cx, 0.0, base_in, signed, strict) {
+        if let Some(r) = self.read_line_at(area, cx, 0.0, base_in, signed, strict, skip_bright) {
             return Some(r);
         }
         PHASES
             .iter()
-            .filter_map(|&dx| self.read_line_at(area, cx, dx, base_in, signed, strict))
+            .filter_map(|&dx| self.read_line_at(area, cx, dx, base_in, signed, strict, skip_bright))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// The line sampled with its columns shifted by `dx` px.
+    /// The line sampled with its columns shifted by `dx` px (plain positive-only decoder).
     fn read_line_at(
         &self,
         area: &Area,
@@ -2120,6 +2770,7 @@ impl AimReader {
         base_in: f32,
         signed: bool,
         strict: bool,
+        skip_bright: bool,
     ) -> Option<(String, f32, f32)> {
         let (sx, sy) = self.scale.digits;
         let w = 2 * HALF as usize;
@@ -2140,6 +2791,9 @@ impl AimReader {
             .map(|(r, c)| win.data[r * w + c])
             .collect();
         let g = median(sample);
+        if skip_bright && g > PLAIN_MAX_GROUND {
+            return None;
+        }
         let den = (255.0 - g).max(8.0);
         win.data
             .iter_mut()
@@ -2161,6 +2815,127 @@ impl AimReader {
             .then_some((text, cost, centre - cx))
     }
 
+    /// One value line decoded with the exact physical forward shadow model for offset `offset_idx`.
+    /// When the line fails at `base_in` because the game shifted the readout rows by 2 px (e.g.
+    /// expanded vs collapsed bar or window border offset), retries once at the detected vertical shift.
+    fn read_line_forward(
+        &self,
+        area: &Area,
+        cx: f32,
+        base_in: f32,
+        signed: bool,
+        strict: bool,
+        offset_idx: usize,
+    ) -> Option<(String, f32, f32)> {
+        let fset = self.forward_set(offset_idx)?;
+        let try_base = |b: f32| -> (Option<(String, f32, f32)>, Option<i32>) {
+            let (first, shift) = self.read_line_forward_at(area, cx, 0.0, b, signed, strict, &fset);
+            if first.is_some() {
+                return (first, None);
+            }
+            let best = PHASES
+                .iter()
+                .filter_map(|&dx| self.read_line_forward_at(area, cx, dx, b, signed, strict, &fset).0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            (best, shift)
+        };
+        let (res, shift) = try_base(base_in);
+        if res.is_some() {
+            return res;
+        }
+        if let Some(dy) = shift {
+            return try_base(base_in + dy as f32 * self.scale.digits.1).0;
+        }
+        None
+    }
+
+    fn read_line_forward_at(
+        &self,
+        area: &Area,
+        cx: f32,
+        dx: f32,
+        base_in: f32,
+        signed: bool,
+        strict: bool,
+        fset: &ForwardSet,
+    ) -> (Option<(String, f32, f32)>, Option<i32>) {
+        let (sx, sy) = self.scale.digits;
+        let w = 2 * HALF as usize;
+        let rows = ROWS + 2 * MARGIN;
+        let rows_ext = rows + 2;
+        let mut win_ext = Plane::new(w, rows_ext);
+        for r in 0..rows_ext {
+            for col in 0..w {
+                win_ext.data[r * w + col] = area.bilinear(
+                    cx + dx + sx * (col as f32 - HALF as f32),
+                    base_in + sy * (r as f32 - self.base as f32),
+                );
+            }
+        }
+        let (bg, bg_mad, _) = estimate_line_bg(&win_ext);
+        let mut seg = Plane::new(w, rows);
+        let mut res = Plane::new(w, rows);
+        let pos_floor = (3.5 * bg_mad).max(10.0);
+        let sh_floor = (4.5 * bg_mad).max(24.0);
+        let noise_dead = 2.2 * bg_mad;
+        for r in 0..rows {
+            for col in 0..w {
+                let v = win_ext.data[r * w + col];
+                let b = bg.data[r * w + col];
+                res.data[r * w + col] = v - b;
+                let pos_avail = (255.0 - b - noise_dead).max(0.0);
+                let pos = ((v - b - noise_dead).max(0.0) / pos_avail.max(8.0)).clamp(0.0, 1.0);
+                let rel_pos = (pos_avail / pos_floor).clamp(0.0, 1.0);
+                let (sx_p, sy_p) = (col as f32 + fset.sdx, r as f32 + fset.sdy);
+                let vs = sample_plane_clamped(&win_ext, sx_p, sy_p);
+                let bs = sample_plane_clamped(&bg, sx_p, sy_p.min((rows - 1) as f32));
+                // Subtract the local background noise floor before normalising shadow depth so
+                // textured snow grain stays near zero while bilinearly softened 1-px vertical
+                // stem shadows (e.g. '1' at 0.43 of full shadow) cross `SEG`.
+                let sh = ((bs - vs - noise_dead).max(0.0) / (0.72 * SHADOW_ALPHA * bs).max(8.0)).clamp(0.0, 1.0);
+                // Only pull drop-shadow darkening into the segmentation mask where the ground is
+                // bright enough for the shadow to rival white ink; on dark/medium textured ground
+                // (sand, grass, rocks) white ink already has >100 contrast and dark ground patches
+                // would otherwise mimic drop shadows.
+                let sh_need = ((bs - 150.0) / 50.0).clamp(0.0, 1.0);
+                let rel_sh = sh_need * ((SHADOW_ALPHA * bs) / sh_floor).clamp(0.0, 1.0);
+                seg.data[r * w + col] = (rel_pos * pos).max(rel_sh * sh);
+            }
+        }
+        // Stretch segmentation coverage by its 99th percentile (just as the plain path does) so
+        // 1-px drop shadows softened by bilinear upsampling at 100 %–125 % still cross `SEG`.
+        let seg_hi = percentile(seg.data.clone(), 99.0);
+        if seg_hi >= 0.35 && seg_hi < 0.98 {
+            seg.data.iter_mut().for_each(|v| *v = (*v / seg_hi).clamp(0.0, 1.0));
+        }
+        if let Some((text, cost, (x0, x1))) = self.decode_forward(&seg, &res, &bg, fset, signed, strict) {
+            let centre = cx + dx - HALF as f32 * sx + sx * (x0 + x1) as f32 / 2.0;
+            if debug_on() {
+                eprintln!("  fwd line {text} cost {cost:.1} centre {:.1}", centre - cx);
+            }
+            let ok = (POS_X_RANGE.0..=POS_X_RANGE.1)
+                .contains(&(centre - cx))
+                .then_some((text, cost, centre - cx));
+            return (ok, None);
+        }
+        // Detect a systematic +/-2 px vertical shift of digit bottoms so caller can re-centre once.
+        let dot_row = (self.base as f32 + 1.0 - DOT_ZONE * self.digit_h as f32).round() as usize;
+        let runs = runs_of_inner(&seg, (dot_row, self.base + 3), (3, rows - 1), true);
+        let mut bottoms: Vec<i32> = runs
+            .iter()
+            .filter(|r| (r.bottom - r.top + 1) >= (0.7 * self.digit_h as f32) as usize && r.w <= 2 * GW + 4)
+            .map(|r| r.bottom as i32 - self.base as i32)
+            .collect();
+        let shift = if bottoms.len() >= 2 {
+            bottoms.sort_unstable();
+            let med = bottoms[bottoms.len() / 2];
+            (med.abs() == 2).then_some(med)
+        } else {
+            None
+        };
+        (None, shift)
+    }
+
     /// Each symbol's template slid along the run (and one row up or down): the best window counts,
     /// ink of the run outside it costs a little. Only the symbols `allowed` are slid (the shape
     /// rules exclude the rest: sliding all 14 was most of a read's time).
@@ -2174,7 +2949,7 @@ impl AimReader {
             for t in &g.widths {
                 let width = t.width;
                 // A run this much wider than the glyph holds more than it: a "+" with the "1" after
-                // it merged into one run read "+11.32" as "+1.32" (1920x720 at 100 %).
+                // it merged into one run read "+11.32" as "+1.32".
                 if w > width + RUN_SPARE {
                     continue;
                 }
@@ -2211,24 +2986,243 @@ impl AimReader {
         out
     }
 
+    /// Forward-model template matching on the blurred residual `r_band` against exact rendered
+    /// templates `T = (255 - B) * A + 0.35 * B * S`. Uses the O(1) scalar background formula on
+    /// smooth runs and the exact per-pixel background formula whenever a brightness cliff crosses
+    /// the glyph window. `limit_x` prevents right shadow padding from overlapping the next glyph.
+    #[allow(clippy::too_many_arguments)]
+    fn slide_costs_forward(
+        &self,
+        r_band: &Band,
+        seg_band: &Band,
+        seg: &Plane,
+        bg: &Plane,
+        bg_cols: &[[(f32, f32, f32); 3]],
+        bg_lo: usize,
+        fset: &ForwardSet,
+        x: usize,
+        w: usize,
+        prev_end: usize,
+        limit_x: usize,
+        allowed: [bool; 14],
+    ) -> [f32; 14] {
+        let run_ink = seg_band.raw(x, x + w);
+        let ph_fwd = r_band.rows;
+        let bw = r_band.width;
+        let sh_reach = fset.sdx.ceil() as usize + 1;
+        let mut out = [INF; 14];
+        for (i, variants) in fset.glyphs.iter().enumerate() {
+            if !allowed[i] {
+                continue;
+            }
+            for ft in variants {
+                let width = ft.width;
+                if w > width + RUN_SPARE {
+                    continue;
+                }
+                let tw_ext = ft.a.width;
+                // On pure white ground, self-occlusion can hide the left columns of a narrow glyph
+                // (leaving only its right edge in `seg`), so slide left down to `x + w - width - 1`,
+                // while staying strictly clear of the neighbouring runs (`prev_end`, `limit_x`) so
+                // two runs can never match the same glyph twice.
+                let min_o = prev_end.saturating_sub(1) as isize;
+                let lo_o = (x as isize + w as isize - width as isize - 1).min(x as isize - 1).max(min_o);
+                let hi_o = (x as isize + (w as isize - width as isize).max(0) + 2).max(x as isize + 2);
+                for o in lo_o..hi_o {
+                    if o < 0 || o as usize + width > bw || o as usize + width > limit_x + 1 {
+                        continue;
+                    }
+                    let o = o as usize;
+                    let extra_r = limit_x.saturating_sub(o + width).min(FWD_PAD_R);
+                    let cw = width + extra_r;
+                    if o + cw > bw {
+                        continue;
+                    }
+                    let (a_ol, b_ol) = (o.max(x), (o + width).min(x + w));
+                    let outside = run_ink - if b_ol > a_ol { seg_band.raw(a_ol, b_ol) } else { 0.0 };
+                    let extra = W_EXTRA * outside / self.digit_h as f32;
+                    let n = (ph_fwd * cw) as f32;
+                    let near_prev = prev_end > 0 && o <= prev_end + 2;
+                    for d in 0..3 {
+                        let (sum_r, sq_r) = r_band.blurred(d, o, o + cw);
+                        let var_r = sq_r - sum_r * sum_r / n;
+                        if var_r < 1e-6 {
+                            continue;
+                        }
+                        // Check whether local background is uniform enough for the O(1) scalar path.
+                        let (mut b_min, mut b_max, mut b_sum) = (255.0f32, 0.0f32, 0.0f32);
+                        for col_stat in &bg_cols[o..o + cw] {
+                            let (cmin, cmax, csum) = col_stat[d];
+                            b_min = b_min.min(cmin);
+                            b_max = b_max.max(cmax);
+                            b_sum += csum;
+                        }
+                        let has_prev_shadow = near_prev && b_max > 150.0;
+                        let ncc = if b_max - b_min <= 30.0 && !has_prev_shadow {
+                            let b_mid = (b_sum / n).clamp(0.0, 255.0);
+                            let alpha = (255.0 - b_mid).max(0.0);
+                            let beta = SHADOW_ALPHA * b_mid;
+                            let [sa, ss, aa, s2, as_] = ft.stats[extra_r];
+                            let mean_t = (alpha * sa + beta * ss) / n;
+                            let norm2_t = alpha * alpha * aa + 2.0 * alpha * beta * as_ + beta * beta * s2 - n * mean_t * mean_t;
+                            if norm2_t < 1e-6 {
+                                continue;
+                            }
+                            let (mut dot_ra, mut dot_rs) = (0.0f32, 0.0f32);
+                            for r in 0..ph_fwd {
+                                let rrow = &r_band.bb.data[(r + d) * bw + o..][..cw];
+                                let arow = &ft.a.data[r * tw_ext..][..cw];
+                                let srow = &ft.s.data[r * tw_ext..][..cw];
+                                for c in 0..cw {
+                                    let rv = rrow[c];
+                                    dot_ra += rv * arow[c];
+                                    dot_rs += rv * srow[c];
+                                }
+                            }
+                            let num = alpha * dot_ra + beta * dot_rs - sum_r * mean_t;
+                            num / (var_r * norm2_t).sqrt()
+                        } else {
+                            let (mut sum_t, mut sq_t, mut dot_rt) = (0.0f32, 0.0f32, 0.0f32);
+                            for r in 0..ph_fwd {
+                                let y_img = bg_lo + d + r;
+                                let rrow = &r_band.bb.data[(r + d) * bw + o..][..cw];
+                                let brow = &bg.data[y_img * bw + o..][..cw];
+                                let arow = &ft.a.data[r * tw_ext..][..cw];
+                                let srow = &ft.s.data[r * tw_ext..][..cw];
+                                for c in 0..cw {
+                                    let bv = brow[c].clamp(0.0, 255.0);
+                                    let mut sv = srow[c];
+                                    if has_prev_shadow && o + c < prev_end + sh_reach {
+                                        let sx = (o + c) as f32 - fset.sdx;
+                                        if sx < (prev_end as f32).min(o as f32) {
+                                            let sy = y_img as f32 - fset.sdy;
+                                            let a_prev = sample_plane_clamped(seg, sx, sy);
+                                            if a_prev > 0.05 {
+                                                let occ = (1.0 - arow[c].clamp(0.0, 1.0)) * a_prev;
+                                                sv = (sv - occ).max(-1.0);
+                                            }
+                                        }
+                                    }
+                                    let tv = (255.0 - bv) * arow[c] + SHADOW_ALPHA * bv * sv;
+                                    sum_t += tv;
+                                    sq_t += tv * tv;
+                                    dot_rt += rrow[c] * tv;
+                                }
+                            }
+                            let var_t = sq_t - sum_t * sum_t / n;
+                            if var_t < 1e-6 {
+                                continue;
+                            }
+                            (dot_rt - sum_r * sum_t / n) / (var_r * var_t).sqrt()
+                        };
+                        let c = W_SHAPE * (1.0 - ncc) + extra;
+                        if c < out[i] {
+                            out[i] = c;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn decode(&self, cov: &Plane, signed: bool, strict: bool) -> Option<(String, f32, (usize, usize))> {
+        let lo = self.base + 1 - self.digit_h - 4;
+        let band = Band::new(&sub_plane(cov, 0, lo - 1, cov.width, self.base + 2 - lo + 2));
+        self.decode_with(cov, signed, strict, false, |x, w, _prev_end, _limit_x, allowed| {
+            self.slide_costs(&band, x, w, allowed)
+        })
+    }
+
+    fn decode_forward(
+        &self,
+        seg: &Plane,
+        res: &Plane,
+        bg: &Plane,
+        fset: &ForwardSet,
+        signed: bool,
+        strict: bool,
+    ) -> Option<(String, f32, (usize, usize))> {
+        let lo = self.base + 1 - self.digit_h - 4;
+        let hi_fwd = self.base + 2 + FWD_EXTRA_ROWS;
+        let r_band = Band::new(&sub_plane(res, 0, lo - 1, res.width, hi_fwd - lo + 2));
+        let seg_band = Band::new(&sub_plane(seg, 0, lo - 1, seg.width, self.base + 2 - lo + 2));
+        let ph_fwd = r_band.rows;
+        let bw = bg.width;
+        let bg_lo = lo - 1;
+        let mut bg_cols = vec![[(255.0f32, 0.0f32, 0.0f32); 3]; bw];
+        for col in 0..bw {
+            for d in 0..3 {
+                let (mut mn, mut mx, mut sm) = (255.0f32, 0.0f32, 0.0f32);
+                for r in 0..ph_fwd {
+                    let bv = bg.data[(bg_lo + d + r) * bw + col];
+                    mn = mn.min(bv);
+                    mx = mx.max(bv);
+                    sm += bv;
+                }
+                bg_cols[col][d] = (mn, mx, sm);
+            }
+        }
+        self.decode_with(seg, signed, strict, true, |x, w, prev_end, limit_x, allowed| {
+            self.slide_costs_forward(&r_band, &seg_band, seg, bg, &bg_cols, bg_lo, fset, x, w, prev_end, limit_x, allowed)
+        })
+    }
+
     /// Text (without the degree sign), cost and the window columns the glyphs span of a line window,
     /// or `None` when it does not pass every check; not `strict`, without the margin each glyph must
     /// win by over its runner-up. The span leaves noise runs out: a speck in the chain moved a line's
     /// centre by 8 px and the two lines no longer paired.
-    fn decode(&self, cov: &Plane, signed: bool, strict: bool) -> Option<(String, f32, (usize, usize))> {
+    fn decode_with(
+        &self,
+        cov: &Plane,
+        signed: bool,
+        strict: bool,
+        keep_in_band_gaps: bool,
+        slide: impl Fn(usize, usize, usize, usize, [bool; 14]) -> [f32; 14],
+    ) -> Option<(String, f32, (usize, usize))> {
         let dot_row = (self.base as f32 + 1.0 - DOT_ZONE * self.digit_h as f32).round() as usize;
         let band_rows = ((self.base + 1 - self.digit_h).saturating_sub(BAND_SPILL), self.base + BAND_SPILL);
-        let runs = runs_of(cov, (dot_row, self.base + 1), band_rows);
-        let lo = self.base + 1 - self.digit_h - 4;
-        // the template rows with a spare row above and below
-        let band = Band::new(&sub_plane(cov, 0, lo - 1, cov.width, self.base + 2 - lo + 2));
+        let mut runs = runs_of_inner(cov, (dot_row, self.base + 1), band_rows, keep_in_band_gaps);
         let (band_top, dh) = (self.base + 1 - self.digit_h, self.digit_h as f32);
-        // which shapes the ink of columns x..x+w allows: (digit, sign, dot, degree)
-        let shape = |x: usize, w: usize| -> (bool, bool, bool, bool) {
+        if keep_in_band_gaps {
+            // Re-join a mid-band left fragment split from a glyph by self-occlusion on pure white
+            // ground (e.g. the left arm of '+' or '4' separated by a 1-px column gap) while never
+            // merging dots, minus signs, or degrees.
+            let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
+            for r in runs {
+                let is_first = merged.len() == 1;
+                if let Some(p) = merged.last_mut()
+                    && p.top > band_top + 1
+                    && p.bottom + 1 < self.base
+                    && r.x >= p.x + p.w
+                    && ((p.w <= 2 && r.x - (p.x + p.w) <= 2) || (p.w <= 4 && r.x - (p.x + p.w) <= 1))
+                    && r.x + r.w - p.x <= GW
+                    && p.top >= r.top
+                    && p.bottom <= r.bottom
+                    && !(signed
+                        && is_first
+                        && p.bottom - p.top <= 3
+                        && (r.bottom - r.top + 1) as f32 >= DIGIT_MIN_HEIGHT * dh)
+                {
+                    p.w = r.x + r.w - p.x;
+                    p.top = p.top.min(r.top);
+                    p.bottom = p.bottom.max(r.bottom);
+                    continue;
+                }
+                merged.push(r);
+            }
+            runs = merged;
+        }
+        // which shapes the ink of columns x..x+w allows: (digit, plus, minus, dot, degree)
+        let shape = |x: usize, w: usize| -> (bool, bool, bool, bool, bool) {
             let mut row_ink: Vec<f32> = (0..cov.height).map(|y| (x..x + w).map(|c| cov.at(c, y)).filter(|v| *v > SEG).sum()).collect();
-            keep_text_segment(&mut row_ink, band_top.saturating_sub(BAND_SPILL), self.base + BAND_SPILL);
+            if keep_in_band_gaps {
+                keep_text_segment_in_band(&mut row_ink, band_top, self.base);
+            } else {
+                keep_text_segment(&mut row_ink, band_top.saturating_sub(BAND_SPILL), self.base + BAND_SPILL);
+            }
             let (Some(top), Some(bottom)) = (row_ink.iter().position(|v| *v > 0.0), row_ink.iter().rposition(|v| *v > 0.0)) else {
-                return (false, false, false, false);
+                return (false, false, false, false, false);
             };
             let total: f32 = row_ink.iter().sum::<f32>().max(1e-6);
             let share = |keep: &dyn Fn(usize) -> bool| row_ink.iter().enumerate().filter(|(y, _)| keep(*y)).map(|(_, v)| v).sum::<f32>() / total;
@@ -2238,43 +3232,49 @@ impl AimReader {
             let within = share(&out_of_band) <= SPILL_INK && stray_rows < STRAY_ROWS;
             let dot_top = self.base as f32 + 1.0 - DOT_ZONE * dh;
             let degree_bottom = band_top as f32 + DEGREE_ZONE * dh;
+            let h = (bottom + 1 - top) as f32;
             (
-                within && (bottom + 1 - top) as f32 >= DIGIT_MIN_HEIGHT * dh,
+                within && h >= DIGIT_MIN_HEIGHT * dh,
                 // A sign spans the middle of the digit band only; a "+" run with a digit's full height
-                // has a digit merged into it (1920x720 at 100 %: "+1" read as "+").
-                within && ((bottom + 1 - top) as f32) <= SIGN_MAX_HEIGHT * dh,
-                share(&|y| (y as f32) < dot_top) <= STRAY_INK && bottom + BAND_SPILL >= self.base,
+                // has a digit merged into it, and "-" is a thin horizontal bar only.
+                within && h <= SIGN_MAX_HEIGHT * dh,
+                within && h <= MINUS_MAX_HEIGHT * dh,
+                share(&|y| (y as f32) < dot_top) <= STRAY_INK && bottom + 1 >= self.base,
                 share(&|y| (y as f32) > degree_bottom) <= STRAY_INK,
             )
         };
-        // each symbol's cost for columns x..x+w, ruling out the shapes their ink excludes (the same
-        // piece comes up again and again among a wide run's splits)
-        let memo: std::cell::RefCell<std::collections::HashMap<(usize, usize), [f32; 14]>> = Default::default();
-        let glyph = |x: usize, w: usize| -> [f32; 14] {
-            if let Some(c) = memo.borrow().get(&(x, w)) {
+        // each symbol's cost for columns x..x+w (bounded by `prev_end` and `limit_x`), ruling out excluded shapes
+        let memo: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), [f32; 14]>> = Default::default();
+        let glyph = |x: usize, w: usize, prev_end: usize, limit_x: usize| -> [f32; 14] {
+            let key = if keep_in_band_gaps { (x, w, prev_end, limit_x) } else { (x, w, 0, 0) };
+            if let Some(c) = memo.borrow().get(&key) {
                 return *c;
             }
-            let (digit, sign, dot, degree) = shape(x, w);
+            let (digit, plus, minus, dot, degree) = shape(x, w);
             let allowed: [bool; 14] = std::array::from_fn(|i| match i {
                 0..10 => digit,
-                10 | 11 => sign,
+                10 => plus,
+                11 => minus,
                 12 => dot,
                 _ => degree,
             });
-            let c = self.slide_costs(&band, x, w, allowed);
-            memo.borrow_mut().insert((x, w), c);
+            let c = slide(x, w, prev_end, limit_x, allowed);
+            memo.borrow_mut().insert(key, c);
             c
         };
         // the dot alone, for the middle piece of a digit-dot-digit split
-        let dot_only = |x: usize, w: usize| -> f32 {
-            if !shape(x, w).2 {
+        let dot_only = |x: usize, w: usize, prev_end: usize, limit_x: usize| -> f32 {
+            if !shape(x, w).3 {
                 return INF;
             }
-            self.slide_costs(&band, x, w, std::array::from_fn(|i| i == 12))[12]
+            slide(x, w, prev_end, limit_x, std::array::from_fn(|i| i == 12))[12]
         };
         let costs: Vec<RunCosts> = runs
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(idx, r)| {
+                let prev_end = idx.checked_sub(1).map_or(0, |p| runs[p].x + runs[p].w);
+                let next_x = runs.get(idx + 1).map_or(cov.width, |nr| nr.x);
                 // the run cut into two glyphs, both at most GW + 2 wide
                 let pairs = || {
                     let mut pair = Box::new([[INF; 14]; 14]);
@@ -2282,7 +3282,7 @@ impl AimReader {
                         if cut > GW + 2 || r.w - cut > GW + 2 {
                             continue;
                         }
-                        let (a, b) = (glyph(r.x, cut), glyph(r.x + cut, r.w - cut));
+                        let (a, b) = (glyph(r.x, cut, prev_end, r.x + cut), glyph(r.x + cut, r.w - cut, r.x + cut, next_x));
                         for (i, ai) in a.iter().enumerate() {
                             for (j, bj) in b.iter().enumerate() {
                                 pair[i][j] = pair[i][j].min(ai + bj);
@@ -2292,11 +3292,9 @@ impl AimReader {
                     pair
                 };
                 if r.w <= GW + 2 {
-                    // Only a "1" is narrow enough to share one glyph's width with another: at 100 %
-                    // "51" and "71" overlap in columns and come as one 14-15 px run (1600x900 and
-                    // 2560x1080).
+                    // Only a "1" is narrow enough to share one glyph's width with another.
                     let two = (r.w >= NARROW_PAIR).then(pairs);
-                    return RunCosts { one: Some(glyph(r.x, r.w)), two, three: None, narrow: true };
+                    return RunCosts { one: Some(glyph(r.x, r.w, prev_end, next_x)), two, three: None, narrow: true };
                 }
                 let pair = pairs();
                 // a digit, a dot and a digit: the middle piece narrow
@@ -2306,11 +3304,11 @@ impl AimReader {
                         if c1 > GW + 2 || r.w - c2 > GW + 2 {
                             continue;
                         }
-                        let dot = dot_only(r.x + c1, c2 - c1);
+                        let dot = dot_only(r.x + c1, c2 - c1, r.x + c1, r.x + c2);
                         if dot >= INF {
                             continue;
                         }
-                        let (a, b) = (glyph(r.x, c1), glyph(r.x + c2, r.w - c2));
+                        let (a, b) = (glyph(r.x, c1, prev_end, r.x + c1), glyph(r.x + c2, r.w - c2, r.x + c2, next_x));
                         for (i, ai) in a[..10].iter().enumerate() {
                             for (j, bj) in b[..10].iter().enumerate() {
                                 triple[i][j] = triple[i][j].min(ai + dot + bj);
@@ -2321,15 +3319,32 @@ impl AimReader {
                 RunCosts { one: None, two: Some(pair), three: Some(triple), narrow: false }
             })
             .collect();
+        let run_inks: Vec<f32> = runs
+            .iter()
+            .map(|r| (0..cov.height).map(|y| cov.data[y * cov.width + r.x..y * cov.width + r.x + r.w].iter().sum::<f32>()).sum())
+            .collect();
         let noise: Vec<f32> = runs
             .iter()
-            .map(|r| {
-                let ink: f32 = (0..cov.height).map(|y| cov.data[y * cov.width + r.x..y * cov.width + r.x + r.w].iter().sum::<f32>()).sum();
+            .zip(&run_inks)
+            .map(|(r, &ink)| {
                 let tall = (r.bottom - r.top + 1) as f32 >= 0.7 * dh;
                 NOISE_PER_PX * ink * if tall { TALL_NOISE } else { 1.0 }
             })
             .collect();
-        let digit_like: Vec<bool> = runs.iter().map(|r| shape(r.x, r.w).0).collect();
+        let digit_like: Vec<bool> = runs
+            .iter()
+            .zip(&run_inks)
+            .map(|(r, &ink)| {
+                if shape(r.x, r.w).0 {
+                    return true;
+                }
+                // A run strictly inside the digit band that is tall enough and carries at least
+                // half a narrow digit's ink must not be silently dropped as interior noise even if
+                // shadow overlap fractured its vertical continuity.
+                let in_band = r.top + BAND_SPILL >= band_top && r.bottom <= self.base + BAND_SPILL;
+                in_band && (r.bottom - r.top + 1) as f32 >= 0.65 * dh && ink >= 0.55 * self.ink[1]
+            })
+            .collect();
         let formats: &[&[char]] = if signed {
             &[&['s', 'd', '.', 'd', 'd', '°'], &['s', 'n', 'd', '.', 'd', 'd', '°']]
         } else {
@@ -2368,12 +3383,37 @@ impl AimReader {
             }
             return None;
         }
+        // Reject silent dropped-digit reads (e.g. a digit erased by a vertical background cliff,
+        // leaving an empty gap >= MAX_ADJ_GAP between two consecutive format slots).
+        let mut ordered: Vec<&Pick> = picks.iter().collect();
+        ordered.sort_by_key(|p| p.slot);
+        for pair in ordered.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a.slot + a.slots.len() == b.slot {
+                let (ra, rb) = (runs[a.run], runs[b.run]);
+                let gap = rb.x.saturating_sub(ra.x + ra.w);
+                if gap >= MAX_ADJ_GAP {
+                    if debug {
+                        eprintln!("  decode: {text} gap {gap} between slots {} and {}", a.slot, b.slot);
+                    }
+                    return None;
+                }
+            }
+        }
         for p in &picks {
             let mut cand = costs[p.run].readings(&p.slots);
             cand.sort_by(|a, b| a.1.total_cmp(&b.1));
             let mine = costs[p.run].of(&p.symbols);
-            let digits = p.symbols.iter().filter(|&&s| s < 10).count() as f32;
-            let cap = G_MAX_DIGIT * digits + G_MAX_OTHER * (p.symbols.len() as f32 - digits);
+            let cap: f32 = p
+                .symbols
+                .iter()
+                .map(|&s| match s {
+                    1 if keep_in_band_gaps => G_MAX_ONE_FWD,
+                    0..10 if keep_in_band_gaps => G_MAX_DIGIT_FWD,
+                    0..10 => G_MAX_DIGIT,
+                    _ => G_MAX_OTHER,
+                })
+                .sum();
             if mine > cap {
                 if debug {
                     eprintln!("  decode: {text} glyph {:?} cost {mine:.1} > {cap}", p.symbols);
@@ -2395,11 +3435,25 @@ impl AimReader {
                     return None;
                 }
             }
-            if let Some((runner, second)) = cand.iter().find(|(s, _)| *s != p.symbols).filter(|_| strict) {
+            if let Some((runner, second)) = cand.iter().find(|(s, _)| *s != p.symbols) {
                 let ink = |s: &[usize]| s.iter().map(|&i| self.ink[i]).sum::<f32>();
                 // only for the sign: "+" read for a "-" crossed by a speck flips the elevation
                 let sign = p.slots.contains(&'s');
-                let need = if sign && mine > SUPERSET_CLEAN && ink(&p.symbols) > SUPERSET_INK * ink(runner) { M_SUPERSET } else { M_MIN };
+                // Under the forward shadow model on bright white ground, shared outer drop shadows
+                // slightly compress pairwise NCC gaps (e.g. '6'/'5', '9'/'8', '3'/'2'), and on a
+                // 2-glyph pair the single differing glyph's margin sits on top of two glyphs' cost.
+                // Accept a clean non-sign match when per-glyph cost is low and the single-glyph
+                // margin is at least half a glyph's cost.
+                let per_glyph = mine / p.symbols.len() as f32;
+                let need = if !strict {
+                    M_LOOSE
+                } else if sign && mine > SUPERSET_CLEAN && ink(&p.symbols) > SUPERSET_INK * ink(runner) {
+                    M_SUPERSET
+                } else if keep_in_band_gaps && !sign && per_glyph <= 4.0 && (*second - mine) >= 0.50 * per_glyph {
+                    if per_glyph <= 2.5 { 1.6 } else { 1.8 }
+                } else {
+                    M_MIN
+                };
                 if second - mine < need {
                     if debug {
                         eprintln!("  decode: {text} glyph {:?} {mine:.1} vs {runner:?} {second:.1}", p.symbols);
@@ -2413,14 +3467,46 @@ impl AimReader {
         }
         let x0 = picks.iter().map(|p| runs[p.run].x).min().expect("picks");
         let x1 = picks.iter().map(|p| runs[p.run].x + runs[p.run].w).max().expect("picks");
+        // Reject truncated reads where a full-height digit immediately adjacent to the matched
+        // span was dropped as leading/trailing noise (e.g. "+31.51" -> "+3.15" with missing dot
+        // and degree), or under the forward model where a broken digit's stroke immediately
+        // touches a run read as narrow "1".
+        let used: Vec<bool> = (0..runs.len()).map(|i| picks.iter().any(|p| p.run == i)).collect();
+        for (i, r) in runs.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            if digit_like[i] && r.x + r.w + 5 >= x0 && r.x <= x1 + 5 {
+                if debug {
+                    eprintln!("  decode: {text} adjacent digit-like run x {} w {} dropped as noise", r.x, r.w);
+                }
+                return None;
+            }
+            if keep_in_band_gaps
+                && noise[i] >= 4.0
+                && r.top + BAND_SPILL >= band_top
+                && r.bottom <= self.base + BAND_SPILL
+            {
+                let touches_one = picks.iter().any(|p| {
+                    p.symbols == [1] && {
+                        let pr = runs[p.run];
+                        r.x + r.w + 1 >= pr.x && r.x <= pr.x + pr.w + 1
+                    }
+                });
+                if touches_one {
+                    if debug {
+                        eprintln!("  decode: {text} in-band noise run x {} w {} ({:.1}) touches '1'", r.x, r.w, noise[i]);
+                    }
+                    return None;
+                }
+            }
+        }
         Some((text.trim_end_matches('°').to_owned(), total, (x0, x1)))
     }
 
-    /// Development: the best label candidate (score, frame x, frame y) at this reader's scale, and
-    /// the "Azimuth" label's score under it; for measuring a configuration's text scale.
-    #[doc(hidden)]
     /// Development: every label candidate (score, x, y, "Azimuth" score) on the plain plane or the
     /// shadow-corrected one.
+    #[doc(hidden)]
     pub fn probe_candidates(&self, view: &FrameView, client_origin: (i32, i32), corrected: bool) -> Vec<(f32, i32, i32, f32)> {
         let (ox, oy) = client_origin;
         let mut area = Area::from_view(view, ox + AREA.0, oy + AREA.1, AREA.2 as usize, AREA.3 as usize);
@@ -2442,7 +3528,7 @@ impl AimReader {
     pub fn probe_lines(&self, view: &FrameView, client_origin: (i32, i32), x: i32, y: i32) -> Option<(String, String, u32)> {
         let (ox, oy) = client_origin;
         let area = Area::from_view(view, ox + AREA.0, oy + AREA.1, AREA.2 as usize, AREA.3 as usize);
-        self.decode_at(&area, &Shadows::none(), oy, Candidate { score: 1.0, x, y }).map(|r| (r.elevation_text, r.azimuth_text, r.cost))
+        self.decode_at(&area, &self.shadows(), oy, Candidate { score: 1.0, x, y }, true).map(|r| (r.elevation_text, r.azimuth_text, r.cost))
     }
 
     /// Both lines' texts when the readout reads, for diagnostics.
@@ -2462,6 +3548,7 @@ impl AimReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Placement, UiLayout};
 
     #[test]
     fn glyph_templates_keep_hinted_heights_and_reference_widths() {
@@ -2469,12 +3556,254 @@ mod tests {
         assert_eq!(digit_ink_height(21), 12);
         assert_eq!(digit_ink_height(15), 9);
         assert_eq!(digit_ink_height(14), 8);
-        let (ref_glyphs, _) = build_glyphs(TextScale::REFERENCE.lines.1);
+        let (ref_glyphs, _, _) = build_glyphs(TextScale::REFERENCE.lines.1);
         let ref_widths: Vec<usize> = ref_glyphs.iter().map(|g| g.widths[g.widths.len() / 2].width).collect();
         for line in [14, 15, 16, 17, 21, 22] {
-            let (glyphs, _) = build_glyphs(line);
+            let (glyphs, _, _) = build_glyphs(line);
             let widths: Vec<usize> = glyphs.iter().map(|g| g.widths[g.widths.len() / 2].width).collect();
             assert_eq!(widths, ref_widths, "line {line}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_shadow(
+        buf: &mut [u8],
+        w: u32,
+        h: u32,
+        weight: Weight,
+        text: &str,
+        line_px: i32,
+        cx: f64,
+        bottom_y: f64,
+        ink_rgb: [f64; 3],
+        sdx: i32,
+        sdy: i32,
+    ) {
+        let drawn = GameFont::get().text(weight, text, line_px, 0).expect("text in font");
+        let mut max_r = 0usize;
+        for r in 0..drawn.height {
+            if (0..drawn.width).any(|c| drawn.ink[r * drawn.width + c] > 0.05) {
+                max_r = r;
+            }
+        }
+        let x0 = (cx - drawn.width as f64 / 2.0).round() as i32;
+        let y0 = (bottom_y - max_r as f64).round() as i32;
+        for r in 0..drawn.height {
+            let py = y0 + r as i32 + sdy;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            for c in 0..drawn.width {
+                let a = f64::from(drawn.ink[r * drawn.width + c]);
+                if a <= 0.0 {
+                    continue;
+                }
+                let px = x0 + c as i32 + sdx;
+                if px < 0 || px >= w as i32 {
+                    continue;
+                }
+                let i = (py as usize * w as usize + px as usize) * 3;
+                let k = 1.0 - f64::from(SHADOW_ALPHA) * a;
+                for ch in 0..3 {
+                    buf[i + ch] = (f64::from(buf[i + ch]) * k).clamp(0.0, 255.0).round() as u8;
+                }
+            }
+        }
+        for r in 0..drawn.height {
+            let py = y0 + r as i32;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            for c in 0..drawn.width {
+                let a = f64::from(drawn.ink[r * drawn.width + c]);
+                if a <= 0.0 {
+                    continue;
+                }
+                let px = x0 + c as i32;
+                if px < 0 || px >= w as i32 {
+                    continue;
+                }
+                let i = (py as usize * w as usize + px as usize) * 3;
+                for ch in 0..3 {
+                    let v = f64::from(buf[i + ch]) * (1.0 - a) + ink_rgb[ch] * a;
+                    buf[i + ch] = v.clamp(0.0, 255.0).round() as u8;
+                }
+            }
+        }
+    }
+
+    fn render_synthetic_frame(
+        layout: UiLayout,
+        ref_cx: f64,
+        text: Option<(&str, &str)>,
+        bg: impl Fn(f64, f64) -> [u8; 3],
+    ) -> Vec<u8> {
+        let placement = Placement::new((0, 0), layout);
+        let bo = placement.bottom_origin();
+        let (w, h) = (layout.width, layout.height);
+        let mut buf = vec![0u8; (w * h * 3) as usize];
+        let aim_rect = AimReader::whole_region(bo);
+        let (sx, sy, sw, sh) = placement.bottom_source(aim_rect, (w, h));
+        let sim = layout.bottom();
+        for y in (sy - 8).max(0)..(sy + sh + 8).min(h as i32) {
+            for x in (sx - 8).max(0)..(sx + sw + 8).min(w as i32) {
+                let (rx, ry) = if layout.is_reference() {
+                    (f64::from(x), f64::from(y))
+                } else {
+                    sim.to_reference((f64::from(x), f64::from(y)))
+                };
+                let i = (y as usize * w as usize + x as usize) * 3;
+                buf[i..i + 3].copy_from_slice(&bg(rx, ry));
+            }
+        }
+        if let Some((elev, az)) = text {
+            let s = layout.hud_scale();
+            let sd = (2.0 * s).round().max(1.0) as i32;
+            let l10 = layout.text_line_px(10.0) as i32;
+            let l14 = layout.text_line_px(14.0) as i32;
+            let to_screen = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
+            let (scx, el_bot) = to_screen(ref_cx, LABEL_TOP as f64 + 11.0);
+            let (_, ev_bot) = to_screen(ref_cx, ELEVATION_TOP as f64 + f64::from(DIGIT_BOTTOM));
+            let (_, al_bot) = to_screen(ref_cx, (LABEL_TOP + AZIMUTH_TOP - ELEVATION_TOP) as f64 + 11.0);
+            let (_, av_bot) = to_screen(ref_cx, AZIMUTH_TOP as f64 + f64::from(DIGIT_BOTTOM));
+            draw_text_with_shadow(&mut buf, w, h, Weight::Regular, "Elevation", l10, scx, el_bot, [201.0, 208.0, 211.0], sd, sd);
+            draw_text_with_shadow(&mut buf, w, h, Weight::Medium, &format!("{elev}°"), l14, scx, ev_bot, [255.0, 255.0, 255.0], sd, sd);
+            draw_text_with_shadow(&mut buf, w, h, Weight::Regular, "Azimuth", l10, scx, al_bot, [201.0, 208.0, 211.0], sd, sd);
+            draw_text_with_shadow(&mut buf, w, h, Weight::Medium, &format!("{az}°"), l14, scx, av_bot, [255.0, 255.0, 255.0], sd, sd);
+        }
+        buf
+    }
+
+    fn read_synthetic_frame(reader: &mut AimReader, layout: UiLayout, buf: &[u8]) -> AimResult {
+        let placement = Placement::new((0, 0), layout);
+        let bo = placement.bottom_origin();
+        let raw = FrameView::rgb(buf, layout.width, layout.height);
+        let aim_rect = reader.wanted_region(bo);
+        let (sx, sy, sw, sh) = placement.bottom_source(aim_rect, (layout.width, layout.height));
+        let rem = (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(sx, sy, sw as u32, sh as u32), aim_rect));
+        let view = rem.as_ref().map_or(raw, |r| r.view());
+        if reader.knows_place() {
+            if let Some(res) = reader.read_near(&view, bo) {
+                return res;
+            }
+            let full_rect = reader.wanted_region(bo);
+            let (fx, fy, fw, fh) = placement.bottom_source(full_rect, (layout.width, layout.height));
+            let full_rem = (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(fx, fy, fw as u32, fh as u32), full_rect));
+            let fview = full_rem.as_ref().map_or(raw, |r| r.view());
+            return reader.read(&fview, bo);
+        }
+        reader.read(&view, bo)
+    }
+
+    #[test]
+    fn readout_reads_bright_white_and_split_backgrounds_without_misreads() {
+        let ref_cx = 933.0f64;
+        let clamp = |v: f64| v.clamp(0.0, 255.0).round() as u8;
+        let configs = [
+            ("1280x720@100", UiLayout { width: 1280, height: 720, dpi: 96 }),
+            ("1920x1009@100", UiLayout { width: 1920, height: 1009, dpi: 96 }),
+            ("2560x1440@100", UiLayout { width: 2560, height: 1440, dpi: 96 }),
+            ("1920x1080@125", UiLayout { width: 1920, height: 1080, dpi: 120 }),
+            ("2560x1334@150", UiLayout { width: 2560, height: 1334, dpi: 144 }),
+            ("2560x1440@175", UiLayout { width: 2560, height: 1440, dpi: 168 }),
+            ("2880x1800@200", UiLayout { width: 2880, height: 1800, dpi: 192 }),
+            ("3840x2160@250", UiLayout { width: 3840, height: 2160, dpi: 240 }),
+        ];
+        let angles = [
+            ("+12.69", "230.18"),
+            ("-8.74", "359.92"),
+            ("+13.43", "219.23"),
+            ("+31.51", "231.70"),
+            ("+45.88", "180.00"),
+        ];
+        let bgs: Vec<(&str, Box<dyn Fn(f64, f64) -> [u8; 3]>)> = vec![
+            ("grey_160", Box::new(|_, _| [160, 160, 160])),
+            ("grey_230", Box::new(|_, _| [230, 230, 230])),
+            ("white_250", Box::new(|_, _| [250, 250, 250])),
+            ("pure_255", Box::new(|_, _| [255, 255, 255])),
+            ("ice_248", Box::new(|_, _| [230, 245, 255])),
+            ("sand_235", Box::new(|_, _| [240, 232, 200])),
+            ("snow_grad_h", Box::new(move |x, _| {
+                let t = ((x - (ref_cx - 70.0)) / 140.0).clamp(0.0, 1.0);
+                [clamp(195.0 + 55.0 * t), clamp(210.0 + 42.0 * t), clamp(225.0 + 30.0 * t)]
+            })),
+            ("snow_ripples", Box::new(|x, y| {
+                let w = ((x * 0.08 + y * 0.05).sin() * 14.0) + ((x * 0.17 - y * 0.09).cos() * 8.0);
+                [clamp(218.0 + w), clamp(232.0 + w * 0.8), clamp(244.0 + w * 0.5)]
+            })),
+            ("split_track_r", Box::new(move |x, y| {
+                if x > ref_cx - 2.0 && y < 1265.0 { [28, 32, 36] } else { [230, 244, 255] }
+            })),
+            ("split_elev_dark_az_snow", Box::new(|_, y| {
+                if y < 1272.0 { [38, 42, 46] } else { [236, 248, 255] }
+            })),
+        ];
+
+        // 1. Cold start across all bright/white/gradient/ripple/split backgrounds and display configs.
+        let (mut total, mut ok) = (0usize, 0usize);
+        for (bname, bg) in &bgs {
+            for (cname, layout) in &configs {
+                for (elev, az) in &angles {
+                    total += 1;
+                    let frame = render_synthetic_frame(*layout, ref_cx, Some((elev, az)), |x, y| bg(x, y));
+                    let mut reader = AimReader::with_scale(layout.readout_text());
+                    reader.set_shadow_offsets(layout.readout_shadow());
+                    reader.set_expected(true);
+                    let mut res = AimResult::Absent;
+                    for _ in 0..4 {
+                        res = read_synthetic_frame(&mut reader, *layout, &frame);
+                        if matches!(res, AimResult::Read(_)) {
+                            break;
+                        }
+                    }
+                    match res {
+                        AimResult::Read(r) => {
+                            assert_eq!(
+                                (r.elevation_text.as_str(), r.azimuth_text.as_str()),
+                                (*elev, *az),
+                                "cold misread on {bname} {cname}"
+                            );
+                            ok += 1;
+                        }
+                        AimResult::Unreadable { .. } | AimResult::Absent => {}
+                    }
+                }
+            }
+        }
+        assert!(ok * 100 >= total * 92, "bright/white cold pass rate {ok}/{total} below 92%");
+
+        // 2. Warm start across a hard vertical white/dark split cliff: must never silently drop digits.
+        for (cname, layout) in &configs {
+            let dark = render_synthetic_frame(*layout, ref_cx, Some(("+12.69", "230.18")), |_, _| [42, 46, 52]);
+            let mut reader = AimReader::with_scale(layout.readout_text());
+            reader.set_shadow_offsets(layout.readout_shadow());
+            reader.set_expected(true);
+            assert!(matches!(read_synthetic_frame(&mut reader, *layout, &dark), AimResult::Read(_)));
+            let cliff = render_synthetic_frame(*layout, ref_cx, Some(("+31.51", "231.70")), |x, _| {
+                if x < ref_cx - 4.0 { [252, 252, 252] } else { [42, 46, 40] }
+            });
+            if let AimResult::Read(r) = read_synthetic_frame(&mut reader, *layout, &cliff) {
+                assert_eq!(
+                    (r.elevation_text.as_str(), r.azimuth_text.as_str()),
+                    ("+31.51", "231.70"),
+                    "warm cliff dropped-digit misread on {cname}"
+                );
+            }
+        }
+
+        // 3. Empty frames (no readout text) across all backgrounds and configs: zero false positives.
+        for (bname, bg) in &bgs {
+            for (cname, layout) in &configs {
+                let blank = render_synthetic_frame(*layout, ref_cx, None, |x, y| bg(x, y));
+                let mut reader = AimReader::with_scale(layout.readout_text());
+                reader.set_shadow_offsets(layout.readout_shadow());
+                reader.set_expected(true);
+                let res = read_synthetic_frame(&mut reader, *layout, &blank);
+                assert!(
+                    matches!(res, AimResult::Absent),
+                    "false positive on blank {bname} {cname}: {res:?}"
+                );
+            }
         }
     }
 }

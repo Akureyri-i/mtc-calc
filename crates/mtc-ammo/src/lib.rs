@@ -13,7 +13,7 @@
 //! `fetchGuns.ts` does (explosive mass rounded to 4 decimals, zero drag left out).
 //!
 //! Text from the screen is read imperfectly: look-alike glyphs (5/S, 1/I, 0/O, 8/B, 2/Z) count as
-//! equal, `?` (unread) matches anything, and names are matched by edit distance: the closest
+//! equal, unread glyphs (`?`) count as errors, and names are matched by edit distance: the closest
 //! candidates win, within about one error per four glyphs (`MAX_ERROR_SHARE`).
 
 use std::collections::BTreeMap;
@@ -159,7 +159,7 @@ fn glyph_class(c: char) -> char {
 const MAX_ERROR_SHARE: f64 = 0.25;
 
 fn same_glyph(a: char, b: char) -> bool {
-    a == '?' || b == '?' || glyph_class(a) == glyph_class(b)
+    a != '?' && b != '?' && glyph_class(a) == glyph_class(b)
 }
 
 /// Edit distance between `read` and the start of `name` (spaces ignored on both sides: a narrow
@@ -266,12 +266,19 @@ fn model_token(label: &str) -> Option<String> {
     (model.chars().count() >= 3 && model.chars().next().is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase())).then(|| model.to_owned())
 }
 
+fn valid_model(model: &str) -> bool {
+    let unknowns = model.chars().filter(|&c| c == '?').count();
+    let total = model.chars().count();
+    unknowns == 0 || (total - unknowns >= 2 && unknowns * 2 < total)
+}
+
 fn calibre_and_model(text: &str) -> Option<(u32, String)> {
     let text = &*mend_unit(text);
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if let [model, calibre] = tokens.as_slice()
         && let Some(digits) = calibre.strip_suffix("mm")
         && !model.ends_with("mm")
+        && valid_model(model)
         && let Ok(c) = as_digits(digits).split('.').next().unwrap_or("").parse::<u32>()
     {
         return Some((c, (*model).to_owned()));
@@ -288,7 +295,7 @@ fn calibre_and_model(text: &str) -> Option<(u32, String)> {
         return Some((calibre.parse().ok()?, String::new()));
     }
     // The model is the token after "mm" ("227mm M269" has none between).
-    if model.ends_with("mm") || calibre.is_empty() {
+    if model.ends_with("mm") || calibre.is_empty() || !valid_model(&model) {
         return None;
     }
     Some((calibre.parse().ok()?, model))
@@ -1431,6 +1438,13 @@ mod tests {
         assert_eq!(d.weapon_for_label("60 mm M2"), Some("60mm M2"));
         assert_eq!(d.weapon_for_label("227mm M269"), Some("227mm M269"));
         assert_eq!(d.weapon_for_label("75 mm M2"), None);
+        // Unread '?' glyphs count as errors rather than matching any model for free.
+        assert_eq!(d.weapon_for_label("155 mm N?? ???"), None);
+        assert_eq!(d.weapon_for_menu("155 mm N?? ???", &["M26AI", "M3IA2"], 2), None);
+        assert_eq!(d.weapon_for_menu("155 mm L??", &[], 0), None);
+        assert_eq!(d.weapon_for_menu("L?? 155mm", &[], 0), None);
+        assert_eq!(d.weapon_for_menu("?? 60mm", &[], 0), None);
+        assert_eq!(d.weapon_for_label("155 mm M28?"), Some("155mm M284"));
     }
 
     /// The M185's 155 mm shells as the wiki data had them: the fuzed M107 lives 20 s at High, the

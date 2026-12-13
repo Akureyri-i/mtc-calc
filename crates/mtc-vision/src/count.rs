@@ -82,6 +82,13 @@ struct Template {
     height: i32,
     values: Vec<f32>,
     norm: f32,
+    /// Pixels inside the glyph or its immediate 1-px text-stroke border (true = active in ring correlation).
+    ring_mask: Vec<bool>,
+    /// Zero-mean template values over `ring_mask` (0 outside the mask) and their L2 norm.
+    ring_values: Vec<f32>,
+    ring_norm: f32,
+    /// Raw ink coverage (0..=1) used to separate glyph core from stroke ring when checking contrast.
+    raw_ink: Vec<f32>,
 }
 
 /// Renders all ten count digits (`'0'..='9'`) from [`GameFont`] at `line` px and resamples them by
@@ -134,7 +141,50 @@ fn build_templates(line: i32, upscale: f32) -> (Vec<Template>, f32) {
             let mean = box_ink.iter().sum::<f32>() / box_ink.len() as f32;
             let values: Vec<f32> = box_ink.iter().map(|v| v - mean).collect();
             let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
-            Template { width: tw as i32, height: th as i32, values, norm }
+            // Build local stroke-ring mask: glyph ink plus its immediate 1-px text-stroke border
+            // so bright icon fills (like smoke clouds) sitting just beyond the stroke do not
+            // spoil template correlation.
+            let mut ring_mask = vec![false; tw * th];
+            for r in 0..th {
+                for c in 0..tw {
+                    if box_ink[r * tw + c] <= 0.25 {
+                        continue;
+                    }
+                    let r0 = r.saturating_sub(1);
+                    let r1 = (r + 1).min(th - 1);
+                    let c0 = c.saturating_sub(1);
+                    let c1 = (c + 1).min(tw - 1);
+                    for rr in r0..=r1 {
+                        for cc in c0..=c1 {
+                            ring_mask[rr * tw + cc] = true;
+                        }
+                    }
+                }
+            }
+            let active_n = ring_mask.iter().filter(|&&m| m).count().max(1) as f32;
+            let ring_mean: f32 = box_ink
+                .iter()
+                .zip(&ring_mask)
+                .filter(|&(_, &m)| m)
+                .map(|(&v, _)| v)
+                .sum::<f32>()
+                / active_n;
+            let ring_values: Vec<f32> = box_ink
+                .iter()
+                .zip(&ring_mask)
+                .map(|(&v, &m)| if m { v - ring_mean } else { 0.0 })
+                .collect();
+            let ring_norm = ring_values.iter().map(|v| v * v).sum::<f32>().sqrt();
+            Template {
+                width: tw as i32,
+                height: th as i32,
+                values,
+                norm,
+                ring_mask,
+                ring_values,
+                ring_norm,
+                raw_ink: box_ink,
+            }
         })
         .collect();
     (templates, th as f32)
@@ -157,6 +207,7 @@ pub struct CountReader {
     pitch: f32,
     pitch_range: (f32, f32),
     scale: f32,
+    upscale: f32,
 }
 
 impl Default for CountReader {
@@ -164,6 +215,24 @@ impl Default for CountReader {
         Self::new()
     }
 }
+
+/// Minimum correlation, lead, and foreground-over-background contrast for the direct template
+/// fallback used when a bright shell icon (smoke cloud, proximity-fuze wall bar) or bright ground
+/// disrupts simple run segmentation.
+const DIRECT_MIN_SCORE: f32 = 0.72;
+const DIRECT_MIN_LEAD: f32 = 0.08;
+const DIRECT_MIN_CONTRAST: f32 = 35.0;
+/// Correlation, lead, and ink-over-stroke-ring contrast for the local stroke-ring template used
+/// when a bright white icon (such as a smoke cloud) covers the open corners behind a digit while
+/// the digit's black text stroke still outlines its shape.
+const RING_MIN_SCORE: f32 = 0.70;
+const RING_MIN_LEAD: f32 = 0.06;
+const RING_MIN_CONTRAST: f32 = 45.0;
+/// Lower peak floor for narrow single-pixel stems softened by >1.6x upscaling (720p at 100%).
+const UPSCALED_MIN_PEAK: f32 = 135.0;
+/// Reference baseline row inside `AREA_Y` (`1288..1318`) and vertical search slack.
+const REF_BASELINE_ROW: f32 = 22.0;
+const DIRECT_BASELINE_SLACK: i32 = 3;
 
 impl CountReader {
     pub fn new() -> Self {
@@ -185,7 +254,7 @@ impl CountReader {
         // (±1 unit difference from measurement, plus up to ~1.5 px centre shift on a narrow "1").
         let pitch_min = (8.0 * GUNNER_UNIT - 1.5) * f;
         let pitch_max = (11.0 * GUNNER_UNIT + 2.5) * f;
-        Self { digits, digit_height, pitch, pitch_range: (pitch_min, pitch_max), scale }
+        Self { digits, digit_height, pitch, pitch_range: (pitch_min, pitch_max), scale, upscale }
     }
 
     /// The size the templates are drawn at relative to the reference.
@@ -219,8 +288,9 @@ impl CountReader {
 
     /// The count on one plane of the area (`w` × `h`, row by row), its brightest at least `min_peak`.
     fn read_plane(&self, grey: &[f32], w: usize, h: usize, min_peak: f32) -> Option<Count> {
+        let eff_peak = if min_peak >= MIN_PEAK && self.upscale >= 1.6 { UPSCALED_MIN_PEAK } else { min_peak };
         let peak = grey.iter().copied().fold(0.0, f32::max);
-        if peak < min_peak {
+        if peak < eff_peak {
             return None;
         }
         let mut sorted = grey.to_vec();
@@ -258,21 +328,38 @@ impl CountReader {
         let mut units_x = 0.0;
         let mut suffix = false;
         let mut first_tall = true;
+        let mut last_bottom: Option<usize> = None;
         for run in runs.iter().rev() {
             if !tall(run) {
                 suffix |= digits.is_empty() && run.3 as f32 >= SUFFIX_BOTTOM * self.scale && (run.3 - run.2 + 1) as f32 >= SUFFIX_HEIGHT * self.scale;
                 continue;
             }
             let slash = std::mem::replace(&mut first_tall, false) && suffix;
-            if (run.1 - run.0) as f32 > MAX_WIDTH_SHARE * pitch_max {
+            let too_wide = (run.1 - run.0) as f32 > MAX_WIDTH_SHARE * pitch_max;
+            let matched = if too_wide { None } else { self.digit(grey, w, h, run) };
+            let Some((digit, score, centre)) = matched else {
                 if slash {
                     continue;
                 }
-                break;
-            }
-            let Some((digit, score, centre)) = self.digit(grey, w, h, run) else {
-                if slash {
-                    continue;
+                // If we already read a rightmost digit and a merged or icon-touched run overlaps
+                // the expected next digit slot to its left, rescue it directly by template match
+                // rather than silently truncating a multi-digit count (e.g. 13 -> 3).
+                if let (Some(next), Some(bot)) = (right_of, last_bottom) {
+                    let lo = (next - pitch_max).floor().max(0.0) as i32;
+                    let hi = (next - pitch_min).ceil().min(w as f32 - 1.0) as i32;
+                    if (run.0 as i32) <= hi && (run.1 as i32) >= lo {
+                        let rescued = self
+                            .match_window(grey, w, h, lo, hi, bot as i32 - 1, bot as i32 + 1, MIN_SCORE, MIN_LEAD, eff_peak, DIRECT_MIN_CONTRAST, false)
+                            .or_else(|| self.match_window(grey, w, h, lo, hi, bot as i32 - 1, bot as i32 + 1, RING_MIN_SCORE, RING_MIN_LEAD, eff_peak, RING_MIN_CONTRAST, true));
+                        if let Some((d, sc, cx)) = rescued {
+                            digits.push((d, sc));
+                            right_of = Some(cx);
+                            if digits.len() > MAX_DIGITS {
+                                return None;
+                            }
+                            continue;
+                        }
+                    }
                 }
                 break;
             };
@@ -290,17 +377,341 @@ impl CountReader {
             }
             digits.push((digit, score));
             right_of = Some(centre);
+            last_bottom = Some(run.3);
             if digits.len() > MAX_DIGITS {
                 return None;
             }
         }
-        if digits.is_empty() {
+        // Check once more for a tens/hundreds digit directly left of the last read digit when a
+        // bright icon or 720p upscaling pulled its stem below the run threshold.
+        if let (Some(mut next), Some(bot)) = (right_of, last_bottom) {
+            while digits.len() < MAX_DIGITS {
+                let lo = (next - pitch_max).floor().max(0.0) as i32;
+                let hi = (next - pitch_min).ceil().min(w as f32 - 1.0) as i32;
+                if hi <= lo {
+                    break;
+                }
+                let rescued = self
+                    .match_window(grey, w, h, lo, hi, bot as i32 - 1, bot as i32 + 1, DIRECT_MIN_SCORE, DIRECT_MIN_LEAD, eff_peak, DIRECT_MIN_CONTRAST, false)
+                    .or_else(|| self.match_window(grey, w, h, lo, hi, bot as i32 - 1, bot as i32 + 1, RING_MIN_SCORE, RING_MIN_LEAD, eff_peak, RING_MIN_CONTRAST, true));
+                let Some((d, sc, cx)) = rescued else {
+                    break;
+                };
+                digits.push((d, sc));
+                next = cx;
+            }
+        }
+        if !digits.is_empty() {
+            let value = digits.iter().rev().fold(0, |v, d| v * 10 + d.0);
+            let score = digits.iter().map(|d| d.1).fold(f32::MAX, f32::min);
+            let total = digits.iter().map(|d| d.1).sum();
+            return Some(Count { value, score, total, units_x, suffix });
+        }
+        self.read_plane_direct(grey, w, h, eff_peak, false)
+            .or_else(|| self.read_plane_direct(grey, w, h, eff_peak, true))
+    }
+
+    /// Fallback when global run segmentation is disrupted by bright shell icons behind the count
+    /// (smoke cloud, proximity-fuze vertical bar) or bright terrain bleeding through the cell:
+    /// scans the baseline band directly with full-box or local stroke-ring templates.
+    fn read_plane_direct(&self, grey: &[f32], w: usize, h: usize, min_peak: f32, use_ring: bool) -> Option<Count> {
+        let (tw, th) = (self.digits[0].width, self.digits[0].height);
+        let base = REF_BASELINE_ROW.round() as i32;
+        let bot_min = (base - DIRECT_BASELINE_SLACK).max(th - 1);
+        let bot_max = (base + DIRECT_BASELINE_SLACK).min(h as i32 - 1);
+        if bot_min > bot_max || w as i32 <= tw {
             return None;
         }
+        let (pitch_min, pitch_max) = self.pitch_range;
+        let (min_sc, min_ld, min_ct) = if use_ring {
+            (RING_MIN_SCORE, RING_MIN_LEAD, RING_MIN_CONTRAST)
+        } else {
+            (DIRECT_MIN_SCORE, DIRECT_MIN_LEAD, DIRECT_MIN_CONTRAST)
+        };
+
+        // Score every column in the baseline band and locate the rightmost strong digit match.
+        let mut col_best: Vec<Option<(u32, f32, f32, i32)>> = vec![None; w];
+        let half = tw / 2;
+        for middle in half..(w as i32 - half) {
+            if let Some((d, sc, cx, bot)) = self.match_column(grey, w, h, middle, bot_min, bot_max, min_sc, min_ld, min_peak, min_ct, use_ring) {
+                col_best[middle as usize] = Some((d, sc, cx, bot));
+            }
+        }
+
+        // Group contiguous matching columns into local peaks so each glyph picks its best centre.
+        let mut peaks: Vec<(u32, f32, f32, i32)> = Vec::new();
+        let mut c = 0usize;
+        while c < w {
+            if col_best[c].is_none() {
+                c += 1;
+                continue;
+            }
+            let mut best = col_best[c].unwrap();
+            let mut j = c + 1;
+            while j < w {
+                if let Some(cand) = col_best[j] {
+                    if cand.1 > best.1 {
+                        best = cand;
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            peaks.push(best);
+            c = j;
+        }
+
+        // Suppress competing local peaks within a digit slot width (e.g. a narrow '1' matching
+        // the right vertical stem of '4'/'9'/'0' a couple pixels right of the digit centre).
+        let nms_dist = pitch_min * 0.6;
+        let mut by_score: Vec<usize> = (0..peaks.len()).collect();
+        by_score.sort_by(|&a, &b| peaks[b].1.total_cmp(&peaks[a].1));
+        let mut kept: Vec<(u32, f32, f32, i32)> = Vec::new();
+        for idx in by_score {
+            let cand = peaks[idx];
+            if kept.iter().all(|k| (k.2 - cand.2).abs() >= nms_dist) {
+                kept.push(cand);
+            }
+        }
+        kept.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+        // Rightmost valid digit must sit in the right half of the count area.
+        let units = *kept.iter().rev().find(|p| p.2 >= (w as f32) * 0.45)?;
+        let mut digits = vec![(units.0, units.1)];
+        let units_x = units.2;
+        let mut next = units_x;
+        let base_bot = units.3;
+
+        while digits.len() < MAX_DIGITS {
+            let lo = (next - pitch_max).floor().max(half as f32) as i32;
+            let hi = (next - pitch_min).ceil().min((w as i32 - half - 1) as f32) as i32;
+            if hi <= lo {
+                break;
+            }
+            let b0 = (base_bot - 1).max(th - 1);
+            let b1 = (base_bot + 1).min(h as i32 - 1);
+            let found = self
+                .match_window(grey, w, h, lo, hi, b0, b1, MIN_SCORE, MIN_LEAD, min_peak, DIRECT_MIN_CONTRAST, false)
+                .or_else(|| self.match_window(grey, w, h, lo, hi, b0, b1, RING_MIN_SCORE, RING_MIN_LEAD, min_peak, RING_MIN_CONTRAST, true));
+            let Some((d, sc, cx)) = found else {
+                break;
+            };
+            digits.push((d, sc));
+            next = cx;
+        }
+
         let value = digits.iter().rev().fold(0, |v, d| v * 10 + d.0);
         let score = digits.iter().map(|d| d.1).fold(f32::MAX, f32::min);
         let total = digits.iter().map(|d| d.1).sum();
-        Some(Count { value, score, total, units_x, suffix })
+        Some(Count { value, score, total, units_x, suffix: false })
+    }
+
+    /// Updates per-digit best `(score, left, bottom)` across `bot_min..=bot_max` at column `left`.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_column(
+        &self,
+        grey: &[f32],
+        w: usize,
+        h: usize,
+        left: i32,
+        bot_min: i32,
+        bot_max: i32,
+        use_ring: bool,
+        patch: &mut [f32],
+        scores: &mut [(f32, i32, i32); 10],
+    ) {
+        let (tw, th) = (self.digits[0].width, self.digits[0].height);
+        if left < 0 || left + tw > w as i32 {
+            return;
+        }
+        for bottom in bot_min..=bot_max {
+            let top = bottom - th + 1;
+            if top < 0 || top + th > h as i32 {
+                continue;
+            }
+            for r in 0..th {
+                let row = (top + r) as usize * w + left as usize;
+                patch[(r * tw) as usize..((r + 1) * tw) as usize].copy_from_slice(&grey[row..row + tw as usize]);
+            }
+            if !use_ring {
+                let mean = patch.iter().sum::<f32>() / patch.len() as f32;
+                let norm = patch.iter().map(|p| (p - mean) * (p - mean)).sum::<f32>().sqrt();
+                if norm <= 0.0 {
+                    continue;
+                }
+                for (d, t) in self.digits.iter().enumerate() {
+                    let dot: f32 = patch.iter().zip(&t.values).map(|(p, v)| (p - mean) * v).sum();
+                    let score = dot / (norm * t.norm);
+                    if score > scores[d].0 {
+                        scores[d] = (score, left, bottom);
+                    }
+                }
+            } else {
+                for (d, t) in self.digits.iter().enumerate() {
+                    if t.ring_norm <= 0.0 {
+                        continue;
+                    }
+                    let (mut sum, mut cnt) = (0.0f32, 0usize);
+                    for (&p, &m) in patch.iter().zip(&t.ring_mask) {
+                        if m {
+                            sum += p;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let mean = sum / cnt as f32;
+                    let (mut dot, mut p2) = (0.0f32, 0.0f32);
+                    for ((&p, &m), &tv) in patch.iter().zip(&t.ring_mask).zip(&t.ring_values) {
+                        if m {
+                            let dp = p - mean;
+                            dot += dp * tv;
+                            p2 += dp * dp;
+                        }
+                    }
+                    let pnorm = p2.sqrt();
+                    if pnorm <= 0.0 {
+                        continue;
+                    }
+                    let score = dot / (pnorm * t.ring_norm);
+                    if score > scores[d].0 {
+                        scores[d] = (score, left, bottom);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Selects the winning digit from `scores` if it clears `min_score`, `min_lead`, `min_peak`,
+    /// and `min_contrast`.
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_scores(
+        &self,
+        grey: &[f32],
+        w: usize,
+        scores: &[(f32, i32, i32); 10],
+        min_score: f32,
+        min_lead: f32,
+        min_peak: f32,
+        min_contrast: f32,
+        use_ring: bool,
+    ) -> Option<(u32, f32, f32, i32)> {
+        let (tw, th) = (self.digits[0].width, self.digits[0].height);
+        let mut order: Vec<usize> = (0..10).collect();
+        order.sort_by(|&a, &b| scores[b].0.total_cmp(&scores[a].0));
+        let best_d = order[0];
+        let (best_sc, best_left, best_bot) = scores[best_d];
+        let next_sc = scores[order[1]].0;
+        if best_sc < min_score || best_sc - next_sc < min_lead {
+            return None;
+        }
+        // Verify genuine white ink and foreground-over-stroke contrast on the winning glyph.
+        let top = best_bot - th + 1;
+        let t = &self.digits[best_d];
+        let (mut ink_max, mut ink_sum, mut ink_n, mut bg_sum, mut bg_n) = (0.0f32, 0.0f32, 0usize, 0.0f32, 0usize);
+        for r in 0..th {
+            let row = (top + r) as usize * w + best_left as usize;
+            for c in 0..tw {
+                let idx = (r * tw + c) as usize;
+                let p = grey[row + c as usize];
+                let raw = t.raw_ink[idx];
+                if raw > 0.45 {
+                    ink_max = ink_max.max(p);
+                    ink_sum += p;
+                    ink_n += 1;
+                } else if raw < 0.05 && (!use_ring || t.ring_mask[idx]) {
+                    bg_sum += p;
+                    bg_n += 1;
+                }
+            }
+        }
+        if ink_max < min_peak || ink_n == 0 || bg_n == 0 {
+            return None;
+        }
+        let contrast = ink_sum / ink_n as f32 - bg_sum / bg_n as f32;
+        let cx = best_left as f32 + tw as f32 / 2.0;
+        (contrast >= min_contrast).then_some((best_d as u32, best_sc, cx, best_bot))
+    }
+
+    /// Evaluates all ten digit templates at a single horizontal centre `middle` over `bot_min..=bot_max`.
+    #[allow(clippy::too_many_arguments)]
+    fn match_column(
+        &self,
+        grey: &[f32],
+        w: usize,
+        h: usize,
+        middle: i32,
+        bot_min: i32,
+        bot_max: i32,
+        min_score: f32,
+        min_lead: f32,
+        min_peak: f32,
+        min_contrast: f32,
+        use_ring: bool,
+    ) -> Option<(u32, f32, f32, i32)> {
+        let (tw, th) = (self.digits[0].width, self.digits[0].height);
+        let left = middle - tw / 2;
+        if left < 0 || left + tw > w as i32 {
+            return None;
+        }
+        let mut scores = [(f32::MIN, 0i32, 0i32); 10];
+        let mut patch = vec![0.0f32; (tw * th) as usize];
+        self.accumulate_column(grey, w, h, left, bot_min, bot_max, use_ring, &mut patch, &mut scores);
+        self.finalize_scores(grey, w, &scores, min_score, min_lead, min_peak, min_contrast, use_ring)
+    }
+
+    /// Evaluates all ten digit templates across `(x_min..=x_max, bot_min..=bot_max)`, picking the
+    /// highest-scoring `(digit, left, bottom)` in the window and checking its lead against every
+    /// competing digit within `±3 px` of the winning centre (blocking a narrow `'1'` on a digit's
+    /// vertical stem without letting distant icon edges 5–7 px away spoil the lead).
+    #[allow(clippy::too_many_arguments)]
+    fn match_window(
+        &self,
+        grey: &[f32],
+        w: usize,
+        h: usize,
+        x_min: i32,
+        x_max: i32,
+        bot_min: i32,
+        bot_max: i32,
+        min_score: f32,
+        min_lead: f32,
+        min_peak: f32,
+        min_contrast: f32,
+        use_ring: bool,
+    ) -> Option<(u32, f32, f32)> {
+        let (tw, th) = (self.digits[0].width, self.digits[0].height);
+        let mut patch = vec![0.0f32; (tw * th) as usize];
+        let mut col_scores: Vec<(i32, [(f32, i32, i32); 10])> = Vec::new();
+        let mut best: Option<(usize, f32, i32, i32)> = None;
+        for middle in x_min..=x_max {
+            let left = middle - tw / 2;
+            let mut scores = [(f32::MIN, 0i32, 0i32); 10];
+            self.accumulate_column(grey, w, h, left, bot_min, bot_max, use_ring, &mut patch, &mut scores);
+            for (d, &(sc, l, b)) in scores.iter().enumerate() {
+                if sc >= min_score && best.is_none_or(|b0| sc > b0.1) {
+                    best = Some((d, sc, l, b));
+                }
+            }
+            col_scores.push((left, scores));
+        }
+        let (best_d, best_sc, best_left, best_bot) = best?;
+        let mut local = [(f32::MIN, 0i32, 0i32); 10];
+        local[best_d] = (best_sc, best_left, best_bot);
+        for (left, scores) in &col_scores {
+            if (*left - best_left).abs() > 3 {
+                continue;
+            }
+            for d in 0..10 {
+                if d != best_d && scores[d].0 > local[d].0 {
+                    local[d] = scores[d];
+                }
+            }
+        }
+        self.finalize_scores(grey, w, &local, min_score, min_lead, min_peak, min_contrast, use_ring)
+            .map(|(d, sc, cx, _)| (d, sc, cx))
     }
 
     /// The digit a run of ink is, and its centre (px in the area): its templates laid
@@ -309,7 +720,6 @@ impl CountReader {
     fn digit(&self, grey: &[f32], w: usize, h: usize, run: &(usize, usize, usize, usize)) -> Option<(u32, f32, f32)> {
         let (start, end, _, bottom) = *run;
         let mut scores = [(f32::MIN, 0.0f32); 10];
-        // The templates share one size: each place's patch is cut once and laid under all ten.
         let (tw, th) = (self.digits[0].width, self.digits[0].height);
         let mut patch = vec![0.0f32; (tw * th) as usize];
         for dy in -1..=1 {

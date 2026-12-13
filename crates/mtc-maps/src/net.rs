@@ -8,6 +8,7 @@
 //! What the downloads did this run is summed up for the log and the statistics record, and how far
 //! the running ones are is there for the notification area icon.
 
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +97,16 @@ fn summary() -> MutexGuard<'static, DownloadSummary> {
 /// What the map data downloads did so far this run.
 pub fn download_summary() -> DownloadSummary {
     summary().clone()
+}
+
+thread_local! {
+    static THREAD_STALLS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Read stalls seen on the calling thread so far: lets a sequential background downloader detect
+/// stalls on its own transfer without being affected by concurrent transfers on other threads.
+pub fn thread_stalls() -> u32 {
+    THREAD_STALLS.with(Cell::get)
 }
 
 /// `count` files of `kind` the cache lacks now that they are needed.
@@ -353,6 +364,7 @@ fn read_body(response: ureq::Response, limit: u64, heard: &dyn Fn(), shown: bool
             }
         };
         if wait >= STALL {
+            THREAD_STALLS.with(|c| c.set(c.get().saturating_add(1)));
             let mut s = summary();
             s.stalls += 1;
             s.stall_waits[if wait < Duration::from_secs(10) { 0 } else if wait < Duration::from_secs(20) { 1 } else { 2 }] += 1;

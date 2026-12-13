@@ -27,7 +27,7 @@ pub mod line;
 mod net;
 mod published;
 pub mod world;
-pub use net::{DownloadSummary, Kind, Progress, download_summary, note_missing, progress, system_proxy};
+pub use net::{DownloadSummary, Kind, Progress, download_summary, note_missing, progress, system_proxy, thread_stalls};
 pub use above::{Above, TreeAbove};
 pub use published::Published;
 pub use world::{WORLD_FILE, World, fetch_world, load_world};
@@ -680,16 +680,37 @@ pub fn ensure_reference(map: &MapInfo, urgent: bool) -> io::Result<bool> {
     download_as(map, REFERENCE_FILE, urgent).map(|_| true)
 }
 
-/// The maps whose picture is to be downloaded (`ensure_reference`), those in rotation first: the
-/// cache has none, or not the one we publish; the debug map only when we publish one. Asks what is
-/// published, once a run.
-pub fn pictures_wanted() -> Vec<&'static MapInfo> {
+/// The maps whose picture is to be downloaded (`ensure_reference`), split into primary maps (those
+/// in the multiplayer rotation or published on our data host) and retired maps (off-rotation maps
+/// served only by the upstream map service). Asks what is published, once a run.
+pub fn pictures_wanted_split() -> (Vec<&'static MapInfo>, Vec<&'static MapInfo>) {
     let every = || all().iter().chain([debug_map()]);
-    let outdated = published::outdated(every().map(|m| m.slug.as_str()), PICTURE_FILE);
+    let (published_outdated, unpublished_stale) = published::outdated(every().map(|m| m.slug.as_str()), PICTURE_FILE);
+    for slug in unpublished_stale {
+        let _ = std::fs::remove_file(cache_dir().join(slug).join(PICTURE_FILE));
+    }
     let lacking = |m: &MapInfo| on_map_service(m) && !reference_path(m).is_file();
-    let mut wanted: Vec<_> = every().filter(|m| lacking(m) || outdated.contains(&m.slug.as_str())).collect();
-    wanted.sort_by_key(|m| !m.in_rotation);
-    wanted
+    let mut primary = Vec::new();
+    let mut retired = Vec::new();
+    for m in every() {
+        let is_published = published_outdated.contains(&m.slug.as_str());
+        if !(lacking(m) || is_published) {
+            continue;
+        }
+        if m.in_rotation || is_published {
+            primary.push(m);
+        } else {
+            retired.push(m);
+        }
+    }
+    (primary, retired)
+}
+
+/// All maps whose picture is to be downloaded (`ensure_reference`), primary maps first.
+pub fn pictures_wanted() -> Vec<&'static MapInfo> {
+    let (mut primary, retired) = pictures_wanted_split();
+    primary.extend(retired);
+    primary
 }
 
 /// The cached picture of a map (`reference_path`).

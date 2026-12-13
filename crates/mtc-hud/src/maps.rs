@@ -806,12 +806,15 @@ fn live_library() -> Arc<Mutex<Option<Library>>> {
         let load = move || {
             // The maps in the cache are usable at once; the rest join as they download.
             load_library(&slot, true);
-            let absent = mtc_maps::pictures_wanted();
-            mtc_maps::note_missing(mtc_maps::Kind::Picture, absent.len() as u32);
-            let absent = download_into(&slot, absent);
-            // The pictures not downloaded are tried again in the background (from mainland China
-            // a quarter of China Unicom's attempts timed out).
-            retry_references(&slot, absent);
+            let (primary, retired) = mtc_maps::pictures_wanted_split();
+            mtc_maps::note_missing(mtc_maps::Kind::Picture, primary.len() as u32);
+            let failed = download_into(&slot, primary);
+            // Primary maps (active rotation and self-hosted maps) are retried in the background
+            // until all are in.
+            retry_references(&slot, failed);
+            // Retired maps served only by the upstream map service are probed at most once per run
+            // after primary maps succeed, stopping immediately on the first failure or heavy stall.
+            download_retired_once(&slot, retired);
         };
         std::thread::Builder::new().name("map-library".into()).spawn(load).expect("map library thread");
         library
@@ -819,8 +822,8 @@ fn live_library() -> Arc<Mutex<Option<Library>>> {
     .clone()
 }
 
-/// The map pictures that could not be downloaded, tried again (`retry::delay`) until all are in;
-/// the library is made again whenever one arrives.
+/// Primary map pictures that could not be downloaded, tried again (`retry::delay`) until all are
+/// in; the library is made again whenever one arrives.
 fn retry_references(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>) {
     retry_until_in(
         absent,
@@ -828,9 +831,87 @@ fn retry_references(slot: &Mutex<Option<Library>>, absent: Vec<&'static MapInfo>
         |info| mtc_maps::ensure_reference(info, false).is_ok() && mtc_maps::reference_path(info).is_file(),
         || {
             load_library(slot, true);
-            mtc_maps::pictures_wanted()
+            mtc_maps::pictures_wanted_split().0
         },
     );
+}
+
+/// Maximum read stalls accepted on a single retired-map download before stopping the rest of the
+/// retired queue for this run.
+const RETIRED_MAX_STALLS: u32 = 3;
+
+/// Tries to download retired (off-rotation) map pictures once in sequence, stopping immediately if
+/// a fetch fails or stalls heavily so unreachable upstream servers never loop in the background.
+fn download_retired_once(slot: &Mutex<Option<Library>>, retired: Vec<&'static MapInfo>) {
+    if retired.is_empty() {
+        return;
+    }
+    let total = retired.len();
+    log::info!("Map pictures: probing {total} retired maps (once, stopping on first failure)");
+    let arrived = try_retired_until_stop(
+        &retired,
+        |&info| {
+            if mtc_maps::reference_path(info).is_file() {
+                return RetiredStep::AlreadyPresent;
+            }
+            mtc_maps::note_missing(mtc_maps::Kind::Picture, 1);
+            let stalls_before = mtc_maps::thread_stalls();
+            match mtc_maps::ensure_reference(info, false) {
+                Ok(true) if mtc_maps::reference_path(info).is_file() => {
+                    let stalls = mtc_maps::thread_stalls().saturating_sub(stalls_before);
+                    if stalls >= RETIRED_MAX_STALLS {
+                        log::info!("  downloaded retired {} after {stalls} stalls; skipping remaining retired maps this run", info.id);
+                        RetiredStep::ArrivedThenStop
+                    } else {
+                        RetiredStep::Arrived
+                    }
+                }
+                Ok(false) if mtc_maps::reference_path(info).is_file() => RetiredStep::AlreadyPresent,
+                Ok(_) => {
+                    log::info!("  retired {} missing after download; skipping remaining retired maps this run", info.id);
+                    RetiredStep::FailedStop
+                }
+                Err(e) => {
+                    log::info!("  retired {} could not be downloaded ({e}); skipping remaining retired maps this run", info.id);
+                    RetiredStep::FailedStop
+                }
+            }
+        },
+        || {
+            load_library(slot, true);
+        },
+    );
+    if arrived > 0 {
+        log::info!("Map pictures: downloaded {arrived}/{total} retired maps");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetiredStep {
+    AlreadyPresent,
+    Arrived,
+    ArrivedThenStop,
+    FailedStop,
+}
+
+fn try_retired_until_stop<T>(items: &[T], mut fetch: impl FnMut(&T) -> RetiredStep, mut rebuild: impl FnMut()) -> usize {
+    let mut arrived = 0;
+    for item in items {
+        match fetch(item) {
+            RetiredStep::AlreadyPresent => {}
+            RetiredStep::Arrived => {
+                arrived += 1;
+                rebuild();
+            }
+            RetiredStep::ArrivedThenStop => {
+                arrived += 1;
+                rebuild();
+                break;
+            }
+            RetiredStep::FailedStop => break,
+        }
+    }
+    arrived
 }
 
 /// The map found on screen by its objective layout whose picture is not in yet: downloaded at once
@@ -2681,7 +2762,7 @@ mod tests {
 
 #[cfg(test)]
 mod retry_tests {
-    use super::retry_until_in;
+    use super::{RetiredStep, retry_until_in, try_retired_until_stop};
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
@@ -2711,5 +2792,39 @@ mod retry_tests {
         );
         assert_eq!(rebuilds.get(), 2);
         assert_eq!(attempt.get(), 3);
+    }
+
+    #[test]
+    fn retired_probe_stops_on_first_failure_or_heavy_stall() {
+        let mut tried = Vec::new();
+        let mut rebuilds = 0;
+        let arrived = try_retired_until_stop(
+            &[1u32, 2, 3, 4],
+            |&m| {
+                tried.push(m);
+                if m == 1 { RetiredStep::FailedStop } else { RetiredStep::Arrived }
+            },
+            || rebuilds += 1,
+        );
+        assert_eq!(tried, [1]);
+        assert_eq!((arrived, rebuilds), (0, 0));
+
+        let mut tried = Vec::new();
+        let mut rebuilds = 0;
+        let arrived = try_retired_until_stop(
+            &[1u32, 2, 3, 4],
+            |&m| {
+                tried.push(m);
+                match m {
+                    1 => RetiredStep::AlreadyPresent,
+                    2 => RetiredStep::Arrived,
+                    3 => RetiredStep::ArrivedThenStop,
+                    _ => RetiredStep::Arrived,
+                }
+            },
+            || rebuilds += 1,
+        );
+        assert_eq!(tried, [1, 2, 3]);
+        assert_eq!((arrived, rebuilds), (2, 2));
     }
 }

@@ -166,25 +166,35 @@ pub(crate) fn fetch(slug: &str, file: &str, kind: Kind, urgent: bool) -> Publish
     fetch_in(&crate::cache_dir(), &service(), ask().as_deref(), slug, file, kind, urgent)
 }
 
-/// Of the maps `slugs`, those whose `file` in the cache is not the published one: missing, another,
-/// or published no more. None when what is published is not known.
-pub(crate) fn outdated<'a>(slugs: impl Iterator<Item = &'a str>, file: &str) -> Vec<&'a str> {
+/// Of the maps `slugs`, returns `(published_outdated, unpublished_stale)`:
+/// - `published_outdated`: currently published in the manifest and missing or stale in the cache;
+/// - `unpublished_stale`: no longer published in the manifest, with an obsolete cached copy on disk.
+/// Both are empty when what is published is not known.
+pub(crate) fn outdated<'a>(slugs: impl Iterator<Item = &'a str>, file: &str) -> (Vec<&'a str>, Vec<&'a str>) {
     let manifest = match ask() {
         Ok(m) => m,
         Err((_, Some(cached))) => Arc::new(cached),
         Err((e, None)) => {
             log::info!("Published map data: not reached ({e})");
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
-    let cache = crate::cache_dir();
-    slugs
-        .filter(|slug| {
-            let published = manifest.maps.get(*slug).and_then(|m| m.files.get(file)).map(|f| &f.sha256);
-            let here = sha256_file(&cache.join(slug).join(file)).ok();
-            published != here.as_ref()
-        })
-        .collect()
+    outdated_in(&crate::cache_dir(), &manifest, slugs, file)
+}
+
+fn outdated_in<'a>(cache: &Path, manifest: &Manifest, slugs: impl Iterator<Item = &'a str>, file: &str) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut published_outdated = Vec::new();
+    let mut unpublished_stale = Vec::new();
+    for slug in slugs {
+        let published = manifest.maps.get(slug).and_then(|m| m.files.get(file)).map(|f| &f.sha256);
+        let here = sha256_file(&cache.join(slug).join(file)).ok();
+        match (published, here.as_ref()) {
+            (Some(want), have) if have != Some(want) => published_outdated.push(slug),
+            (None, Some(_)) => unpublished_stale.push(slug),
+            _ => {}
+        }
+    }
+    (published_outdated, unpublished_stale)
 }
 
 fn cached_manifest(cache: &Path) -> Option<Manifest> {
@@ -757,6 +767,27 @@ mod tests {
         // Names that are not SHA-256s are not taken for files.
         let odd = Service::start(|_, _| Answer::Whole(br#"{"maps":{"hill":{"files":{"world.bin":{"bytes":1,"sha256":"..","blocks":["../../x"]}}}}}"#.to_vec()));
         assert!(manifest(&cache, &odd.url).is_err());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn outdated_separates_published_updates_from_unpublished_stale_files() {
+        let data = file(1, 2 * BLOCK);
+        let manifest = publishing(&[("active-missing", &data), ("active-fresh", &data)]);
+        let cache = cache("outdated-split");
+        std::fs::create_dir_all(cache.join("active-fresh")).unwrap();
+        std::fs::write(cache.join("active-fresh/world.bin"), &data).unwrap();
+        std::fs::create_dir_all(cache.join("retired-stale")).unwrap();
+        std::fs::write(cache.join("retired-stale/world.bin"), b"removed from manifest").unwrap();
+
+        let (pub_out, unpub_stale) = outdated_in(
+            &cache,
+            &manifest,
+            ["active-missing", "active-fresh", "retired-stale", "retired-absent"].into_iter(),
+            "world.bin",
+        );
+        assert_eq!(pub_out, vec!["active-missing"]);
+        assert_eq!(unpub_stale, vec!["retired-stale"]);
         let _ = std::fs::remove_dir_all(&cache);
     }
 }

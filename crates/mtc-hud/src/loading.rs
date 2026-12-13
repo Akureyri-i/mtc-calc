@@ -101,11 +101,26 @@ fn note_unreadable_label(label: &str, weapon_known: bool) {
     log::warn!("The weapon name keeps reading as no weapon's name (last \"{label}\"), and no weapon was recognised this run");
 }
 
-/// Whether `label` looks like a weapon name: a calibre in mm, then a name ("155 mm M185").
+/// Whether `label` looks like a weapon name: a calibre in mm, then a name ("155 mm M185" or
+/// "227mm M269").
 fn shaped_like_weapon_label(label: &str) -> bool {
     let mut words = label.split_whitespace();
-    let calibre = words.next().is_some_and(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.'));
-    calibre && words.next() == Some("mm") && words.next().is_some()
+    let Some(first) = words.next() else { return false };
+    let is_cal = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.') && s.chars().any(|c| c.is_ascii_digit());
+    let has_model = |w: Option<&str>| w.is_some_and(|m| m.chars().any(char::is_alphanumeric));
+    if let Some(cal) = first.strip_suffix("mm") {
+        return is_cal(cal) && has_model(words.next());
+    }
+    is_cal(first) && words.next() == Some("mm") && has_model(words.next())
+}
+
+/// Whether `label` either names a weapon in the ammunition data or has a weapon-label shape.
+/// Game notice pills read through the weapon box produce arbitrary words that match neither.
+fn looks_like_weapon(ammo: &AmmoData, label: &str) -> bool {
+    shaped_like_weapon_label(label)
+        || ammo.weapon_for_label(label).is_some()
+        || ammo.weapon_for_menu(label, &[], 0).is_some()
+        || !ammo.label_weapons(label).is_empty()
 }
 /// Guns on a page of the gun list.
 const GUNS_PER_PAGE: usize = 6;
@@ -1120,7 +1135,7 @@ impl LoadingPipeline {
             !shells.is_empty() && shells.iter().all(|s| s.charge().is_none())
         });
         let bar_loaded = layout.as_ref().zip(gunner_slot).and_then(|(l, slot)| {
-            let bags = if keyed { gunner_bar_keyed_bags(view, origin, l, slot)? } else { gunner_bar_bags(view, origin, l, slot) };
+            let bags = if keyed { gunner_bar_keyed_bags(view, origin, l, slot).unwrap_or(0) } else { gunner_bar_bags(view, origin, l, slot) };
             let charge = match (key_card, uncharged, bags) {
                 (Some(c), _, _) => SlotCharge::Selected(c),
                 (None, true, 0 | 1) => SlotCharge::None,
@@ -1302,6 +1317,16 @@ impl LoadingPipeline {
                 let loaded = bar.loaded;
                 match self.pick_by_kind(bar) {
                     Some(name) => log::info!("Ammo bar: slot {} · {} · icon {} → {name}", loaded.slot + 1, charge_name(loaded.charge), bar.kind.unwrap_or("")),
+                    None if bar.kind.is_none() => {
+                        if let Some(name) = self.update_current_charge(loaded) {
+                            log::info!("Ammo bar: slot {} · {} · icon not recognised (kept card shell → {name})", loaded.slot + 1, charge_name(loaded.charge));
+                        } else {
+                            log::info!("Ammo bar: slot {} · {} · icon not recognised (shell not decided)", loaded.slot + 1, charge_name(loaded.charge));
+                            self.failed = true;
+                            self.current = None;
+                            self.shell_source = None;
+                        }
+                    }
                     None => {
                         log::info!("Ammo bar: slot {} · {} · icon {} (shell not decided)", loaded.slot + 1, charge_name(loaded.charge), bar.kind.unwrap_or("not recognised"));
                         self.failed = true;
@@ -1738,6 +1763,23 @@ impl LoadingPipeline {
         Some(name)
     }
 
+    /// When the ammo bar confirms the charge of the currently loaded slot but its icon could not
+    /// be recognised, updates the active card-picked shell within its charge family instead of
+    /// discarding it (e.g. a keyed rocket family chosen from the menu before its charge was read).
+    fn update_current_charge(&mut self, loaded: Loaded) -> Option<String> {
+        let weapon = self.weapon.as_deref()?;
+        let wanted = level(loaded.charge)?;
+        let current = self.current.as_mut()?;
+        if current.weapon != weapon || current.slot != loaded.slot {
+            return None;
+        }
+        let matched = current.family.iter().find(|s| s.charge() == Some(wanted))?.clone();
+        current.shell = matched;
+        current.charge_known = true;
+        current.charge_by_hand = false;
+        Some(current.log_name())
+    }
+
     /// The decided weapon's shells at `charge` when they all fly alike (the Centurion AVRE's one
     /// shell, the TOS-1A's three rockets): the shell is known whatever its card or icon read.
     /// Empty when the charge is not known (a weapon's shells without charges are not the ones of
@@ -1779,6 +1821,11 @@ impl LoadingPipeline {
         };
         self.count(1, c);
         let (Some(ammo), Some(label)) = (&self.ammo, label) else { return };
+        // A label with glyphs that could not be read (`?`) is partly covered or too soft to trust,
+        // whether switching away from a weapon or adopting the first one after a bar change.
+        if label.contains('?') {
+            return;
+        }
         crate::diag::note(crate::diag::Event::Health(crate::diag::Health::WeaponLabel(ammo.weapon_for_label(&label).is_some())));
         // The label cut off (as while the 2S33 loads) is the same weapon, not a switch.
         if self.vehicle_label.as_deref().is_some_and(|current| mtc_ammo::cut_off_label(&label, current)) {
@@ -1803,12 +1850,12 @@ impl LoadingPipeline {
             return;
         }
         match &self.vehicle_label {
-            // A label with glyphs that could not be read (`?`) is the current one partly covered or
-            // too soft to read, not another weapon: a game notice over "152.4 mm 2A64" read
-            // "1524 mm2-? ka?" and switched the 2S19 away and back (100 % scaling, 1920x1080).
-            // Another weapon's label reads whole against the data's labels.
-            Some(current) if !mtc_ammo::same_weapon_label(current, &label) && label.contains('?') => return,
             Some(current) if !mtc_ammo::same_weapon_label(current, &label) => {
+                // Ignore arbitrary non-weapon text (such as a game notice pill overlapping the
+                // weapon box) rather than clearing the active weapon and manual picks.
+                if !looks_like_weapon(ammo, &label) {
+                    return;
+                }
                 let reads = match &self.label_change {
                     Some((pending, n)) if mtc_ammo::same_weapon_label(pending, &label) => n + 1,
                     _ => 1,
@@ -1820,7 +1867,13 @@ impl LoadingPipeline {
                 self.switch_weapon(&label);
             }
             Some(_) => self.label_change = None,
-            None => self.vehicle_label = Some(label.clone()),
+            None => {
+                if !looks_like_weapon(ammo, &label) {
+                    note_unreadable_label(&label, self.weapon.is_some());
+                    return;
+                }
+                self.vehicle_label = Some(label.clone());
+            }
         }
         self.weapon_label = Some(label);
         self.decide_weapon();
@@ -1852,6 +1905,7 @@ impl LoadingPipeline {
 
     /// The weapon, its cards, charges and loaded shell gone: nothing shows until one is decided.
     fn forget_weapon(&mut self) {
+        self.weapon_label = None;
         self.label_change = None;
         self.weapon = None;
         self.weapon_bar = None;
@@ -1973,6 +2027,7 @@ impl LoadingPipeline {
         if !cards_fit && self.weapon.as_deref().is_some_and(|w| w != weapon && ammo.label_weapons(label).contains(&w)) {
             return;
         }
+        let mut repick = None;
         if self.weapon.as_deref() != Some(weapon) {
             log::info!("Weapon: {weapon} (screen \"{label}\", cards {names:?})");
             crate::diag::note(crate::diag::Event::Weapon(weapon.to_owned()));
@@ -1980,6 +2035,38 @@ impl LoadingPipeline {
             if self.weapon.is_some() && names.is_empty() {
                 self.cards.clear();
                 self.last_selected.clear();
+            }
+            // When cards refine a shared-label variant (e.g. 152mm 2A64 -> 152mm 2A64M under the
+            // same screen box), keep the active loaded slot/charge to re-pick under the refined
+            // weapon; on an actual switch to a different weapon, drop all stale shell state.
+            let refined = cards_fit
+                && self.weapon.as_deref().is_some_and(|prev| ammo.label_weapons(label).contains(&prev));
+            repick = refined
+                .then(|| {
+                    self.current
+                        .as_ref()
+                        .map(|c| {
+                            let charge = match c.shell.charge() {
+                                Some(ChargeLevel::Low) => SlotCharge::Selected(Charge::Low),
+                                Some(ChargeLevel::Medium) => SlotCharge::Selected(Charge::Medium),
+                                Some(ChargeLevel::High) => SlotCharge::Selected(Charge::High),
+                                None => SlotCharge::None,
+                            };
+                            (Loaded { slot: c.slot, charge }, c.charge_known)
+                        })
+                        .or_else(|| self.bar_loaded.map(|b| (b.loaded, true)))
+                })
+                .flatten();
+            if self.weapon.is_some() || self.current.as_ref().is_some_and(|c| c.weapon != weapon) {
+                self.current = None;
+                self.chosen = None;
+                self.shell_source = None;
+                self.bar_loaded = None;
+                self.bar_pending = None;
+                self.loaded_at = None;
+                self.manual.clear();
+                self.manual_next = None;
+                self.manual_charge = None;
             }
             self.weapon = Some(weapon.to_owned());
             self.weapon_bar = None;
@@ -1993,6 +2080,10 @@ impl LoadingPipeline {
                 log::info!("Weapon {weapon} is not artillery: no HUD");
             }
             self.artillery = artillery;
+        }
+        if let Some((loaded, charge_known)) = repick {
+            self.note_loading(loaded, charge_known);
+            self.pick(loaded, charge_known);
         }
         self.pick_only_shell();
     }
@@ -2156,8 +2247,18 @@ impl LoadingPipeline {
         let shells = shells_of(loaded.slot, loaded.charge);
         if shells.is_empty() {
             // The card not read, or read as no name of the weapon's (small text: the Centurion
-            // AVRE's "L33A1" read "AP"): what the data leaves.
-            return self.alike_at(loaded.charge);
+            // AVRE's "L33A1" read "AP"): what the data leaves. When a card name was read and
+            // matched nothing, only fall back if every shell of the weapon flies alike so a
+            // multi-shell gun never adopts its lone uncharged shell for another weapon's card.
+            let card_read = self.cards.get(loaded.slot).is_some_and(Option::is_some);
+            let all_alike = self.ammo.as_ref().zip(self.weapon.as_ref()).is_some_and(|(a, w)| {
+                let all: Vec<&Shell> = a.shells(w).iter().collect();
+                !all.is_empty() && same_ballistics(&all)
+            });
+            if !card_read || all_alike {
+                return self.alike_at(loaded.charge);
+            }
+            return Vec::new();
         }
         if shells.len() < 2 {
             return shells;
@@ -2179,7 +2280,30 @@ impl LoadingPipeline {
     /// the charge was read for this loading (else the shell is found by the charge last seen and
     /// its charge shown as unknown).
     fn pick(&mut self, loaded: Loaded, charge_known: bool) -> bool {
-        let candidates = self.candidates(loaded);
+        let mut candidates = self.candidates(loaded);
+        let mut charge_known = charge_known;
+        // A keyed-charge rocket's loading card carries no charge column (loaded with no charge):
+        // when the card names one shell family whose charges fly apart, adopt that family with
+        // unknown charge until the ammo bar reads its capsule.
+        if candidates.is_empty() && loaded.charge == SlotCharge::None {
+            let family = self.card_shells(loaded);
+            if let Some(first) = family.first()
+                && family.iter().all(|s| s.charge().is_some() && s.base_name() == first.base_name())
+            {
+                let chosen = self
+                    .last_selected
+                    .get(loaded.slot)
+                    .copied()
+                    .flatten()
+                    .and_then(level)
+                    .and_then(|c| family.iter().copied().find(|s| s.charge() == Some(c)))
+                    .or_else(|| family.iter().copied().min_by_key(|s| s.charge().map(|c| c as u8)));
+                if let Some(shell) = chosen {
+                    candidates = vec![shell];
+                    charge_known = false;
+                }
+            }
+        }
         let variants = ambiguous_variants(&candidates);
         let ambiguous_kind = variants.len() >= 2;
         // Fuze variants (HE, VT, PF) fly alike: one stands for them.
@@ -2907,6 +3031,141 @@ mod tests {
             let resolved = p.pick_by_kind(bar3).expect("bar resolves PF");
             assert_eq!(resolved, "M107 High Charge PF");
             assert!(p.current_is(bar3));
+        }
+    }
+
+    #[test]
+    fn switching_weapon_clears_stale_label_and_shell_and_rejects_garbled_cards() {
+        let mut p = LoadingPipeline::new();
+        if p.ammo.is_none() {
+            eprintln!("skipped: no ammunition data on this machine");
+            return;
+        }
+        // Bar layout change forgets both vehicle_label and weapon_label.
+        p.weapon = Some("155mm M185".into());
+        p.vehicle_label = Some("155 mm M185".into());
+        p.weapon_label = Some("155 mm M185".into());
+        p.weapon_bar = Some(BarLayout { cells: 5, shell_slots: 4, first_cell_x: 1007 });
+        p.check_weapon_bar(Some(BarLayout { cells: 3, shell_slots: 2, first_cell_x: 1117 }));
+        assert!(p.weapon.is_none());
+        assert!(p.vehicle_label.is_none());
+        assert!(p.weapon_label.is_none());
+
+        // A garbled card ("M3IA2") on 155mm L62 must not fall back to its lone uncharged DM702A1.
+        p.weapon = Some("155mm L62".into());
+        p.artillery = true;
+        p.cards = vec![
+            Some(CardRead { name: "M26AI".into(), velocity: None, charge: SlotCharge::None, matched: false, icon_kind: None }),
+            Some(CardRead { name: "M3IA2".into(), velocity: None, charge: SlotCharge::None, matched: false, icon_kind: None }),
+        ];
+        assert!(p.candidates(Loaded { slot: 1, charge: SlotCharge::None }).is_empty());
+
+        // Even if a previous weapon had a shell loaded, correcting to another weapon clears it.
+        p.cards = vec![None, None];
+        assert!(p.pick(Loaded { slot: 1, charge: SlotCharge::None }, true));
+        assert_eq!(p.shell().map(|s| s.weapon.as_str()), Some("155mm L62"));
+        p.weapon_label = Some("227mm M269".into());
+        p.decide_weapon();
+        assert_eq!(p.weapon.as_deref(), Some("227mm M269"));
+        assert!(p.shell().is_none(), "stale shell from previous weapon must be cleared");
+    }
+
+    #[test]
+    fn notice_garbage_does_not_look_like_weapon_and_m270_card_picks_family() {
+        let mut p = LoadingPipeline::new();
+        let Some(ammo) = &p.ammo else {
+            eprintln!("skipped: no ammunition data on this machine");
+            return;
+        };
+        for garbage in [
+            "h1dtCP UfU)ErB55lUP UUHU5, TUU",
+            "bUU8UP18TB DflBPTV UlHEBU d lUC8TlUP",
+            "mm M2(",
+            "N1dfLR 0fUET8SSlUR BURUS, -fULI",
+            "1(0U BIPEBU 8 L0Slfl0B",
+        ] {
+            assert!(!looks_like_weapon(ammo, garbage), "should reject notice text: {garbage}");
+        }
+        for valid in ["227mm M269", "155 mm M185", "120 mm M256", "30 mm M230E-1", ".50 Cal M2", "M8 Rocket Launcher", "Propane Cannon"] {
+            assert!(looks_like_weapon(ammo, valid), "should accept real weapon: {valid}");
+        }
+        // M270 menu load with no charge column still adopts the M31A2 family (charge unknown)
+        // until the ammo bar reports the exact charge.
+        p.weapon = Some("227mm M269".into());
+        p.artillery = true;
+        p.cards = vec![
+            Some(CardRead { name: "M26AI".into(), velocity: None, charge: SlotCharge::None, matched: false, icon_kind: None }),
+            Some(CardRead { name: "M3IA2".into(), velocity: None, charge: SlotCharge::None, matched: false, icon_kind: None }),
+        ];
+        assert!(p.pick(Loaded { slot: 1, charge: SlotCharge::None }, true));
+        let pick = p.shell().expect("M31A2 family picked");
+        assert_eq!(pick.shell.base_name(), "M31A2");
+        assert!(!pick.charge_known, "charge stays unknown until ammo bar confirms");
+        assert_eq!(pick.family.len(), 3);
+
+        // When the bar confirms the charge without recognising the icon, keep M31A2 and update its charge.
+        let bar = BarShell { loaded: Loaded { slot: 1, charge: SlotCharge::Selected(Charge::High) }, kind: None };
+        assert!(p.pick_by_kind(bar).is_none());
+        let updated = p.update_current_charge(bar.loaded).expect("updates card shell charge");
+        assert!(updated.contains("M31A2"), "got {updated}");
+        let pick = p.shell().expect("M31A2 kept");
+        assert!(pick.charge_known);
+        assert_eq!(pick.shell.charge(), Some(ChargeLevel::High));
+    }
+
+    #[test]
+    fn same_label_weapon_refinement_preserves_slot_and_charge_controls() {
+        let mut p = LoadingPipeline::new();
+        let Some(ammo) = &p.ammo else {
+            eprintln!("skipped: no ammunition data on this machine");
+            return;
+        };
+        let label = "152.4 mm 2A64";
+        let variants = ammo.label_weapons(label);
+        if variants.len() < 2 {
+            eprintln!("skipped: shared-label variants not present in data");
+            return;
+        }
+        let (base, refined) = (variants[0].to_owned(), variants[1].to_owned());
+        let base_shell = ammo.shells(&base).iter().find(|s| s.charge().is_some()).expect("charged base shell").clone();
+        let refined_shell = ammo.shells(&refined).iter().find(|s| s.charge().is_some()).expect("charged refined shell").clone();
+
+        for charge_known in [true, false] {
+            p.forget_weapon();
+            p.weapon = Some(base.clone());
+            p.weapon_label = Some(label.to_owned());
+            p.artillery = true;
+            let loaded = Loaded { slot: 0, charge: SlotCharge::Selected(Charge::High) };
+            p.cards = vec![Some(CardRead {
+                name: base_shell.base_name().to_owned(),
+                velocity: None,
+                charge: loaded.charge,
+                matched: true,
+                icon_kind: None,
+            })];
+            p.note_loading(loaded, charge_known);
+            assert!(p.pick(loaded, charge_known));
+            assert_eq!(p.current.as_ref().map(|c| c.charge_known), Some(charge_known));
+
+            // Cards now refine the weapon to its shared-label variant.
+            p.cards = vec![Some(CardRead {
+                name: refined_shell.base_name().to_owned(),
+                velocity: None,
+                charge: loaded.charge,
+                matched: true,
+                icon_kind: None,
+            })];
+            p.decide_weapon();
+            assert_eq!(p.weapon.as_deref(), Some(refined.as_str()));
+            let cur = p.current.as_ref().expect("refined shell must be kept");
+            assert_eq!(cur.weapon, refined);
+            assert_eq!(cur.charge_known, charge_known);
+            assert_eq!(p.loaded_at.map(|(l, _)| l.slot), Some(0), "loaded_at must be restored after refinement");
+
+            // Manual charge override must take effect immediately after refinement.
+            p.pick_from_list(&mtc_overlay::MenuPick::Charge(Some(0)));
+            let chosen = p.shell().expect("manual charge applied");
+            assert!(chosen.charge_by_hand, "manual charge click must not be dropped");
         }
     }
 }
