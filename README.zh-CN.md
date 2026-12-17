@@ -3,6 +3,7 @@
 <img src="assets/readme/banner.zh-CN.webp" alt="MTC Calculator：Multicrew Tank Combat 火炮计算器" width="100%">
 
 <p>
+  <a href="https://mtc-calc.dev/zh/"><img alt="官网：mtc-calc.dev" src="https://img.shields.io/badge/website-mtc--calc.dev-E4AE47?style=flat-square&labelColor=181E22"></a>
   <a href="https://github.com/Akureyri-i/mtc-calc/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/Akureyri-i/mtc-calc?style=flat-square&label=release&color=E4AE47&labelColor=181E22"></a>
   <a href="https://github.com/Akureyri-i/mtc-calc/releases"><img alt="下载量" src="https://img.shields.io/github/downloads/Akureyri-i/mtc-calc/total?style=flat-square&color=E4AE47&labelColor=181E22"></a>
   <img alt="Windows 10 和 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-E4AE47?style=flat-square&labelColor=181E22">

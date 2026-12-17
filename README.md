@@ -3,6 +3,7 @@
 <img src="assets/readme/banner.webp" alt="MTC Calculator: artillery calculator for Multicrew Tank Combat" width="100%">
 
 <p>
+  <a href="https://mtc-calc.dev/"><img alt="Website: mtc-calc.dev" src="https://img.shields.io/badge/website-mtc--calc.dev-E4AE47?style=flat-square&labelColor=181E22"></a>
   <a href="https://github.com/Akureyri-i/mtc-calc/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Akureyri-i/mtc-calc?style=flat-square&label=release&color=E4AE47&labelColor=181E22"></a>
   <a href="https://github.com/Akureyri-i/mtc-calc/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Akureyri-i/mtc-calc/total?style=flat-square&color=E4AE47&labelColor=181E22"></a>
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-E4AE47?style=flat-square&labelColor=181E22">
