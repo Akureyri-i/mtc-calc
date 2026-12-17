@@ -172,7 +172,7 @@ Open the settings (the gear on the panel), click <i>Create report</i> in the Pro
 
 ## Known issues
 
-- Some shells land 100–250 m from the predicted point although they were fired at the solution. The cause is not known yet; a problem report and a screen recording of the landing help.
+- Shells fired while the gun is still turning can land more than 100 m from the predicted point.
 - Destructible trees and fences are only marked as MAY HIT; flat shots can hit them if they have not been cleared in the match.
 - On very flat high-charge cluster shots, a group of bomblets can still land outside the predicted 90% footprint.
 - Target marks jitter a little while you drag the full map.

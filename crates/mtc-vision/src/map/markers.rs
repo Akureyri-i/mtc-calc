@@ -287,6 +287,22 @@ pub fn minimap_spot_clear(view: &FrameView, t: &MapTransform, map: (f64, f64)) -
     icon_like <= SPOT_MAX_ICON_PIXELS
 }
 
+/// Whether the minimap spot around `map` shows no marker green: used to confirm an explicit
+/// deletion over bright snow or saturated terrain where plain ground fails `minimap_spot_clear`.
+pub fn minimap_spot_no_green(view: &FrameView, t: &MapTransform, map: (f64, f64)) -> bool {
+    let (fx, fy) = t.to_frame(map.0, map.1);
+    let (cx, cy) = (fx.floor() as i32, fy.floor() as i32);
+    let side = 2 * SPOT_RADIUS + 1;
+    if !view.covers(cx - SPOT_RADIUS, cy - SPOT_RADIUS, side, side) {
+        return false;
+    }
+    let green = (cy - SPOT_RADIUS..=cy + SPOT_RADIUS)
+        .flat_map(|y| (cx - SPOT_RADIUS..=cx + SPOT_RADIUS).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_marker_green(view.px(x, y)))
+        .count();
+    green <= SPOT_MAX_ICON_PIXELS
+}
+
 /// Marker green test.
 #[inline]
 fn is_marker_green(p: [u8; 3]) -> bool {

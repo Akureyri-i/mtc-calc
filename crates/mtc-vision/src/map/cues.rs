@@ -264,6 +264,22 @@ impl CueTemplate {
     /// offset, over windows with the usual spread floor: every `step` px, then every px around
     /// the best.
     fn best_over(&self, views: &[FrameView], client_origin: (i32, i32), xs: (i32, i32), ys: (i32, i32), step: i32) -> (f32, i32, i32) {
+        self.best_over_filtered(views, client_origin, xs, ys, step, |_, _, _| true)
+    }
+
+    /// As `best_over`, considering only windows where `accept(view, ox, oy)` holds.
+    fn best_over_filtered(
+        &self,
+        views: &[FrameView],
+        client_origin: (i32, i32),
+        xs: (i32, i32),
+        ys: (i32, i32),
+        step: i32,
+        accept: impl Fn(&FrameView, i32, i32) -> bool,
+    ) -> (f32, i32, i32) {
+        if xs.0 > xs.1 || ys.0 > ys.1 {
+            return (0.0, 0, 0);
+        }
         let (x, y) = (self.x + client_origin.0 + xs.0, self.y + client_origin.1 + ys.0);
         let Some(view) = views.iter().find(|v| v.covers(x, y, self.width + xs.1 - xs.0, self.height + ys.1 - ys.0)) else {
             return (0.0, 0, 0);
@@ -272,6 +288,9 @@ impl CueTemplate {
         let min_var = ((MIN_SPREAD_SHARE * self.spread()).powi(2) * n).max(1.0);
         let at = |dx: i32, dy: i32| -> Option<f32> {
             let (ox, oy) = (self.x + client_origin.0 + dx, self.y + client_origin.1 + dy);
+            if !accept(view, ox, oy) {
+                return None;
+            }
             let (mut sum, mut sum_sq, mut cross) = (0.0f32, 0.0f32, 0.0f32);
             for &(px, py, t) in &self.points {
                 let v = view.luma(ox + px, oy + py);
@@ -295,7 +314,7 @@ impl CueTemplate {
             return coarse.into_iter().fold((f32::MIN, 0, 0), |b, c| if c.0 > b.0 { c } else { b });
         }
         // The best few peaks a template's width apart, each refined: a coarse grid can miss the
-        // icon's own peak and land on a look-alike (the other mouse icon in the hint row).
+        // icon's own peak and land on a look-alike.
         coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut peaks: Vec<(f32, i32, i32)> = Vec::new();
         for c in coarse {
@@ -317,6 +336,31 @@ impl CueTemplate {
             }
         }
         best
+    }
+
+    /// Whether the mouse icon at `(ox, oy)` has its right button filled dark (the "Add / Remove
+    /// marker" right-click icon rather than the symmetric middle-click "Ping" icon).
+    fn is_right_mouse_icon(&self, view: &FrameView, ox: i32, oy: i32) -> bool {
+        let (w, h) = (self.width, self.height);
+        let (y0, y1) = (h * 20 / 100, h * 44 / 100);
+        let (lx0, lx1) = (w * 25 / 100, w * 46 / 100);
+        let (rx0, rx1) = (w * 54 / 100, w * 75 / 100);
+        if y0 >= y1 || lx0 >= lx1 || rx0 >= rx1 {
+            return false;
+        }
+        let mean = |x0: i32, x1: i32| -> f32 {
+            let mut sum = 0.0f32;
+            let mut count = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += view.luma(ox + x, oy + y);
+                    count += 1;
+                }
+            }
+            sum / count.max(1) as f32
+        };
+        let (left, right) = (mean(lx0, lx1), mean(rx0, rx1));
+        left - right > 45.0 && right < 0.6 * left
     }
 
     fn moved(&self, (dx, dy): (i32, i32)) -> Self {
@@ -602,11 +646,16 @@ impl CueReader {
     }
 
     /// The Ping icon looked for along the whole band under the full map: its best score there and
-    /// where, as a hint row shift (`set_hint_shift`).
+    /// where, as a hint row shift (`set_hint_shift`). The row is right-aligned under the full map,
+    /// so shifts that would push the marker hint past the map's right edge or land on the
+    /// right-mouse icon are excluded.
     pub fn find_ping(&self, views: &[FrameView], client_origin: (i32, i32)) -> (f32, (i32, i32)) {
-        let (xs, ys) = self.band_offsets(&self.ping);
+        let (mut xs, ys) = self.band_offsets(&self.ping);
+        let hint_right = self.hint_add.x - self.hint_shift.0 + self.hint_add.width;
+        let max_dx = (self.ping_band.1 - hint_right + (12.0 * self.scale).round() as i32).max(self.ping.xs.1);
+        xs.1 = xs.1.min(max_dx);
         let rule = self.ping.moved((-self.hint_shift.0, -self.hint_shift.1));
-        let (score, dx, dy) = rule.best_over(views, client_origin, xs, ys, PING_BAND_STEP);
+        let (score, dx, dy) = rule.best_over_filtered(views, client_origin, xs, ys, PING_BAND_STEP, |view, ox, oy| !rule.is_right_mouse_icon(view, ox, oy));
         (score, (dx, dy))
     }
 
@@ -809,5 +858,43 @@ mod tests {
         let scoped = ViewCues { ping_score: 0.9, m_key_score: 0.0, scope_black: 1.0, scope_lit: 0.8, remove_hint_lead: 0.0, hint_dimmed: None, m_key_min: M_KEY_MIN_SCORE };
         assert_eq!(scoped.primary(), Some(MapView::Scope));
         assert_eq!(ViewCues { scope_black: 0.0, ..scoped }.primary(), Some(MapView::Full));
+    }
+
+    /// When a notification covers the Ping icon, `find_ping` must not lock onto the right-mouse
+    /// icon (either at +120 px past the default hint row or at negative shifts when text is
+    /// enlarged), while still finding a real symmetric Ping icon shifted left.
+    #[test]
+    fn find_ping_ignores_the_right_mouse_icon_when_ping_is_covered() {
+        let (w, h) = (2560u32, 1368u32);
+        let origin = (0, 34);
+        let asset = CueReader::asset().ping;
+        let cues = CueReader::new();
+        let stamp = |data: &mut [u8], dx: i32, darken_right_button: bool| {
+            let (ox, oy) = (asset.x + origin.0 + dx, asset.y + origin.1);
+            let (aw, ah) = (asset.width, asset.height);
+            for y in 0..ah {
+                for x in 0..aw {
+                    let mut v = asset.gray[(y * aw + x) as usize];
+                    if darken_right_button && y >= ah * 20 / 100 && y < ah * 44 / 100 && x >= aw * 54 / 100 && x < aw * 75 / 100 {
+                        v = 20;
+                    }
+                    let i = (((oy + y) as u32 * w + (ox + x) as u32) * 3) as usize;
+                    data[i..i + 3].copy_from_slice(&[v, v, v]);
+                }
+            }
+        };
+
+        // Only right-mouse icons present (+120 px default row and -52 px enlarged-text row): neither
+        // may reach the learn threshold.
+        let mut data = vec![60u8; (w * h * 3) as usize];
+        stamp(&mut data, 120, true);
+        stamp(&mut data, -52, true);
+        let (score, _) = cues.find_ping(&[FrameView::rgb(&data, w, h)], origin);
+        assert!(score < 0.7, "right-mouse icon must be rejected, got score {score:.3}");
+
+        // Real symmetric Ping icon shifted left (-120 px) alongside a right-mouse icon: found.
+        stamp(&mut data, -120, false);
+        let (score, shift) = cues.find_ping(&[FrameView::rgb(&data, w, h)], origin);
+        assert!(score >= 0.9 && shift == (-120, 0), "expected (-120, 0), got score {score:.3} at {shift:?}");
     }
 }

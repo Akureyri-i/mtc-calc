@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use mtc_dataset::image::RgbImage;
 use mtc_dataset::{Session, raw_dir, labels};
 use mtc_vision::FrameView;
-use mtc_vision::map::markers::{MarkerReader, minimap_spot_clear};
+use mtc_vision::map::markers::{MarkerReader, minimap_spot_clear, minimap_spot_no_green};
 use mtc_vision::map::targets::{MapFrame, TargetBook};
 use mtc_vision::map::zoom::V1Registrar;
 use mtc_vision::map::{CueReader, MapReference, MapTransform, MapView};
@@ -67,6 +67,7 @@ fn main() {
         };
         let found = markers.read(&view, &transform);
         let spot = |m: (f64, f64)| minimap_spot_clear(&view, &transform, m);
+        let no_green = |m: (f64, f64)| minimap_spot_no_green(&view, &transform, m);
         let events = book.observe(&MapFrame {
             t_ms: meta.t_ms,
             transform,
@@ -75,6 +76,7 @@ fn main() {
             cursor,
             client_origin: origin,
             spot_clear: (transform.view == MapView::Mini).then_some(&spot as &dyn Fn((f64, f64)) -> bool),
+            spot_no_green: (transform.view == MapView::Mini).then_some(&no_green as &dyn Fn((f64, f64)) -> bool),
             placed: None,
             right_clicked: None,
             left_clicked: None,

@@ -873,6 +873,7 @@ impl GraphicsCaptureApiHandler for Hud {
             // planes the labels are looked for on.
             let expected = self.seats.may_be_gunner(cue_ms, SEAT_MENU_RECENT_MS) || self.last_read_at.is_some_and(|t| t.elapsed() <= READOUT_LOST_WITHIN);
             self.aim.set_expected(expected);
+            self.aim.set_clock(cue_ms);
             // The translated labels, looked for once a second while the readout does not read: not
             // only at the gunner seat, as the seat menu does not read translated either.
             // Once confirmed English or already flagged, skip translated-label checks.
@@ -1929,7 +1930,12 @@ impl Hud {
                 // The game decides at the press what it does (deletes the player's marker under
                 // the cursor, places one): the target book applies it.
                 if v1 {
-                    self.last_right_v1 = Some((at, to_frame(pos)));
+                    let frame_pos = to_frame(pos);
+                    self.last_right_v1 = Some((at, frame_pos));
+                    if self.press.is_none() {
+                        let at_ms = at.saturating_duration_since(self.started).as_millis() as u64;
+                        self.maps.note_v1_right_click(frame_pos, at_ms);
+                    }
                 }
                 // Away from any marker the game adds one there ("Add marker"): it tells the
                 // player's letter.
@@ -1975,13 +1981,24 @@ impl Hud {
             // The last stretch of a pan, up to where the button came up.
             self.maps.pan_to(to_frame(pos));
             self.maps.end_pan();
+            let Some((start, pressed)) = self.press.take() else {
+                self.maps.release_marker_drag(pos);
+                continue;
+            };
+            let still = (pos.0 - start.0).abs() <= CLICK_MAX_MOVE && (pos.1 - start.1).abs() <= CLICK_MAX_MOVE;
+            // A drag that did not move is dropped at once; one that did (its marker read off its
+            // place meanwhile) settles as any released drag does.
+            if still {
+                self.maps.end_still_marker_drag();
+            }
             self.maps.release_marker_drag(pos);
-            let Some((start, pressed)) = self.press.take() else { continue };
             // Pressed and released on "Clear all" empties the map (the target book checks where).
             if v1 {
-                self.last_left_v1 = Some((at, to_frame(start), to_frame(pos)));
+                let (down_f, up_f) = (to_frame(start), to_frame(pos));
+                let at_ms = at.saturating_duration_since(self.started).as_millis() as u64;
+                self.last_left_v1 = Some((at, down_f, up_f));
+                self.maps.note_v1_left_click(down_f, up_f, placement.bottom_origin(), at_ms);
             }
-            let still = (pos.0 - start.0).abs() <= CLICK_MAX_MOVE && (pos.1 - start.1).abs() <= CLICK_MAX_MOVE;
             if !still || at.duration_since(pressed) > CLICK_MAX_TIME {
                 continue;
             }
@@ -3274,6 +3291,7 @@ fn replay(id: &str) {
         let settings = (aim.scale(), aim.line_offset());
         let expected = seat_watch.may_be_gunner(meta.t_ms, SEAT_MENU_RECENT_MS) || last_read_ms.is_some_and(|t| meta.t_ms.saturating_sub(t) <= READOUT_LOST_WITHIN.as_millis() as u64);
         aim.set_expected(expected);
+        aim.set_clock(meta.t_ms);
         let result = aim.read(&aim_view, aim_origin);
         if !matches!(result, AimResult::Read(_))
             && !status_watch.not_english()

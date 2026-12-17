@@ -11,7 +11,7 @@ use mtc_dataset::labels::FrameLabel;
 use mtc_dataset::{Session, raw_dir, labels};
 use mtc_vision::FrameView;
 use mtc_vision::map::arrow::{ArrowSighting, find_player_arrow};
-use mtc_vision::map::markers::{MarkerReader, MarkerSighting, minimap_spot_clear};
+use mtc_vision::map::markers::{MarkerReader, MarkerSighting, minimap_spot_clear, minimap_spot_no_green};
 use mtc_vision::map::targets::{MapFrame, TargetBook, TargetEvent};
 use mtc_vision::map::zoom::V1Registrar;
 use mtc_vision::map::{CueReader, MapReference, MapTransform, MapView};
@@ -83,6 +83,7 @@ fn run(session_id: &str) -> (Vec<Step>, HashMap<String, FrameLabel>) {
         let markers = reader.read_among(&view, &transform, &icons);
         let arrow = find_player_arrow(&view, &transform);
         let spot = |m: (f64, f64)| minimap_spot_clear(&view, &transform, m);
+        let no_green = |m: (f64, f64)| minimap_spot_no_green(&view, &transform, m);
         let events = book.observe(&MapFrame {
             t_ms: meta.t_ms,
             transform,
@@ -91,6 +92,7 @@ fn run(session_id: &str) -> (Vec<Step>, HashMap<String, FrameLabel>) {
             cursor,
             client_origin: origin,
             spot_clear: (transform.view == MapView::Mini).then_some(&spot as &dyn Fn((f64, f64)) -> bool),
+            spot_no_green: (transform.view == MapView::Mini).then_some(&no_green as &dyn Fn((f64, f64)) -> bool),
             placed: None,
             right_clicked: None,
             left_clicked: None,
@@ -310,7 +312,7 @@ fn each_squad_member_can_be_followed() {
         let Some(r) = registrar.register(&view, (o.x, o.y), cursor) else { continue };
         let icons: Vec<(f64, f64)> = mtc_maps::objectives(&info.id).iter().map(|o| r.transform.to_frame(o.u, o.v)).collect();
         let markers = reader.read_among(&view, &r.transform, &icons);
-        book.observe(&MapFrame { t_ms: meta.t_ms, transform: r.transform, markers: &markers, remove_hint: false, dragging: false, right_click: None, cursor, client_origin: (o.x, o.y), spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
+        book.observe(&MapFrame { t_ms: meta.t_ms, transform: r.transform, markers: &markers, remove_hint: false, dragging: false, right_click: None, cursor, client_origin: (o.x, o.y), spot_clear: None, spot_no_green: None, placed: None, right_clicked: None, left_clicked: None });
         if meta.t_ms == 293_854 {
             counted = Some(book.letters_seen());
         }

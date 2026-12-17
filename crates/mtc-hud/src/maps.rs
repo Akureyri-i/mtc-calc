@@ -34,7 +34,7 @@ use mtc_vision::map::arrow::{ArrowSighting, ClippedBlob, fit_clipped_blob_near, 
 use mtc_vision::map::canvas::{DRAG_START_UI_PX, V1Canvas, difference_px};
 use mtc_vision::map::impacts::{Impact, ImpactSighting, ImpactTracker, read_impact_under_at, read_impacts_among_at};
 use mtc_vision::map::swarm::{Swarm, SwarmSpec, SwarmWatch};
-use mtc_vision::map::markers::{DrawnLabel, MarkerReader, MarkerSighting, minimap_spot_clear};
+use mtc_vision::map::markers::{DrawnLabel, MarkerReader, MarkerSighting, minimap_spot_clear, minimap_spot_no_green};
 use mtc_vision::map::targets::{MapFrame, Target, TargetBook, TargetEvent};
 use mtc_vision::map::zoom::{Method, Registration, UNZOOMED_HINT, V1Registrar};
 
@@ -103,6 +103,13 @@ const UNDECIDED_INTERVAL_MS: u64 = 1_000;
 /// V1 signature: luma sampled every this many px; re-register when the mean change exceeds this.
 const SIGNATURE_STEP: usize = 24;
 const SIGNATURE_CHANGE: f32 = 3.0;
+/// Resolution of the per-map opaque mask used to skip transparent 3D margins in the V1 signature.
+const OPAQUE_MASK_GRID: usize = 64;
+/// Minimum opaque alpha for a reference pixel to belong to the map rather than the 3D background.
+const OPAQUE_MASK_ALPHA: u8 = 200;
+/// Minimum interval between non-blocking background V1 verification jobs when input tracking says
+/// the view has not moved.
+const VERIFY_INTERVAL: Duration = Duration::from_millis(1_000);
 /// V1 counts as moving this long after the last input motion (wheel notch, cursor during a pan):
 /// it is followed by its diamonds every frame, then registered again.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
@@ -279,9 +286,22 @@ pub struct MapPipeline {
     last_check: Option<u64>,
     last_attempt: Option<u64>,
     signature: Vec<f32>,
+    /// Per-map opaque mask (`OPAQUE_MASK_GRID` × `OPAQUE_MASK_GRID`): transparent margins show the
+    /// live 3D scene behind V1 and are left out of the picture-change signature.
+    opaque_mask: Option<Arc<Vec<bool>>>,
     full_transform: Option<MapTransform>,
     /// When `full_transform` was last confirmed by a read.
     full_at: Option<Instant>,
+    /// Monotonic counter bumped whenever input or window state changes V1's view (wheel, pan,
+    /// reopen from a zoomed view, focus/size reset, map switch).
+    view_epoch: u64,
+    /// The V1 view moved since the last accepted registration: wait for a fresh registration
+    /// matching `view_epoch` before reading markers.
+    view_dirty: bool,
+    /// The `view_epoch` of the latest collected registration.
+    last_reg_epoch: u64,
+    /// When a background V1 registration job was last dispatched.
+    last_reg_sent: Option<Instant>,
     /// A replay's clock (`replay_clock`): the frames' times on the recording from this instant.
     /// Live, `None`: the wall clock.
     replay_base: Option<Instant>,
@@ -436,6 +456,8 @@ struct RegisterJob {
     at: Option<Instant>,
     /// The grid labels' size against the reference's (`MapPipeline::set_placement`).
     grid_label_k: f64,
+    /// The pipeline's `view_epoch` when this job was dispatched.
+    view_epoch: u64,
 }
 
 struct RegisterResult {
@@ -446,6 +468,11 @@ struct RegisterResult {
     unzoomed: Option<f32>,
     /// What the registration took (ms).
     ms: f64,
+    /// Opaque mask of the map's reference picture, when it has transparent margins.
+    opaque_mask: Option<Arc<Vec<bool>>>,
+    /// `view_epoch` and `tracked` copied from the job.
+    view_epoch: u64,
+    tracked: bool,
 }
 
 /// Identifies the map on a copied container: by the objective layout, else thumbnail scores for
@@ -524,36 +551,60 @@ fn keeps_current((matched, contradicted): (usize, usize), by_layout: bool) -> bo
     }
 }
 
+/// Coarse opaque-area mask of a map's reference picture (`OPAQUE_MASK_GRID`²); `None` when the
+/// whole square is opaque (or empty).
+fn build_opaque_mask(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<Vec<bool>>> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let mut mask = vec![false; OPAQUE_MASK_GRID * OPAQUE_MASK_GRID];
+    let mut opaque = 0usize;
+    for j in 0..OPAQUE_MASK_GRID {
+        let y = ((j * 2 + 1) * h / (2 * OPAQUE_MASK_GRID)).min(h - 1);
+        for i in 0..OPAQUE_MASK_GRID {
+            let x = ((i * 2 + 1) * w / (2 * OPAQUE_MASK_GRID)).min(w - 1);
+            let is_opaque = rgba[(y * w + x) * 4 + 3] >= OPAQUE_MASK_ALPHA;
+            mask[j * OPAQUE_MASK_GRID + i] = is_opaque;
+            opaque += usize::from(is_opaque);
+        }
+    }
+    (opaque > 0 && opaque < mask.len()).then(|| Arc::new(mask))
+}
+
 /// The V1 registrar for the job's map (made on the worker when the map changes) and its
 /// registration of the job's frame.
-fn register_job(current: &mut Option<(&'static MapInfo, u32, V1Registrar)>, job: RegisterJob) -> RegisterResult {
-    if current.as_ref().is_none_or(|(m, g, _)| m.id != job.map.id || *g != job.generation) {
+fn register_job(current: &mut Option<(&'static MapInfo, u32, V1Registrar, Option<Arc<Vec<bool>>>)>, job: RegisterJob) -> RegisterResult {
+    if current.as_ref().is_none_or(|(m, g, _, _)| m.id != job.map.id || *g != job.generation) {
         let started = Instant::now();
         let (size, cell) = (job.map.size_m(), job.map.grid_cell_m);
         // The game-made reference when there is one (`game_ref.rs`), its screen-size icons masked
-        // for the zoomed searches; else the downloaded one.
-        let (r, which) = match mtc_maps::load_game_reference(job.map) {
+        // for the zoomed searches; else the downloaded one. The opaque mask always comes from the
+        // reference picture's alpha channel because game-composed references are RGB.
+        let (r, which, opaque_mask) = match mtc_maps::load_game_reference(job.map) {
             Some(g) => {
                 let masked = crate::game_ref::zoom_masked(job.map, g.width, g.height, &g.data);
                 let full = MapReference::from_rgba(&job.map.id, size, g.width, g.height, &g.data);
                 let zoomed = MapReference::from_rgba(&job.map.id, size, g.width, g.height, &masked);
-                (V1Registrar::with_zoom_reference(&full, &zoomed, cell), "in-game reference")
+                let mask = mtc_maps::load_reference(job.map).ok().and_then(|img| build_opaque_mask(img.width, img.height, &img.data));
+                (V1Registrar::with_zoom_reference(&full, &zoomed, cell), "in-game reference", mask)
             }
             None => {
                 let img = match mtc_maps::load_reference(job.map) {
                     Ok(img) => img,
                     Err(e) => {
                         log::warn!("V1 registration skipped for {} (reference unreadable: {e})", job.map.id);
-                        return RegisterResult { map: job.map, signature: job.signature, registration: None, unzoomed: None, ms: started.elapsed().as_secs_f64() * 1000.0 };
+                        return RegisterResult { map: job.map, signature: job.signature, registration: None, unzoomed: None, ms: started.elapsed().as_secs_f64() * 1000.0, opaque_mask: None, view_epoch: job.view_epoch, tracked: job.tracked };
                     }
                 };
-                (V1Registrar::new(&MapReference::from_rgba(&job.map.id, size, img.width, img.height, &img.data), cell), "downloaded reference")
+                let mask = build_opaque_mask(img.width, img.height, &img.data);
+                (V1Registrar::new(&MapReference::from_rgba(&job.map.id, size, img.width, img.height, &img.data), cell), "downloaded reference", mask)
             }
         };
         log::info!("V1 registration ready ({which}, {} ms)", started.elapsed().as_millis());
-        *current = Some((job.map, job.generation, r));
+        *current = Some((job.map, job.generation, r, opaque_mask));
     }
-    let (_, _, registrar) = current.as_mut().expect("registrar");
+    let (_, _, registrar, opaque_mask) = current.as_mut().expect("registrar");
     registrar.set_grid_label_scale(job.grid_label_k);
     if let Some(at) = job.at {
         registrar.set_clock(at);
@@ -563,7 +614,16 @@ fn register_job(current: &mut Option<(&'static MapInfo, u32, V1Registrar)>, job:
         Some(prior) => registrar.register_tracked(&job.frame.view(), job.origin, job.cursor, prior),
         None => registrar.register_with_prior(&job.frame.view(), job.origin, job.cursor, job.prior),
     };
-    RegisterResult { map: job.map, signature: job.signature, registration, unzoomed: registrar.unzoomed_score(), ms: started.elapsed().as_secs_f64() * 1000.0 }
+    RegisterResult {
+        map: job.map,
+        signature: job.signature,
+        registration,
+        unzoomed: registrar.unzoomed_score(),
+        ms: started.elapsed().as_secs_f64() * 1000.0,
+        opaque_mask: opaque_mask.clone(),
+        view_epoch: job.view_epoch,
+        tracked: job.tracked,
+    }
 }
 
 /// Canvas against recognition since the last summary.
@@ -1116,8 +1176,13 @@ impl MapPipeline {
             last_check: None,
             last_attempt: None,
             signature: Vec::new(),
+            opaque_mask: None,
             full_transform: None,
             full_at: None,
+            view_epoch: 0,
+            view_dirty: true,
+            last_reg_epoch: 0,
+            last_reg_sent: None,
             offsets: [None; 3],
             track_stats: TrackStats::default(),
             gun: None,
@@ -1508,6 +1573,36 @@ impl MapPipeline {
         }
     }
 
+    /// The left button came up without crossing the drag threshold: drop an unmoved drag at once
+    /// so a subsequent right click on the same marker is not blocked while waiting to settle.
+    pub fn end_still_marker_drag(&mut self) {
+        if self.marker_drag.as_ref().is_some_and(|d| !d.moved) {
+            self.marker_drag = None;
+        }
+    }
+
+    /// A V1 right click while the left button is not held: ends any post-release drag settle wait
+    /// and matches the click against the current V1 transform right away so rapid clicks, quick
+    /// zooms, or closing V1 immediately still carry the deletion forward.
+    pub fn note_v1_right_click(&mut self, pos: (f64, f64), at_ms: u64) {
+        if self.marker_drag.as_ref().is_some_and(|d| d.released.is_some()) {
+            self.end_marker_drag();
+        }
+        if let Some(t) = self.v1_transform().filter(|_| self.on_screen == Some(MapView::Full)) {
+            self.book.note_right_click(at_ms, pos, &t);
+        }
+    }
+
+    /// A V1 left click released: if it landed on "Clear all", ends any post-release drag settle
+    /// wait and records the clear click at once so closing V1 right away still confirms on V3.
+    pub fn note_v1_left_click(&mut self, down: (f64, f64), up: (f64, f64), origin: (i32, i32), at_ms: u64) {
+        if self.book.note_left_click(at_ms, down, up, origin)
+            && self.marker_drag.as_ref().is_some_and(|d| d.released.is_some())
+        {
+            self.end_marker_drag();
+        }
+    }
+
     /// Ends a drag now (settled, or the game lost focus).
     pub fn end_marker_drag(&mut self) {
         let Some(mut drag) = self.marker_drag.take() else { return };
@@ -1594,14 +1689,25 @@ impl MapPipeline {
         self.last_full_input = Some(now_ms);
     }
 
+    /// Marks the V1 view changed by input or a window reset so the next registration confirms it
+    /// and any in-flight registration from before is ignored.
+    fn bump_view_epoch(&mut self) {
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+        self.view_dirty = true;
+    }
+
     /// Wheel notches with the cursor at `cursor` (frame px) over V1: the game zooms 0.2 per notch
     /// between 1 and 5 at once (no animation) and keeps the map point under the cursor in place.
     pub fn wheel(&mut self, notches: f32, cursor: (f64, f64), at: Instant) {
         if self.on_screen == Some(MapView::Full) {
+            let before = self.canvas.transform();
             self.canvas.wheel(notches, cursor, at);
             let now = self.now();
             self.last_motion = Some(now);
             self.last_wheel = Some(now);
+            if before.is_none() || self.canvas.transform() != before {
+                self.bump_view_epoch();
+            }
         }
     }
 
@@ -1609,16 +1715,22 @@ impl MapPipeline {
     pub fn begin_pan(&mut self, cursor: (f64, f64), at: Instant) {
         if self.on_screen == Some(MapView::Full) {
             self.canvas.press(cursor, false, at);
-            self.last_motion = Some(self.now());
+            if self.canvas.panning() {
+                self.last_motion = Some(self.now());
+            }
         }
     }
 
     /// The cursor during a pan (frame px).
     pub fn pan_to(&mut self, cursor: (f64, f64)) {
+        let before = self.canvas.transform();
         let now = self.now();
         self.canvas.moved(cursor, now);
         if self.canvas.panning() {
-            self.last_motion = Some(self.now());
+            self.last_motion = Some(now);
+            if self.canvas.transform() != before {
+                self.bump_view_epoch();
+            }
         }
     }
 
@@ -1724,6 +1836,9 @@ impl MapPipeline {
                 let now = self.now();
                 self.canvas.correct(MapTransform { zoom: 1.0, origin: (0.0, 0.0), ..t }, now);
                 self.pending_zoom = None;
+                self.bump_view_epoch();
+            } else if reopened && self.full_transform.is_none_or(|t| t.zoom > 1.0 + 1e-6 || t.origin != (0.0, 0.0)) {
+                self.bump_view_epoch();
             }
         } else {
             if self.on_screen == Some(MapView::Full) {
@@ -1758,6 +1873,7 @@ impl MapPipeline {
         self.canvas.correct(MapTransform { zoom: 1.0, origin: (0.0, 0.0), ..t }, now);
         self.pending_zoom = None;
         self.reset_from = Some((now, t));
+        self.bump_view_epoch();
     }
 
     /// Development: the canvas put where V1 is known to be, as the wheel and drags keep it live (a
@@ -1782,7 +1898,7 @@ impl MapPipeline {
             MapView::Full if self.v1_moving() => MOVING_CHECK_INTERVAL_MS,
             MapView::Full if self.watching(now_ms) || self.last_full_input.is_some_and(|t| now_ms.saturating_sub(t) < FULL_INPUT_RECENT_MS) => FULL_INTERVAL_MS,
             MapView::Full => FULL_IDLE_INTERVAL_MS,
-            MapView::Scope | MapView::Mini if self.watching(now_ms) => WATCH_INTERVAL_MS,
+            MapView::Scope | MapView::Mini if self.watching(now_ms) || (view == MapView::Mini && self.book.has_pending_removal(now_ms)) => WATCH_INTERVAL_MS,
             MapView::Scope => SCOPE_INTERVAL_MS,
             MapView::Mini => MINI_INTERVAL_MS,
         };
@@ -1950,6 +2066,7 @@ impl MapPipeline {
             log::info!("Marker {} not picked up by the game (its marker hint stayed opaque): the drag is dropped", drag.label);
         }
         let spot = |m: (f64, f64)| minimap_spot_clear(frame, &transform, m);
+        let no_green = |m: (f64, f64)| minimap_spot_no_green(frame, &transform, m);
         let events = self.book.observe(&MapFrame {
             t_ms: now_ms,
             transform,
@@ -1961,6 +2078,7 @@ impl MapPipeline {
             cursor,
             client_origin: origin,
             spot_clear: (view == MapView::Mini).then_some(&spot as &dyn Fn((f64, f64)) -> bool),
+            spot_no_green: (view == MapView::Mini).then_some(&no_green as &dyn Fn((f64, f64)) -> bool),
             placed: if view == MapView::Full { input.placed } else { None },
             right_clicked: if view == MapView::Full { input.right_clicked } else { None },
             left_clicked: if view == MapView::Full { input.left_clicked } else { None },
@@ -2119,17 +2237,32 @@ impl MapPipeline {
         if self.current.as_ref().is_none_or(|c| c.info.id != result.map.id) {
             return;
         }
+        if result.opaque_mask.is_some() {
+            self.opaque_mask = result.opaque_mask;
+        }
+        // A tracked registration captured before a later wheel, pan, or view reset belongs to an
+        // outdated view and is dropped.
+        if result.tracked && result.view_epoch != self.view_epoch {
+            return;
+        }
         if let Some(r) = result.registration {
             if self.full_transform.is_none_or(|t| (t.zoom - r.transform.zoom).abs() > 1e-6) {
                 log::info!("V1 zoom {:.1}x ({:?})", r.transform.zoom, r.method);
             }
             self.last_method = Some(r.method);
             self.last_score = r.score;
+            self.last_unzoomed = result.unzoomed;
+            self.signature = result.signature;
+            self.full_transform = Some(r.transform);
+            self.last_reg_epoch = result.view_epoch;
+            self.fresh_registration = true;
+        } else if self.view_dirty || !result.tracked {
+            self.last_unzoomed = result.unzoomed;
+            self.signature = result.signature;
+            self.full_transform = None;
+            self.last_reg_epoch = result.view_epoch;
+            self.fresh_registration = true;
         }
-        self.last_unzoomed = result.unzoomed;
-        self.signature = result.signature;
-        self.full_transform = result.registration.map(|r| r.transform);
-        self.fresh_registration = true;
     }
 
     /// A new landing: where, and how far and in which direction from the gun's last sighting.
@@ -2260,8 +2393,11 @@ impl MapPipeline {
         self.marker_drag = None;
         self.marker_sample = None;
         self.signature.clear();
+        self.opaque_mask = None;
         self.full_transform = None;
         self.full_at = None;
+        self.last_reg_sent = None;
+        self.bump_view_epoch();
         self.offsets = [None; 3];
         self.canvas.forget();
         self.last_motion = None;
@@ -2397,34 +2533,95 @@ impl MapPipeline {
 
     /// The V1 registration of `frame`, and whether it was made afresh (not the last one again for an
     /// unchanged picture). A held zoom (`pending_zoom`) asks for a fresh one every time.
+    ///
+    /// Moving 3D scenes behind transparent or translucent map areas change the container's pixels
+    /// on every frame while the map view itself stays put. When input tracking shows no wheel, pan,
+    /// or view reset since the last registration, the known view is reused without waiting so
+    /// marker reads never starve, while periodic background checks still verify it. Without input
+    /// tracking a changed picture waits for a registration: the view may have moved.
     fn register_full(&mut self, frame: &FrameView, origin: (i32, i32), cursor: Option<(f64, f64)>, tracked: bool) -> Option<(MapTransform, bool)> {
         if self.no_reference {
             return Some(self.input_registration(origin));
         }
         self.collect_registration();
         let base = MapTransform::fixed(MapView::Full, origin);
-        let signature = signature(frame, &base);
-        let same = signature.len() == self.signature.len()
-            && signature.iter().zip(&self.signature).map(|(a, b)| (a - b).abs()).sum::<f32>() / signature.len() as f32 <= SIGNATURE_CHANGE;
+        let sig_view = self.canvas.transform().or(self.full_transform).unwrap_or(base);
+        let sig = signature(frame, &base, &sig_view, self.opaque_mask.as_deref().map(Vec::as_slice));
+        let same = signatures_close(&sig, &self.signature);
+        let same_container = self.full_transform.is_some_and(|t| (t.left - base.left).abs() < 1e-6 && (t.top - base.top).abs() < 1e-6 && (t.size - base.size).abs() < 1e-6);
+        if !same_container {
+            self.view_dirty = true;
+        }
         if let Some(t) = self.full_transform
-            && same
+            && same_container
         {
-            if std::mem::take(&mut self.fresh_registration) {
-                return Some((t, true));
+            if self.fresh_registration {
+                if tracked && self.last_reg_epoch != self.view_epoch {
+                    self.fresh_registration = false;
+                } else if same || tracked {
+                    self.fresh_registration = false;
+                    if !tracked || self.last_reg_epoch == self.view_epoch {
+                        self.view_dirty = false;
+                    }
+                    return Some((t, true));
+                }
             }
             if self.pending_zoom.is_none() {
-                return Some((t, false));
+                if same {
+                    return Some((t, false));
+                }
+                let keep_going = tracked && !self.view_dirty;
+                if keep_going {
+                    let now = self.now();
+                    if !self.register.busy()
+                        && self.last_reg_sent.is_none_or(|at| now.saturating_duration_since(at) >= VERIFY_INTERVAL)
+                        && let Some(map) = self.current.as_ref().map(|c| c.info)
+                    {
+                        let prior = self.canvas.transform();
+                        if self.register.send(RegisterJob {
+                            frame: OwnedFrame::copy(frame),
+                            origin,
+                            cursor,
+                            map,
+                            signature: sig,
+                            generation: self.reference_generation,
+                            prior,
+                            tracked,
+                            at: self.replay_base.map(|_| now),
+                            grid_label_k: self.grid_label_k,
+                            view_epoch: self.view_epoch,
+                        }) {
+                            self.last_reg_sent = Some(now);
+                        }
+                    }
+                    return Some((t, false));
+                }
             }
         }
         // A changed picture, or a held zoom asking for a fresh registration: on the worker. This
         // read waits for it (markers and arrow come with the next read on the same picture).
         let map = self.current.as_ref()?.info;
         let prior = self.canvas.transform();
-        if self.register.send(RegisterJob { frame: OwnedFrame::copy(frame), origin, cursor, map, signature, generation: self.reference_generation, prior, tracked, at: self.replay_base.map(|_| self.now()), grid_label_k: self.grid_label_k }) {
+        let now = self.now();
+        if self.register.send(RegisterJob {
+            frame: OwnedFrame::copy(frame),
+            origin,
+            cursor,
+            map,
+            signature: sig,
+            generation: self.reference_generation,
+            prior,
+            tracked,
+            at: self.replay_base.map(|_| now),
+            grid_label_k: self.grid_label_k,
+            view_epoch: self.view_epoch,
+        }) {
+            self.last_reg_sent = Some(now);
             self.fresh_registration = false;
             // Inline (replay): back at once.
             self.collect_registration();
             if std::mem::take(&mut self.fresh_registration) {
+                self.view_dirty = false;
                 return self.full_transform.map(|t| (t, true));
             }
         }
@@ -2525,19 +2722,52 @@ fn fit_transform(pairs: &[((f64, f64), (f64, f64))], seed: &MapTransform, zoomin
     Some((MapTransform { zoom, origin: ((seed.left - cx) / scale, (seed.top - cy) / scale), ..*seed }, scale_known))
 }
 
-/// Coarse luma samples of the container, to tell whether the V1 view moved.
-fn signature(frame: &FrameView, t: &MapTransform) -> Vec<f32> {
+/// Coarse luma samples of the container, to tell whether the V1 view moved. Points that fall on
+/// transparent margins of `opaque_mask` under `view` are recorded as NaN so a moving 3D background
+/// behind non-square maps does not look like a view change.
+fn signature(frame: &FrameView, t: &MapTransform, view: &MapTransform, opaque_mask: Option<&[bool]>) -> Vec<f32> {
     let (x0, y0, n) = (t.left as i32, t.top as i32, t.size as usize);
     let mut out = Vec::new();
     for y in (SIGNATURE_STEP / 2..n).step_by(SIGNATURE_STEP) {
         for x in (SIGNATURE_STEP / 2..n).step_by(SIGNATURE_STEP) {
             let (fx, fy) = (x0 + x as i32, y0 + y as i32);
-            if frame.covers(fx, fy, 1, 1) {
-                out.push(frame.luma(fx, fy));
+            if !frame.covers(fx, fy, 1, 1) {
+                continue;
             }
+            if let Some(mask) = opaque_mask {
+                let (u, v) = view.to_map(f64::from(fx) + 0.5, f64::from(fy) + 0.5);
+                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    let i = ((u * OPAQUE_MASK_GRID as f64) as usize).min(OPAQUE_MASK_GRID - 1);
+                    let j = ((v * OPAQUE_MASK_GRID as f64) as usize).min(OPAQUE_MASK_GRID - 1);
+                    if !mask[j * OPAQUE_MASK_GRID + i] {
+                        out.push(f32::NAN);
+                        continue;
+                    }
+                }
+            }
+            out.push(frame.luma(fx, fy));
         }
     }
     out
+}
+
+/// Whether two V1 signatures show the same picture over their shared opaque samples.
+fn signatures_close(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let (mut both, mut either, mut diff) = (0usize, 0usize, 0.0f32);
+    for (&va, &vb) in a.iter().zip(b) {
+        let (fa, fb) = (va.is_finite(), vb.is_finite());
+        if fa || fb {
+            either += 1;
+        }
+        if fa && fb {
+            both += 1;
+            diff += (va - vb).abs();
+        }
+    }
+    either > 0 && both >= 32 && both * 10 >= either * 9 && diff / both as f32 <= SIGNATURE_CHANGE
 }
 
 #[cfg(test)]
@@ -2757,6 +2987,105 @@ mod tests {
         // Switching back to reference restores the built-in templates.
         pipeline.set_placement(&ref_p);
         assert!(pipeline.marker_templates.is_none());
+    }
+
+    /// Transparent top/bottom margins of a non-square map are masked out of the V1 signature so a
+    /// moving 3D scene behind them does not look like a map view change, while changes inside the
+    /// opaque map area still register as changed.
+    #[test]
+    fn opaque_mask_skips_transparent_margins_in_signature() {
+        let (w, h) = (2560u32, 1368u32);
+        let base = MapTransform::fixed(MapView::Full, (0, 34));
+        // 64x64 RGBA reference with top/bottom 25% transparent (like Normandy Bocage).
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 16..48 {
+            for x in 0..64 {
+                rgba[(y * 64 + x) * 4 + 3] = 255;
+            }
+        }
+        let mask = build_opaque_mask(64, 64, &rgba).expect("mask");
+        let make_frame = |margin_luma: u8, map_luma: u8| {
+            let mut data = vec![margin_luma; (w * h * 3) as usize];
+            let y0 = (base.top + base.size * 0.25) as u32;
+            let y1 = (base.top + base.size * 0.75) as u32;
+            for y in y0..y1 {
+                for x in (base.left as u32)..((base.left + base.size) as u32) {
+                    let i = ((y * w + x) * 3) as usize;
+                    data[i..i + 3].copy_from_slice(&[map_luma, map_luma, map_luma]);
+                }
+            }
+            data
+        };
+        let f1 = make_frame(20, 100);
+        let f2 = make_frame(230, 100);
+        let f3 = make_frame(20, 140);
+        let s1 = signature(&FrameView::rgb(&f1, w, h), &base, &base, Some(mask.as_slice()));
+        let s2 = signature(&FrameView::rgb(&f2, w, h), &base, &base, Some(mask.as_slice()));
+        let s3 = signature(&FrameView::rgb(&f3, w, h), &base, &base, Some(mask.as_slice()));
+        assert!(signatures_close(&s1, &s2), "transparent 3D margin changes must be ignored");
+        assert!(!signatures_close(&s1, &s3), "opaque map interior changes must be detected");
+    }
+
+    /// With tracked input and no wheel/pan since the last registration, a continuously changing V1
+    /// picture (moving 3D scene behind a translucent map) reuses the known transform instead of
+    /// returning `None` and starving marker reads; a right click immediately ends a post-release
+    /// marker drag settle wait and accelerates minimap polling until confirmed.
+    #[test]
+    fn tracked_v1_does_not_starve_and_right_click_ends_post_release_drag() {
+        let mut pipeline = MapPipeline::new(true);
+        let map = mtc_maps::all().first().expect("a map");
+        pipeline.set_current(map);
+        let base = MapTransform::fixed(MapView::Full, (0, 34));
+        pipeline.canvas.correct(base, Instant::now());
+        pipeline.full_transform = Some(base);
+        pipeline.view_dirty = false;
+        pipeline.on_screen = Some(MapView::Full);
+        pipeline.signature = vec![10.0; 36 * 36];
+
+        // Even with a completely different luma picture on every frame, tracked steady V1 keeps
+        // returning the transform instead of starving.
+        let (w, h) = (2560u32, 1368u32);
+        for v in [40u8, 120, 210] {
+            let data = vec![v; (w * h * 3) as usize];
+            let got = pipeline.register_full(&FrameView::rgb(&data, w, h), (0, 34), None, true);
+            assert_eq!(got, Some((base, false)));
+        }
+
+        // Seed A1, begin & release a marker drag, then immediately right click A1: the post-release
+        // drag wait ends at once and V3 switches to fast polling (`WATCH_INTERVAL_MS`).
+        let p1 = base.to_frame(0.5, 0.5);
+        let m1 = MarkerSighting { frame: p1, map: (0.5, 0.5), label: Some("A1".into()), complete: true, from_label: false };
+        for k in 0..2 {
+            pipeline.book.observe(&MapFrame { t_ms: 1000 + 100 * k, transform: base, markers: std::slice::from_ref(&m1), remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: (0, 34), spot_clear: None, spot_no_green: None, placed: None, right_clicked: None, left_clicked: None });
+        }
+        pipeline.begin_marker_drag("A1", p1, Instant::now());
+        pipeline.release_marker_drag((p1.0 as i32, p1.1 as i32));
+        assert!(pipeline.marker_dragging());
+        pipeline.note_v1_right_click(p1, 1250);
+        assert!(!pipeline.marker_dragging(), "post-release drag wait must end on right click");
+        assert!(pipeline.book.has_pending_removal(1300));
+
+        // Closed to V3: minimap polls every WATCH_INTERVAL_MS (100 ms) instead of 500 ms.
+        let mini_cues = ViewCues { m_key_score: 0.9, ..ViewCues::NONE };
+        assert!(pipeline.wanted(&mini_cues, (0, 34), 1300).is_some());
+        assert!(pipeline.wanted(&mini_cues, (0, 34), 1350).is_none());
+        assert!(pipeline.wanted(&mini_cues, (0, 34), 1400).is_some());
+
+        // A stationary click-drag (unmoved) drops immediately on `end_still_marker_drag`.
+        pipeline.on_screen = Some(MapView::Full);
+        pipeline.begin_marker_drag("A1", p1, Instant::now());
+        assert!(pipeline.marker_dragging());
+        pipeline.end_still_marker_drag();
+        assert!(!pipeline.marker_dragging());
+
+        // Clicking "Clear all" below V1 does not start a pan or mark the V1 view moving/dirty.
+        pipeline.last_motion = None;
+        pipeline.view_dirty = false;
+        let below_v1 = (base.left + 80.0, base.top + base.size + 25.0);
+        pipeline.begin_pan(below_v1, Instant::now());
+        pipeline.end_pan();
+        assert!(!pipeline.v1_moving());
+        assert!(!pipeline.view_dirty);
     }
 }
 

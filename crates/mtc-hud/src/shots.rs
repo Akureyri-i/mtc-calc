@@ -60,13 +60,20 @@ const BARREL_PRESS_KEPT_MS: u64 = 120_000;
 const BARREL_PRESS_MATCH_MS: u64 = 1_500;
 /// How the readout moved before a shot is taken over this long (ms).
 const STEADY_MS: u64 = 2_000;
-/// An X no prediction explains is a shot's off-prediction landing when it lands within this long
-/// after the shot (ms, a long flight) and this near its line of fire (m; at least, and as a share
-/// of the distance), at least `FAR_MIN_M` out.
-const FAR_WITHIN_MS: f64 = 60_000.0;
+/// An X no prediction explains is a shot's off-prediction landing when it lies this near its line
+/// of fire (m; at least, and as a share of the distance), at least `FAR_MIN_M` out, and came down
+/// about when the shell would reach it (`far_in_time`): the predicted flight time scaled by how
+/// far along the predicted distance it lies, within this early and, short of the predicted point,
+/// this late (ms; late also a share of the flight, the X showing a moment after the landing).
+/// Beyond it, within `FAR_WITHIN_MS` after the shot: a shell that flew farther (a higher charge
+/// than the one read) comes down later than its prediction by more than the model's error.
 const FAR_ACROSS_M: f64 = 60.0;
 const FAR_ACROSS_SHARE: f64 = 0.04;
 const FAR_MIN_M: f64 = 30.0;
+const FAR_EARLY_MS: f64 = 3_000.0;
+const FAR_LATE_MS: f64 = 3_000.0;
+const FAR_LATE_SHARE: f64 = 0.15;
+const FAR_WITHIN_MS: f64 = 60_000.0;
 /// A cluster shell's bomblets are looked for from its landing window's start until this long (ms)
 /// after its end: the far ones' Xs came up to 3.6 s after the predicted landing.
 const SWARM_TAIL_MS: f64 = 3_000.0;
@@ -1026,9 +1033,10 @@ fn swarm_centre(shot: &Shot, size_m: f64) -> Option<((f64, f64), Miss)> {
     Some((map, Miss { along_m: s.along_m, across_m: s.across_m, distance_m, azimuth: bearing, late_s: s.first_s }))
 }
 
-/// The shot an X no prediction explains most likely is: fired before it landed (within
-/// `FAR_WITHIN_MS`), with no X of its own yet, the X near its line of fire and at least
-/// `FAR_MIN_M` out; of several, the one whose line passes nearest. With the X's miss from it.
+/// The shot an X no prediction explains most likely is: fired before it landed, with no X of its
+/// own yet, the X near its line of fire, at least `FAR_MIN_M` out and down about when the shell
+/// would be there (`far_in_time`); of several, the one whose line passes nearest. With the X's
+/// miss from it.
 fn far_shot(shots: &[Shot], impact: &Impact, size_m: f64) -> Option<(usize, Miss)> {
     let landed = impact.landed_ms as f64;
     shots
@@ -1037,13 +1045,27 @@ fn far_shot(shots: &[Shot], impact: &Impact, size_m: f64) -> Option<(usize, Miss
         .filter(|(_, s)| !s.done && s.impact.is_none() && s.far.is_none())
         .filter_map(|(k, s)| {
             let (p, g, (_, azimuth)) = (s.predicted?, s.gun?, s.reading?);
-            if !(0.0..=FAR_WITHIN_MS).contains(&(landed - s.fired_ms())) {
+            if landed < s.lit_ms as f64 {
                 return None;
             }
             let m = miss(g.map, azimuth, &p, impact.map, size_m, landed, s.lands_ms()?);
-            (m.distance_m >= FAR_MIN_M && m.across_m.abs() <= FAR_ACROSS_M.max(FAR_ACROSS_SHARE * m.distance_m)).then_some((k, m))
+            let on_line = m.distance_m >= FAR_MIN_M && m.across_m.abs() <= FAR_ACROSS_M.max(FAR_ACROSS_SHARE * m.distance_m);
+            (on_line && far_in_time(s, &p, &m, landed)).then_some((k, m))
         })
         .min_by(|a, b| a.1.across_m.abs().total_cmp(&b.1.across_m.abs()))
+}
+
+/// Whether an X `m` off a shot's prediction `p`, landed at `landed` (ms), came down about when the
+/// shell would be that far out (`FAR_ACROSS_M`): an X of an earlier round along the same line, or
+/// short of the predicted point a later one, is not this shot's.
+fn far_in_time(s: &Shot, p: &Prediction, m: &Miss, landed: f64) -> bool {
+    let flight_ms = p.time_s * 1000.0;
+    let share = if p.distance_m > 0.0 { ((p.distance_m + m.along_m) / p.distance_m).clamp(0.0, 1.0) } else { 1.0 };
+    // When the shot left is known only between two reads.
+    let unknown = (s.dark_ms - s.lit_ms) as f64 / 2.0;
+    let off = landed - (s.fired_ms() + flight_ms * share);
+    let late = if m.along_m > 0.0 { FAR_WITHIN_MS - flight_ms } else { FAR_LATE_MS + FAR_LATE_SHARE * flight_ms };
+    -FAR_EARLY_MS - unknown <= off && off <= late + unknown
 }
 
 /// "V1 arrow ±0.9 m": where a gun position came from and how sure it is.
@@ -1174,6 +1196,17 @@ mod tests {
         assert!(far_shot(&shots[1..], &x(10_500, (1.08, 0.5)), size).is_none());
         // 300 m off the line (beyond max(60 m, 4 % of 2940 m)): no shot.
         assert!(far_shot(&shots[..1], &x(18_550, (1.08, 0.6)), size).is_none());
+        // 1200 m short, 1500 m out, where the shell is 4.1 s after it left: an X then is its own;
+        // one before the shot, or 3.6 s early (an earlier round along the same line), is not.
+        let short = (0.6, 0.5);
+        let (k, m) = far_shot(&shots[..1], &x(14_400, short), size).expect("short, on time");
+        assert!(k == 0 && (m.along_m + 1200.0).abs() < 1.0, "{m:?}");
+        assert!(far_shot(&shots[..1], &x(2_400, short), size).is_none());
+        assert!(far_shot(&shots[..1], &x(10_600, short), size).is_none());
+        // Beyond the predicted point: long before the predicted landing it is not this shot's;
+        // 8 s after it (a higher charge than the one read flies farther and longer) it is.
+        assert!(far_shot(&shots[..1], &x(13_000, (1.08, 0.5)), size).is_none());
+        assert!(far_shot(&shots[..1], &x(25_500, (1.08, 0.5)), size).is_some_and(|(k, _)| k == 0));
     }
 
     /// Per-shot mean frame duration averages the buckets during the flight window and falls back

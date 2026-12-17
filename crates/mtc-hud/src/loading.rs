@@ -541,7 +541,7 @@ fn ammo_data_path() -> Option<PathBuf> {
         return Some(cached);
     }
     log::info!("Ammunition data: none on this computer, downloading from the wiki data service");
-    match mtc_ammo::fetch::download_shells() {
+    match mtc_ammo::fetch::download_shells(mtc_maps::system_proxy().as_deref()) {
         Ok(_) => return Some(cached),
         Err(e) => log::warn!("Ammunition data could not be downloaded: {e}"),
     }
@@ -593,7 +593,7 @@ fn retry_ammo_data(arrived: std::sync::Arc<std::sync::Mutex<Option<AmmoData>>>) 
         .spawn(move || {
             for attempt in 0.. {
                 std::thread::sleep(crate::retry::delay(attempt));
-                let data = mtc_ammo::fetch::download_shells()
+                let data = mtc_ammo::fetch::download_shells(mtc_maps::system_proxy().as_deref())
                     .ok()
                     .and_then(|_| std::fs::read_to_string(mtc_ammo::fetch::shells_path()).ok())
                     .and_then(|json| AmmoData::from_json(&json).ok());
@@ -624,15 +624,16 @@ fn refresh_wiki_data(shells: bool) {
         return;
     }
     std::thread::Builder::new().name("wiki-refresh".into()).spawn(move || {
+        let proxy = mtc_maps::system_proxy();
         if shells {
-            match mtc_ammo::fetch::download_shells() {
+            match mtc_ammo::fetch::download_shells(proxy.as_deref()) {
                 Ok(true) => log::info!("Ammunition data updated in the background, used from the next start"),
                 Ok(false) => {}
                 Err(e) => log::warn!("Ammunition data could not be updated ({e}), using the cached copy"),
             }
         }
         if weapons {
-            match mtc_ammo::fetch::download_weapons() {
+            match mtc_ammo::fetch::download_weapons(proxy.as_deref()) {
                 Ok(true) => log::info!("Artillery weapons updated in the background, used from the next start"),
                 Ok(false) => {}
                 Err(e) => log::warn!("Artillery weapons could not be updated ({e}), keeping the current table"),

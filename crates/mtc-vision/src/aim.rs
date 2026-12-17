@@ -178,6 +178,13 @@ const SHADOW_AZ: f32 = 0.30;
 const SHADOW_PAIR_MAX: f32 = 0.55;
 /// The best this many label candidates of a search are read with the forward shadow model.
 const SHADOW_CANDIDATES: usize = 3;
+/// Where the readout is not expected (another seat, the map open) a search looks on both planes
+/// with the forward shadow model and the rescue pass at most this often (ms of the frames' clock,
+/// `set_clock`): they cost several times a plain search, which runs every 100–200 ms while the
+/// readout is absent, and a readout that comes back is still found within about a second and a
+/// half (an unread result can be reused for half a second), then read at its place. Without a
+/// clock every search does.
+const UNEXPECTED_DEEP_MS: u64 = 1_000;
 /// Soft-clipping scale for high-pass label strips on the fallback rescue pass so strong
 /// background brightness cliffs do not drown out faint grey labels.
 const LABEL_SOFT_CLIP: f32 = 16.0;
@@ -648,8 +655,12 @@ pub struct AimReader {
     shadow_first: usize,
     /// How each value line read last (elevation, azimuth), tried first.
     line_paths: std::cell::Cell<[Option<LinePath>; 2]>,
-    /// Searches of the whole area so far.
-    searches: usize,
+    /// Searches of the whole area so far that tried the forward shadow model and the rescue pass
+    /// (`UNEXPECTED_DEEP_MS`): the shadow offsets rotate over these.
+    deep_searches: usize,
+    /// The frame about to be read and the last deep search, on the caller's clock (ms).
+    now_ms: Option<u64>,
+    deep_at_ms: Option<u64>,
     /// The plane the labels were last found on (whiteness rather than the lowest channel), tried
     /// first; searches since a reading, the other plane taken on every other one.
     labels_on_whiteness: bool,
@@ -1774,7 +1785,9 @@ impl AimReader {
             shadow_offsets: Vec::new(),
             shadow_first: 0,
             line_paths: std::cell::Cell::new([None; 2]),
-            searches: 0,
+            deep_searches: 0,
+            now_ms: None,
+            deep_at_ms: None,
             labels_on_whiteness: false,
             searches_unread: 0,
             digits_on_whiteness: false,
@@ -2136,6 +2149,12 @@ impl AimReader {
         self.expected = on;
     }
 
+    /// The time of the frame about to be read (ms, any clock that only goes forward), which paces
+    /// the deep searches where the readout is not expected (`UNEXPECTED_DEEP_MS`).
+    pub fn set_clock(&mut self, now_ms: u64) {
+        self.now_ms = Some(now_ms);
+    }
+
     pub fn read(&mut self, view: &FrameView, client_origin: (i32, i32)) -> AimResult {
         let (ox, oy) = client_origin;
         let (ax, ay, aw, ah) = (ox + AREA.0, oy + AREA.1, AREA.2, AREA.3);
@@ -2144,18 +2163,22 @@ impl AimReader {
         if let Some(r) = self.read_near(view, client_origin) {
             return r;
         }
-        let turn = self.searches;
-        self.searches = self.searches.wrapping_add(1);
         let base = Area::from_view(view, ax, ay, aw as usize, ah as usize);
         // The labels are looked for on the plane they were last found on, and on the other one
         // every other search until they read: on bright sand the grey labels wash out of the lowest
         // channel and stand out of the sand's whiteness, while on snow they are found by their drop
-        // shadow in the lowest channel. Where the readout is expected a search that finds nothing on
-        // one plane tries the other in the same frame; elsewhere one plane a search keeps looking
-        // for an absent readout cheap.
+        // shadow in the lowest channel. A deep search (`UNEXPECTED_DEEP_MS`) that finds nothing on
+        // one plane tries the other in the same frame; the searches between keep to one plane, which
+        // keeps looking for an absent readout cheap.
         let first = self.labels_on_whiteness != (self.searches_unread % 2 == 1);
         self.searches_unread += 1;
-        let planes = if self.expected { vec![first, !first] } else { vec![first] };
+        let deep = self.expected || self.now_ms.zip(self.deep_at_ms).is_none_or(|(now, at)| now.saturating_sub(at) >= UNEXPECTED_DEEP_MS);
+        let planes = if deep { vec![first, !first] } else { vec![first] };
+        let deep_turn = self.deep_searches;
+        if deep {
+            self.deep_searches = self.deep_searches.wrapping_add(1);
+            self.deep_at_ms = self.now_ms;
+        }
         let mut sure = None;
         for white in planes {
             let area = if white { base.whiteness_labels() } else { base.clone() };
@@ -2177,9 +2200,16 @@ impl AimReader {
                 if tried_here {
                     continue;
                 }
-                let will_shadow = c.score >= SHADOW_LABEL && az >= SHADOW_AZ && c.score.max(az) >= SHADOW_PAIR_MAX && shadow_tries < SHADOW_CANDIDATES;
+                // A label sure enough for the forward model: its plain decode leaves bright ground to
+                // it, which only a deep search tries. The first such labels are counted whether or
+                // not this search tries it, so the ones after them get the whole plain decode.
+                let shadow_fit = c.score >= SHADOW_LABEL && az >= SHADOW_AZ && c.score.max(az) >= SHADOW_PAIR_MAX && shadow_tries < SHADOW_CANDIDATES;
+                let will_shadow = deep && shadow_fit;
+                if shadow_fit && !deep {
+                    shadow_tries += 1;
+                }
                 for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
-                    if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c, will_shadow) {
+                    if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c, shadow_fit) {
                         self.last = Some(c);
                         self.last_corrected = false;
                         (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
@@ -2193,7 +2223,7 @@ impl AimReader {
                     if debug_on() {
                         eprintln!("  forward-model digits under the label at {}", c.x);
                     }
-                    let shadows = self.shadows_for_search(turn);
+                    let shadows = self.shadows_for_search(deep_turn);
                     if let Some(r) = self.decode_at(&base.digits_on(false), &shadows, oy, c, true) {
                         if let Some(i) = shadows.hit.get() {
                             self.shadow_first = i;
@@ -2209,8 +2239,8 @@ impl AimReader {
         // Fallback label rescue pass: runs only when the fast pass found no reading, searching
         // soft-clamped high-pass strips with shadow-aware dipole/bright templates and Azimuth-first
         // projection so mid-light grey ground, pure white snow, and bright/dark cliffs are covered.
-        if self.expected || turn % 2 == 0 {
-            let shadows = self.shadows_for_search(turn);
+        if deep {
+            let shadows = self.shadows_for_search(deep_turn);
             for (c, elev_sc, az_sc) in self.rescue_candidates(&base, ox, oy) {
                 if debug_on() {
                     eprintln!("  rescue candidate x {} y {} elev {:.2} az {:.2}", c.x, c.y, elev_sc, az_sc);

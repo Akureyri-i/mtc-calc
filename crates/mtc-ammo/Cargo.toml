@@ -10,3 +10,6 @@ mtc-ballistics = { path = "../mtc-ballistics" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "2.12"
+
+[dev-dependencies]
+mtc-maps = { path = "../mtc-maps" }

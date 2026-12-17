@@ -68,7 +68,7 @@ fn main() {
         // An empty map before, so that what shows counts as just placed.
         for k in 0..7u64 {
             let markers: &[_] = if k == 0 { &[] } else { &found };
-            book.observe(&MapFrame { t_ms: 1000 + 100 * k, transform: t, markers, remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: ORIGIN, spot_clear: None, placed: None, right_clicked: None, left_clicked: None });
+            book.observe(&MapFrame { t_ms: 1000 + 100 * k, transform: t, markers, remove_hint: false, dragging: false, right_click: None, cursor: None, client_origin: ORIGIN, spot_clear: None, spot_no_green: None, placed: None, right_clicked: None, left_clicked: None });
         }
         for target in book.targets() {
             let (x, y) = on_frame(t.to_frame(target.map.0, target.map.1));
