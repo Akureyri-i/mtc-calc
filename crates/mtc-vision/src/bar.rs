@@ -29,7 +29,43 @@ const CELL_WIDTH: i32 = 106;
 const LABEL_TO_CELLS: f64 = 48.0 * UNIT - 3.6;
 /// A label this near where a centred bar of so many cells puts it belongs to one.
 const CENTRED_PX: f64 = 4.0;
-const MAX_CELLS: usize = 9;
+/// The narrowest the game makes the bar, in units of its gunner HUD.
+const MIN_BAR_UNITS: f64 = 100.0;
+
+/// Where the cells of the bar beside a readout anchored at `anchor_x` (frame x) start (client x of
+/// the reference), how many there may be, and whether the bar is centred on its cells (then that
+/// many exactly); a bar the weapon tabs make wider holds at most as many as fit it. `None` when
+/// none fits.
+pub fn cells_beside(client_origin: (i32, i32), anchor_x: i32) -> Option<(f64, usize, bool)> {
+    let left = f64::from(anchor_x - client_origin.0) + LABEL_TO_CELLS;
+    let width = |cells: usize| (69 * cells) as f64 * UNIT - 4.0 * UNIT;
+    match (2..=MAX_CELLS).find(|&n| (BAR_CENTRE_X - width(n) / 2.0 - left).abs() <= CENTRED_PX) {
+        Some(n) => Some((BAR_CENTRE_X - (CELL_PITCH * (n as i32 - 1) + CELL_WIDTH) as f64 / 2.0, n, true)),
+        None => (1..=MAX_CELLS).rev().find(|&n| width(n) <= 2.0 * (BAR_CENTRE_X - left) + CENTRED_PX).map(|n| (left, n, false)),
+    }
+}
+
+/// The cells beside a readout anchored at `anchor_x` with their headers unread (a folded bar's,
+/// whose utilities' letters stand aside): every cell counted a shell slot.
+pub fn unread_layout(client_origin: (i32, i32), anchor_x: i32) -> Option<BarLayout> {
+    let (left, cells, _) = cells_beside(client_origin, anchor_x)?;
+    Some(BarLayout { cells, shell_slots: cells, first_cell_x: client_origin.0 + left.round() as i32 })
+}
+
+/// The client x of the reference (`AimReading::anchor_x` less the client's x) where the readout's
+/// anchor stands beside a bar of `cells` cells centred on the client as wide as its cells (or the
+/// game's narrowest bar). A bar whose weapon tabs are wider than its cells stands elsewhere.
+pub fn centred_readout_anchor(cells: usize) -> f64 {
+    let width = ((69 * cells) as f64 - 4.0).max(MIN_BAR_UNITS) * UNIT;
+    BAR_CENTRE_X - width / 2.0 - LABEL_TO_CELLS
+}
+
+/// The client x of the reference where the last cell of a centred bar of `cells` cells ends.
+pub fn centred_bar_right(cells: usize) -> i32 {
+    BAR_CENTRE_X as i32 + (CELL_PITCH * (cells as i32 - 1) + CELL_WIDTH) / 2
+}
+
+pub const MAX_CELLS: usize = 9;
 /// Header box (client y and height); its text is centred on the cell and the box.
 const HEADER_TOP: i32 = 1192;
 const HEADER_HEIGHT: i32 = 24;
@@ -163,14 +199,7 @@ impl BarReader {
     }
 
     fn find(&self, view: &FrameView, client_origin: (i32, i32), anchor_x: i32) -> Option<BarLayout> {
-        let left = f64::from(anchor_x - client_origin.0) + LABEL_TO_CELLS;
-        let width = |cells: usize| (69 * cells) as f64 * UNIT - 4.0 * UNIT;
-        let centred = (2..=MAX_CELLS).find(|&n| (BAR_CENTRE_X - width(n) / 2.0 - left).abs() <= CENTRED_PX);
-        let (left, most) = match centred {
-            Some(n) => (BAR_CENTRE_X - (CELL_PITCH * (n as i32 - 1) + CELL_WIDTH) as f64 / 2.0, n),
-            // As many cells as fit the bar the tabs make.
-            None => (left, (1..=MAX_CELLS).rev().find(|&n| width(n) <= 2.0 * (BAR_CENTRE_X - left) + CENTRED_PX)?),
-        };
+        let (left, most, centred) = cells_beside(client_origin, anchor_x)?;
         let at = |cells: usize, shell_slots: usize| BarLayout { cells, shell_slots, first_cell_x: client_origin.0 + left.round() as i32 };
         let all = at(most, 0);
         // The last cell with a key's letter, the utilities before it, then the last slot's number.
@@ -178,8 +207,8 @@ impl BarReader {
         let letter = |i: usize| headers[i].is_some_and(|h| h.is_letter());
         let number = |i: usize| headers[i].is_some_and(|h| h.is_number(i + 1));
         let cells = match centred {
-            Some(n) => n,
-            None => (0..most).rev().find(|&i| letter(i) || number(i))? + 1,
+            true => most,
+            false => (0..most).rev().find(|&i| letter(i) || number(i))? + 1,
         };
         let shell_slots = (1..=cells).rev().find(|&n| !letter(n - 1))?;
         let keys = headers[shell_slots..cells].iter().flatten();
@@ -211,17 +240,19 @@ impl BarReader {
         }
         let mut luma = Vec::with_capacity((pw * ph) as usize);
         let mut yellow = 0.0f32;
+        let colour = crate::ui_color::custom();
         for y in y0..y0 + ph {
             for x in x0..x0 + pw {
                 let p = view.px(x, y);
-                yellow += f32::from(p[0]) - f32::from(p[2]);
+                yellow += crate::ui_color::lean_for(colour.as_ref(), p);
                 luma.push(0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]));
             }
         }
         // Dark on amber when lit; a flash can turn the box as yellow with its text still white.
         let may_be_dark = yellow / luma.len() as f32 >= LIT_YELLOW;
         let n = (w * h) as f32;
-        let mut best = vec![f32::MIN; self.chars.len()];
+        // Each character's best score, and its best either way round.
+        let mut best = vec![(f32::MIN, f32::MIN); self.chars.len()];
         for dy in 0..=2 * SEARCH.1 {
             for dx in 0..=2 * SEARCH.0 {
                 let row = |r: i32| &luma[((dy + r) * pw + dx) as usize..][..w as usize];
@@ -239,10 +270,15 @@ impl BarReader {
                 for (c, b) in self.chars.iter().zip(&mut best) {
                     let dot: f32 = (0..h).map(|r| row(r).iter().zip(&c.values[(r * w) as usize..]).map(|(a, t)| a * t).sum::<f32>()).sum();
                     let score = dot / (var.sqrt() * c.norm);
-                    *b = b.max(if may_be_dark { score.abs() } else { score });
+                    *b = (b.0.max(score), b.1.max(score.abs()));
                 }
             }
         }
+        // No white character, and the header evenly filled with a colour: the loaded slot's in an
+        // action-bar colour not known yet, its text dark.
+        let unlearnt = || best.iter().all(|b| b.0 < NUMBER_MIN) && crate::loading::header_fill(view, client_origin, cell_x).flatten().is_some();
+        let dark = may_be_dark || unlearnt();
+        let best: Vec<f32> = best.into_iter().map(|b| if dark { b.1 } else { b.0 }).collect();
         let (i, &score) = best.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
         let next = self.chars.iter().zip(&best).filter(|(c, _)| c.ch != self.chars[i].ch).map(|(_, &s)| s).fold(f32::MIN, f32::max);
         let bright = luma.iter().copied().fold(0.0, f32::max);
@@ -263,12 +299,16 @@ mod tests {
 
     /// A client with a centred bar whose headers show `keys`, the `lit` one dark on amber.
     fn bar(keys: &str, lit: Option<usize>) -> Vec<u8> {
+        bar_lit(keys, lit, [228.0, 176.0, 72.0])
+    }
+
+    fn bar_lit(keys: &str, lit: Option<usize>, colour: [f32; 3]) -> Vec<u8> {
         let (w, h) = (2560usize, 1334usize);
         let mut data = vec![30u8; w * h * 3];
         let first = BAR_CENTRE_X as i32 - (CELL_PITCH * (keys.len() as i32 - 1) + CELL_WIDTH) / 2;
         for (i, ch) in keys.chars().enumerate() {
             let x0 = first + CELL_PITCH * i as i32;
-            let (ground, ink) = if lit == Some(i) { ([228.0, 176.0, 72.0], [20.0; 3]) } else { ([20.0; 3], [220.0; 3]) };
+            let (ground, ink) = if lit == Some(i) { (colour, colour.map(|c| c * 0.1)) } else { ([20.0; 3], [220.0; 3]) };
             let glyph = GameFont::get().glyph(Weight::Regular, ch, 17, 0).expect("in the font");
             let (gx, gy) = (x0 + (CELL_WIDTH - glyph.width as i32) / 2, HEADER_TOP + (HEADER_HEIGHT - glyph.height as i32) / 2);
             for y in HEADER_TOP..HEADER_TOP + HEADER_HEIGHT {
@@ -299,6 +339,20 @@ mod tests {
         for (keys, slots) in [("1234V", 4), ("123GV", 3), ("123ZV", 3), ("1GV", 1), ("1V", 1), ("12", 2), ("12345GV", 5)] {
             for lit in [None, Some(0), Some(slots - 1)] {
                 assert_eq!(read(&BarReader::new(), keys, lit), Some((slots, keys.len())), "{keys}, lit {lit:?}");
+            }
+        }
+    }
+
+    /// The loaded slot in an action-bar colour not learnt yet is read whichever slot it is: a bar
+    /// that ends with it, with no utilities, is what the colour is learnt from.
+    #[test]
+    fn a_last_slot_lit_in_an_unknown_colour_is_read() {
+        for colour in [[0.0, 86.0, 247.0], [40.0, 200.0, 70.0], [230.0, 40.0, 220.0], [220.0, 40.0, 40.0]] {
+            for (keys, slots) in [("1", 1), ("12", 2), ("123", 3), ("123GV", 3)] {
+                let data = bar_lit(keys, Some(slots - 1), colour);
+                let view = FrameView::rgb(&data, 2560, 1334);
+                let l = BarReader::new().layout(&view, (0, 0), label(keys.len()));
+                assert_eq!(l.map(|l| (l.shell_slots, l.cells)), Some((slots, keys.len())), "{keys} in {colour:?}");
             }
         }
     }

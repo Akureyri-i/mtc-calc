@@ -109,9 +109,9 @@ The calculator has no window of its own. Its icon is in the notification area at
 
 **Requirements**: 64-bit Windows 10 version 1803 or later, or Windows 11, and the Roblox desktop app. On Windows 10 1803 and 1809 (such as LTSC 2019), and on computers where capturing the window directly fails, the calculator asks you to select the Roblox window in Windows' own capture picker each time Roblox opens. Earlier versions of Windows are not supported.
 
-**Game settings**: the calculator reads the game's default interface. Please check:
+**Game settings**: please check:
 
-- In the game's settings, GUNNER section: Align action bar Center, Action bar color #F0B74A, Hide minimap when aiming OFF, Weapon selection layout Horizontal, Keep action bar expanded while loading ON.
+- In the game's settings, GUNNER section: keep Align action bar at Center. The other GUNNER options (action bar colour, weapon selection layout, keeping the action bar expanded while loading, hiding the minimap when aiming) can be set as you like, but the action bar colour must not be white, grey or black.
 - Turn off Roblox's automatic translation and keep the game in English.
 - Do not use a font pack that replaces the game's fonts. Keep Text Size in Roblox's settings at the default or one step up; at two steps or more the game cuts its own text short and the calculator cannot read it.
 - If Roblox runs as administrator, run the calculator as administrator too.

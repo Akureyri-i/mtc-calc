@@ -16,7 +16,7 @@ use mtc_overlay::{MenuItem, MenuPick, PanelMenu};
 use mtc_vision::FrameView;
 use mtc_vision::layout::Screen;
 use mtc_vision::bar::{BarLayout, BarReader};
-use mtc_vision::loading::{CardCharge, Charge, CountdownBox, CountdownKey, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_key, countdown_progress_in, countdown_shown_in, gunner_bar_bags, gunner_bar_highlight, gunner_bar_key_card, gunner_bar_keyed_bags, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_box_among_on_screen, read_weapon_label_among_on_screen};
+use mtc_vision::loading::{CardCharge, Charge, CountdownBox, CountdownKey, COUNTDOWN_BOX, Menu, MenuSeat, ShellIcons, countdown_key, countdown_progress_in, countdown_shown_in, gunner_bar_bags, gunner_bar_highlight, gunner_bar_key_card, gunner_bar_keyed_bags, gunner_strip_highlight, read_card_texts_among, read_loader_bar, read_menu, read_weapon_box_among_on_screen, read_weapon_column_among_on_screen, read_weapon_label_among_on_screen, weapon_box};
 
 /// Readout label jitter (reference px) tolerated when matching the collapsed bar on V1 to the
 /// open bar last seen on V3 (another vehicle's bar shifts the label by half a cell pitch, 55 px).
@@ -28,6 +28,11 @@ use mtc_vision::count::CountReader;
 use mtc_vision::text::TextReader;
 
 const READ_INTERVAL_MS: u64 = 200;
+/// The game's "Action bar color" (`ui_color`) is measured on the open bar at most this often, and
+/// taken when so many readings in a row agree, each channel within `COLOR_SAME`.
+const COLOR_READ_MS: u64 = 2_000;
+const COLOR_SIGHTINGS: usize = 3;
+const COLOR_SAME: u8 = 16;
 /// The gunner's bar or menu seen within this counts as the gunner still in the seat (five reads:
 /// a game notice or the menu covers the bar for a moment).
 const GUNNER_SEEN_MS: u64 = 1_000;
@@ -313,6 +318,12 @@ pub struct LoadingPipeline {
     pub cost: [(u64, u32); 3],
     /// A loading's charge or shell was not read (`take_failure`).
     failed: bool,
+    /// The "Action bar color" in use when not the default (`ui_color`), the readings of another one
+    /// that agree so far, when it was last read, and whether it changed since `take_action_color`.
+    action_color: Option<[u8; 3]>,
+    color_sightings: Vec<[u8; 3]>,
+    color_read_ms: Option<u64>,
+    color_changed: bool,
     bar: BarReader,
     reader: TextReader,
     /// Another display configuration than the reference is on screen (`set_reader`).
@@ -460,6 +471,22 @@ pub struct LoadingPipeline {
     /// The open bar's layout as last read, with the readout label x it was read at: the bar
     /// collapsed under the full map keeps its columns.
     open_bar: Option<(i32, BarLayout)>,
+    /// The client x the region read back reaches to while the weapon box is looked for in its
+    /// column right of the bar (the game's "Weapon selection layout" at Vertical): set when the box
+    /// above the bar is not there with the bar found, dropped when it is.
+    column_right: Option<i32>,
+    /// The region is read back as far as the column beside any bar (`look_wider`).
+    wider: bool,
+    /// The bar folded to its headers outside the full map, as under it (the game's "Keep action bar
+    /// expanded while loading" off with the menu up, or the bar collapsed with its button): the
+    /// weapon box stands `FULL_MAP_WEAPON_SHIFT` lower and the cells are the strip under it, read
+    /// where the readout puts them; their bodies (icon, bags, count) are not shown.
+    folded: bool,
+    /// What the log last said of the bar: folded, the weapon box in its column.
+    said: (bool, bool),
+    /// The last menu read: cards counted, the weapon's shell slots known, cards kept after the
+    /// check (`checked_menu`).
+    recount: Option<(usize, Option<usize>, Option<usize>)>,
     /// Per slot, the last charge selected on screen. The menu fades out for about half a second
     /// when a loading key is pressed, and a fading charge column reads as none; a card with
     /// charges always shows one, so a slot that has shown one keeps it.
@@ -682,6 +709,9 @@ impl LoadingPipeline {
         refresh_wiki_data(std::env::var_os("MTC_AMMO_DATA").is_none());
         Self {
             bar: BarReader::new(),
+            folded: false,
+            said: (false, false),
+            recount: None,
             counts: CountReader::new(),
             count: None,
             recent_fire_keys: std::collections::VecDeque::new(),
@@ -703,6 +733,10 @@ impl LoadingPipeline {
             last_weapon_read: None,
             cost: [(0, 0); 3],
             failed: false,
+            action_color: None,
+            color_sightings: Vec::new(),
+            color_read_ms: None,
+            color_changed: false,
             cards: Vec::new(),
             layout: None,
             last_full_read: None,
@@ -747,6 +781,8 @@ impl LoadingPipeline {
             shell_source: None,
             reload_low: None,
             open_bar: None,
+            column_right: None,
+            wider: false,
             last_selected: Vec::new(),
             current: None,
             loader: None,
@@ -804,7 +840,7 @@ impl LoadingPipeline {
 
     /// The card menu on screen now (read within two read intervals), with the weapon and each
     /// card's shell family.
-    pub fn menu_cards(&self, now_ms: u64) -> Option<(MenuSeat, String, Vec<MenuCard>)> {
+    pub fn menu_cards(&self, now_ms: u64) -> Option<(i32, String, Vec<MenuCard>)> {
         let (menu, _) = self.menu.as_ref().filter(|(_, at)| self.artillery && now_ms.saturating_sub(*at) <= 2 * READ_INTERVAL_MS)?;
         let (Some(ammo), Some(weapon)) = (&self.ammo, &self.weapon) else { return None };
         let cards = menu
@@ -832,7 +868,7 @@ impl LoadingPipeline {
                 MenuCard { centre_x: card.centre_x, rows_shown, families }
             })
             .collect();
-        Some((menu.seat, weapon.clone(), cards))
+        Some((menu.shift, weapon.clone(), cards))
     }
 
     /// Slot count of the loader seat's menu or bar, while it shows (the panel's place there) and
@@ -1003,12 +1039,85 @@ impl LoadingPipeline {
         k <= now_ms && now_ms <= until && (until != PENDING || now_ms - k <= AWAY_PENDING_MAX_MS)
     }
 
+    /// The "Action bar color" remembered from an earlier run (`Prefs::action_color`); `None`: the
+    /// game's default.
+    pub fn set_action_color(&mut self, rgb: Option<[u8; 3]>) {
+        self.action_color = rgb.filter(|&c| mtc_vision::ui_color::Custom::of(c).is_some());
+        mtc_vision::ui_color::set(self.action_color);
+        if let Some([r, g, b]) = self.action_color {
+            log::info!("Action bar colour remembered from an earlier run: ({r}, {g}, {b})");
+        }
+    }
+
+    /// The "Action bar color" in use; `None`: the game's default.
+    pub fn action_color(&self) -> Option<[u8; 3]> {
+        self.action_color
+    }
+
+    /// The client x the weapon box's column right of the bar is looked for up to; `None` while the
+    /// box stands above the bar.
+    pub fn reads_to(&self) -> Option<i32> {
+        self.column_right
+    }
+
+    /// The "Action bar color" now in use, once since it changed (to remember it).
+    pub fn take_action_color(&mut self) -> Option<Option<[u8; 3]>> {
+        std::mem::take(&mut self.color_changed).then_some(self.action_color)
+    }
+
+    /// The open bar (`layout`, with no menu or full map over it) read for the colour that fills
+    /// the loaded slot's header (`measure_action_color`): another colour than the one in use, read
+    /// `COLOR_SIGHTINGS` times in a row, is taken; amber means the default.
+    fn watch_action_color(&mut self, view: &FrameView, origin: (i32, i32), layout: Option<BarLayout>, now_ms: u64) {
+        let Some(layout) = layout else { return };
+        if self.color_read_ms.is_some_and(|t| now_ms.saturating_sub(t) < COLOR_READ_MS) {
+            return;
+        }
+        self.color_read_ms = Some(now_ms);
+        let Some(rgb) = mtc_vision::loading::measure_action_color(view, origin, &layout) else { return };
+        let same = |a: [u8; 3], b: [u8; 3]| (0..3).all(|k| a[k].abs_diff(b[k]) <= COLOR_SAME);
+        let in_use = match self.action_color {
+            Some(c) => same(c, rgb),
+            None => mtc_vision::ui_color::amber_fill(rgb),
+        };
+        if in_use {
+            self.color_sightings.clear();
+            return;
+        }
+        if self.color_sightings.first().is_some_and(|&first| !same(first, rgb)) {
+            self.color_sightings.clear();
+        }
+        self.color_sightings.push(rgb);
+        if self.color_sightings.len() < COLOR_SIGHTINGS {
+            return;
+        }
+        let median: [u8; 3] = std::array::from_fn(|k| {
+            let mut c: Vec<u8> = self.color_sightings.iter().map(|s| s[k]).collect();
+            c.sort_unstable();
+            c[c.len() / 2]
+        });
+        self.color_sightings.clear();
+        self.action_color = mtc_vision::ui_color::Custom::of(median).map(|_| median);
+        mtc_vision::ui_color::set(self.action_color);
+        self.color_changed = true;
+        match self.action_color {
+            Some(c) => log::info!("Action bar colour on screen: ({}, {}, {}), read with it from now on", c[0], c[1], c[2]),
+            None => log::info!("Action bar colour on screen: the default amber again"),
+        }
+    }
+
     /// Whether the next read is a full one: a read interval since the last, or the menu wanted on
     /// every frame (back on V3, M on V3).
     fn full_due(&self, now_ms: u64) -> bool {
         self.back_on_v3.is_some_and(|t| now_ms.saturating_sub(t) < BACK_ON_V3_MS)
             || self.m_on_v3.is_some_and(|t| now_ms.saturating_sub(t) < BACK_ON_V3_MS)
             || self.last_full_read.is_none_or(|t| now_ms.saturating_sub(t) >= READ_INTERVAL_MS)
+    }
+
+    /// Whether to read back the region as far as the weapon column beside any bar, for
+    /// `mtc_vision::loading::weapon_column_box_beside_any`.
+    pub fn look_wider(&mut self, wider: bool) {
+        self.wider = wider;
     }
 
     /// The frame region to read back now, if any: for a full read, or right after a press that
@@ -1019,14 +1128,39 @@ impl LoadingPipeline {
             return None;
         }
         let (x, y, w, h) = mtc_vision::loading::LOADING_REGION;
+        let w = self.column_right.map_or(w, |right| w.max(right - x));
+        let w = if self.wider { w.max(mtc_vision::loading::COLUMN_REACH - x) } else { w };
         Some((origin.0 + x, origin.1 + y, w, h))
     }
 
-    /// The gunner's bar on this read: its layout, the lit slot on it, and whether a lit slot shows
-    /// (the open bar without the menu, which hides the highlight, or under the full map the
-    /// collapsed bar in the open bar's columns; `None`: not on screen).
-    fn read_slot(&mut self, view: &FrameView, origin: (i32, i32), label_x: Option<i32>, menu_shown: bool, full_map: bool) -> (Option<BarLayout>, Option<usize>, Option<Option<usize>>) {
-        let layout = label_x.and_then(|x| self.bar.layout(view, origin, x));
+    /// The gunner's bar on this read (`open`: the open bar, as read where the readout puts it): its
+    /// layout, the lit slot on it, and whether a lit slot shows (the open bar without the menu,
+    /// which hides the highlight, or under the full map the collapsed bar in the open bar's
+    /// columns; `None`: not on screen).
+    fn read_slot(&mut self, view: &FrameView, origin: (i32, i32), label_x: Option<i32>, open: Option<BarLayout>, menu_shown: bool, full_map: bool) -> (Option<BarLayout>, Option<usize>, Option<Option<usize>>) {
+        let mut layout = open;
+        // No open bar where the readout puts it, and the weapon box as much lower as under the full
+        // map, or in its column right of the bar (which does not move), or one of the cells there
+        // filled with a colour (the loaded slot's header): the bar is folded (`folded`).
+        let lowered = (origin.0, origin.1 + mtc_vision::loading::FULL_MAP_WEAPON_SHIFT);
+        let folded_origin = (origin.0, origin.1 + mtc_vision::loading::FOLDED_SHIFTS[0]);
+        let unread = label_x.filter(|_| layout.is_none() && !full_map).and_then(|x| mtc_vision::bar::unread_layout(origin, x));
+        self.folded = unread.is_some_and(|l| {
+            let column = || self.column_right.is_some() && mtc_vision::loading::weapon_column_box(view, origin, l.cell_x(l.cells - 1) + BarLayout::CELL_WIDTH).is_some();
+            // A cell evenly filled with the action-bar colour itself (amber, or the one measured):
+            // a strip of bright ground or sky with no bar on it can be evenly filled too.
+            let coloured = || mtc_vision::loading::measure_action_color(view, folded_origin, &l).is_some_and(mtc_vision::ui_color::is_action_fill);
+            weapon_box(view, origin).is_none() && (weapon_box(view, lowered).is_some() || column() || coloured())
+        });
+        if self.folded != self.said.0 && (self.folded || layout.is_some()) {
+            self.said.0 = self.folded;
+            log::info!("Ammo bar: {}", if self.folded { "folded to its headers" } else { "open again" });
+        }
+        if self.folded {
+            layout = unread;
+            let strip = layout.as_ref().filter(|_| !menu_shown).and_then(|l| gunner_strip_highlight(view, origin, l));
+            return (layout, strip.flatten(), strip);
+        }
         let gunner_slot = layout.as_ref().and_then(|l| gunner_bar_highlight(view, origin, l));
         if let (Some(x), Some(l)) = (label_x, layout) {
             self.open_bar = Some((x, l));
@@ -1077,6 +1211,8 @@ impl LoadingPipeline {
     /// seat (`gunner_seen`), nothing else is read from it. `full_map`: V1 is open (the bar is
     /// collapsed, its label moved).
     pub fn process(&mut self, view: &FrameView, screen: &Screen, origin: (i32, i32), label_x: Option<i32>, held_x: Option<i32>, full_map: bool, now_ms: u64) {
+        // The recognizers test for the colour on the thread they run on.
+        mtc_vision::ui_color::set(self.action_color);
         let full = self.full_due(now_ms);
         if full {
             self.last_full_read = Some(now_ms);
@@ -1100,21 +1236,31 @@ impl LoadingPipeline {
             self.unconfirmed.push(p.at);
         }
         self.fire_keys.retain(|p| Self::open(p.at, p.until, now_ms) || p.at > now_ms);
-        let menu = read_menu(view, origin);
+        // The open bar on this read: its shell slots are the menu's cards (one each). Over a folded
+        // bar the menu stands lower: looked for there while the bar was folded on the last read,
+        // with no count to check it against.
+        let open = label_x.and_then(|x| self.bar.layout(view, origin, x));
+        let menu = self.checked_menu(view, origin, read_menu(view, origin), open.map(|l| l.shell_slots))
+            .or_else(|| if self.folded { self.checked_menu(view, origin, mtc_vision::loading::read_folded_menu(view, origin), None) } else { None });
         if !full {
             // A probe between full reads: only what tells a shot.
-            let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
-        self.check_weapon_bar(layout);
-            self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map, now_ms);
+            let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, open, menu.is_some(), full_map);
+            self.check_weapon_bar(layout.filter(|_| !self.folded));
+            self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map || self.folded, now_ms);
             let (countdown, progress) = self.read_countdown(view, origin, now_ms);
             self.shot_by_menu(menu.is_some(), false, None, now_ms);
             self.shot_by_slot(menu.is_some(), lit, countdown, progress, false, full_map, now_ms);
             return;
         }
+        let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, open, menu.is_some(), full_map);
         let loader_bar = read_loader_bar(view, origin);
-        let (layout, gunner_slot, lit) = self.read_slot(view, origin, label_x, menu.is_some(), full_map);
-        self.check_weapon_bar(layout);
-        self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map, now_ms);
+        let header_origin = if self.folded { (origin.0, origin.1 + mtc_vision::loading::FOLDED_SHIFTS[0]) } else { origin };
+        self.watch_action_color(view, header_origin, layout.filter(|_| menu.is_none() && !full_map), now_ms);
+        // A folded bar's cells are not told from its headers: not compared with the open bar's.
+        self.check_weapon_bar(layout.filter(|_| !self.folded));
+        self.read_count(view, origin, layout, gunner_slot, menu.is_some() || full_map || self.folded, now_ms);
+        // The cells' bodies (icon, bags, the R key) show on the open bar only.
+        let body = layout.filter(|_| !self.folded);
         // A rocket whose charge is switched with R (one load fires several, its shells come in
         // charges): an R key box covers the capsule's cap and first bag, and pressing R opens a
         // card above the loaded slot with the charge picked, over the weapon's label.
@@ -1122,7 +1268,7 @@ impl LoadingPipeline {
             let shells = a.shells(w);
             !shells.is_empty() && shells.iter().all(|s| s.salvo()) && shells.iter().any(|s| s.charge().is_some())
         });
-        let key_card = layout.as_ref().zip(gunner_slot).filter(|_| keyed).and_then(|(l, slot)| gunner_bar_key_card(view, origin, l, slot));
+        let key_card = body.as_ref().zip(gunner_slot).filter(|_| keyed).and_then(|(l, slot)| gunner_bar_key_card(view, origin, l, slot));
         self.label_other = self.label_watch && !full_map && key_card.is_none() && self.watched_label(view, screen, origin) == WatchedLabel::Other;
         let held_bar = label_x.is_none() && held_x.is_some_and(|x| self.bar.layout(view, origin, x).is_some());
         if layout.is_some() || held_bar || menu.as_ref().is_some_and(|m| m.seat == MenuSeat::Gunner) {
@@ -1135,7 +1281,7 @@ impl LoadingPipeline {
             let shells = a.shells(w);
             !shells.is_empty() && shells.iter().all(|s| s.charge().is_none())
         });
-        let bar_loaded = layout.as_ref().zip(gunner_slot).and_then(|(l, slot)| {
+        let bar_loaded = body.as_ref().zip(gunner_slot).and_then(|(l, slot)| {
             let bags = if keyed { gunner_bar_keyed_bags(view, origin, l, slot).unwrap_or(0) } else { gunner_bar_bags(view, origin, l, slot) };
             let charge = match (key_card, uncharged, bags) {
                 (Some(c), _, _) => SlotCharge::Selected(c),
@@ -1236,7 +1382,8 @@ impl LoadingPipeline {
         // Under the full map too: a player who opens it on boarding would wait for the label until
         // it closes, with the last vehicle's weapon standing meanwhile.
         if due {
-            self.read_weapon(view, screen, origin, full_map, now_ms);
+            let bar_right = layout.map(|l| l.cell_x(l.cells - 1) + BarLayout::CELL_WIDTH);
+            self.read_weapon(view, screen, origin, full_map || self.folded, bar_right, now_ms);
         }
         let started = events.iter().any(|e| matches!(e, LoadingEvent::Started { .. }));
         let spent = events.iter().find_map(|e| match e {
@@ -1809,7 +1956,7 @@ impl LoadingPipeline {
         self.cost[slot].1 += 1;
     }
 
-    fn read_weapon(&mut self, view: &FrameView, screen: &Screen, origin: (i32, i32), full_map: bool, now_ms: u64) {
+    fn read_weapon(&mut self, view: &FrameView, screen: &Screen, origin: (i32, i32), full_map: bool, bar_right: Option<i32>, now_ms: u64) {
         // An attempt counts whether or not a label shows: at most one per `WEAPON_RECHECK_MS`.
         self.last_weapon_read = Some(now_ms);
         let c = crate::stats::cycles();
@@ -1820,6 +1967,24 @@ impl LoadingPipeline {
         } else {
             read_weapon_label_among_on_screen(view, Some(screen), origin, &self.reader, &self.labels)
         };
+        // None above the bar with the bar found: the column right of it, read back from the next
+        // read on when this one does not reach it.
+        let label = match (label, bar_right) {
+            (Some(label), _) => {
+                self.column_right = None;
+                Some(label)
+            }
+            (None, Some(right)) => {
+                self.column_right = Some(right - origin.0 + mtc_vision::loading::COLUMN_GAP + mtc_vision::loading::COLUMN_BOX_WIDEST);
+                read_weapon_column_among_on_screen(view, Some(screen), origin, right, &self.reader, &self.labels)
+            }
+            (None, None) => None,
+        };
+        let in_column = self.column_right.is_some();
+        if label.is_some() && in_column != self.said.1 {
+            self.said.1 = in_column;
+            log::info!("Weapon box: {}", if in_column { "read in the column right of the ammo bar" } else { "read above the ammo bar again" });
+        }
         self.count(1, c);
         let (Some(ammo), Some(label)) = (&self.ammo, label) else { return };
         // A label with glyphs that could not be read (`?`) is partly covered or too soft to trust,
@@ -1878,6 +2043,22 @@ impl LoadingPipeline {
         }
         self.weapon_label = Some(label);
         self.decide_weapon();
+    }
+
+    /// A menu read checked against the weapon's shell slots (`checked_menu`): those of the open bar
+    /// on the same read, one card each, or none. A change of its card count, or the menu dropped,
+    /// is logged when it differs from the last one.
+    fn checked_menu(&mut self, view: &FrameView, origin: (i32, i32), menu: Option<Menu>, slots: Option<usize>) -> Option<Menu> {
+        let read = menu.as_ref().map(|m| m.cards.len())?;
+        let checked = mtc_vision::loading::checked_menu(view, origin, menu, slots);
+        let now = checked.as_ref().map(|m| m.cards.len());
+        if now != Some(read) && self.recount != Some((read, slots, now)) {
+            let known = slots.map_or("unknown".to_owned(), |k| k.to_string());
+            let outcome = now.map_or("not used".to_owned(), |n| format!("read again as {n}"));
+            log::info!("Loading menu: {read} cards counted, the weapon's shell slots {known}: {outcome}");
+        }
+        self.recount = Some((read, slots, now));
+        checked
     }
 
     /// The gunner's bar on this read against the one the weapon in use was seen with: another
@@ -2921,7 +3102,7 @@ mod tests {
                 let cards: Vec<Card> = (0..4)
                     .map(|i| Card { centre_x: card_centre(i, 4), charge: CardCharge::Selected(Charge::High), bags: 3 })
                     .collect();
-                let menu = Menu { seat, cards };
+                let menu = Menu { seat, cards, shift };
                 for &(i, _, icon_name, ..) in &slots {
                     let left = menu.cards[i].centre_x.round() as i32 - (side / 2) as i32;
                     let top = origin.1 + shift + 901;

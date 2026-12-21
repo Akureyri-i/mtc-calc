@@ -39,6 +39,8 @@ pub struct LoadingMenuScene<'a> {
     pub hover_card: Option<usize>,
     /// Optional loader weapon label strip beneath the cards (or ready-rack-empty red text).
     pub loader_weapon: Option<(&'a str, bool)>,
+    /// The "Action bar color" setting (`super::AMBER` by default).
+    pub primary: [f64; 3],
 }
 
 pub struct CountdownScene {
@@ -85,8 +87,8 @@ pub fn draw_loading_menu(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank,
                 let (ry0, ry1) = (rt.round() as i32, rb.round() as i32);
                 let (tx, _) = to_s(x_left + 12.0, rt_ref);
                 if r_idx == sel {
-                    fill_rect(buf, w, h, px0 + 1, ry0, px1 - 1, ry1, [240.0, 183.0, 74.0], 0.96);
-                    draw_text_left_box(buf, w, h, Weight::Regular, lbl, l12, tx.round() as i32, ry0, ry1, [26.0, 18.0, 5.0], 1.0, false);
+                    fill_rect(buf, w, h, px0 + 1, ry0, px1 - 1, ry1, scene.primary, 0.96);
+                    draw_text_left_box(buf, w, h, Weight::Regular, lbl, l12, tx.round() as i32, ry0, ry1, super::text_on(scene.primary), 1.0, false);
                 } else {
                     draw_text_left_box(buf, w, h, Weight::Regular, lbl, l12, tx.round() as i32, ry0, ry1, [242.0, 245.0, 248.0], 0.92, true);
                 }
@@ -217,5 +219,37 @@ pub fn draw_countdown(buf: &mut [u8], layout: UiLayout, scene: &CountdownScene) 
             }
         }
         let _ = s;
+    }
+}
+
+/// The loader's simplified bar (no menu up): a translucent box per slot, 106 px wide at a 110 px
+/// pitch about the cards' centre, client rows 1222–1281, with the shell's icon and count; the
+/// loaded slot's frame in the action-bar colour (`primary`), the others light grey.
+pub fn draw_loader_bar(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank, icons: &[&str], loaded: Option<usize>, primary: [f64; 3]) {
+    let (w, h) = (layout.width, layout.height);
+    let sim = layout.bottom();
+    let s = layout.hud_scale();
+    let to_s = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
+    let stroke_f = (layout.dpi as f64 / 96.0).max(1.0);
+    let n = icons.len() as f64;
+    let l_count = layout.text_line_at(18.0, 1.0) as i32;
+    for (i, icon) in icons.iter().enumerate() {
+        let c = 1279.5 + 110.0 * (i as f64 - (n - 1.0) / 2.0);
+        let (x0, y0) = to_s(c - 53.0, 1222.0);
+        let (x1, y1) = to_s(c + 53.0, 1281.0);
+        let (x0, y0, x1, y1) = (x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32);
+        fill_rect(buf, w, h, x0, y0, x1, y1, [10.0, 13.0, 15.0], 0.12);
+        if loaded == Some(i) {
+            stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, primary, 0.7);
+        } else {
+            stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, [255.0, 255.0, 255.0], 0.3);
+        }
+        if let Some(sprite) = sprites.shells.get(*icon) {
+            let (ix, iy) = to_s(c - 47.0, 1232.0);
+            draw_rgba_sprite(buf, w, h, sprite, ix, iy, 40.0 * s / 1.5, 0.9);
+        }
+        let (tx0, ty0) = to_s(c + 4.0, 1236.0);
+        let (tx1, ty1) = to_s(c + 50.0, 1272.0);
+        draw_text_centred_box(buf, w, h, Weight::Regular, "13", l_count, tx0.round() as i32, ty0.round() as i32, tx1.round() as i32, ty1.round() as i32, [255.0, 255.0, 255.0], 0.85, false);
     }
 }

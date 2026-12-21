@@ -22,12 +22,38 @@ const KINDS: [(&str, usize); 6] = [("readout-lost", 12), ("readout-unread", 8), 
 /// Pictures held for shots not settled yet, at most (the oldest dropped first).
 const HELD_MAX: usize = 8;
 
+/// The frame being read: its size, the client in it (x, y, width, height), the display scaling and
+/// the rows the readout sits off its rule. A picture kept from before the window changed is placed
+/// by its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Screen {
+    pub frame: (u32, u32),
+    pub client: [i32; 4],
+    pub dpi: u32,
+    pub readout_rows: i32,
+}
+
+/// A region as it was read, and where: x, y, width, height in the captured frame.
+pub struct Picture {
+    pub image: RgbImage,
+    pub place: [i32; 4],
+    pub screen: Screen,
+}
+
+impl Picture {
+    fn of(region: &Region, screen: Screen) -> Self {
+        Self { image: image_of(region, None), place: [region.x, region.y, region.width as i32, region.height as i32], screen }
+    }
+}
+
 #[derive(Default)]
 pub struct FailShots {
     /// Per kind (as `KINDS`): when the last picture was taken and the pictures kept, oldest first.
-    kept: [(Option<f64>, VecDeque<(f64, Vec<RgbImage>)>); 6],
+    kept: [(Option<f64>, VecDeque<(f64, Vec<Picture>)>); 6],
     /// Pictures waiting on their shot (its key), oldest first: kind, when, the picture.
-    held: VecDeque<(u64, usize, f64, RgbImage)>,
+    held: VecDeque<(u64, usize, f64, Picture)>,
+    /// What the pictures added from now on are taken from.
+    pub screen: Screen,
 }
 
 impl FailShots {
@@ -44,7 +70,7 @@ impl FailShots {
     /// it), dropping the oldest beyond the kind's count.
     pub fn add(&mut self, kind: &str, now_s: f64, regions: &[&Region]) {
         let Some(i) = Self::slot(kind) else { return };
-        let images: Vec<RgbImage> = regions.iter().filter(|r| r.width > 0 && r.height > 0).map(|r| image_of(r, None)).collect();
+        let images: Vec<Picture> = regions.iter().filter(|r| r.width > 0 && r.height > 0).map(|r| Picture::of(r, self.screen)).collect();
         if images.is_empty() {
             return;
         }
@@ -63,7 +89,7 @@ impl FailShots {
         if region.width == 0 || region.height == 0 {
             return;
         }
-        self.held.push_back((key, i, now_s, image_of(region, None)));
+        self.held.push_back((key, i, now_s, Picture::of(region, self.screen)));
         while self.held.len() > HELD_MAX {
             self.held.pop_front();
         }
@@ -93,7 +119,7 @@ impl FailShots {
     }
 
     /// Every picture kept: its kind, when, its parts.
-    pub fn all(&self) -> impl Iterator<Item = (&'static str, f64, &[RgbImage])> {
+    pub fn all(&self) -> impl Iterator<Item = (&'static str, f64, &[Picture])> {
         KINDS.iter().zip(&self.kept).flat_map(|((kind, _), (_, shots))| shots.iter().map(move |(t, parts)| (*kind, *t, parts.as_slice())))
     }
 }
@@ -144,7 +170,8 @@ mod tests {
         assert_eq!(f.all().filter(|(k, ..)| *k == "loading-unread").count(), 2);
         assert!(!f.wants("no such kind", 0.0));
         let (_, _, parts) = f.all().next().expect("a picture");
-        assert_eq!(&parts[0].data[..3], &[30, 20, 10]);
+        assert_eq!(&parts[0].image.data[..3], &[30, 20, 10]);
+        assert_eq!(parts[0].place, [0, 0, 2, 1]);
     }
 
     /// A shot's pictures wait on it: kept when it is released, dropped when forgotten.

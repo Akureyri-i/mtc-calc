@@ -59,6 +59,15 @@ pub const FULL_CONFIGS: &[DisplayConfig] = &[
 ];
 
 /// Returns true when the full release matrix is requested via `MTC_SYNTH_FULL=1`.
+/// The game's default "Action bar color".
+pub const AMBER: [f64; 3] = [240.0, 183.0, 74.0];
+
+/// The text the game writes on the action-bar colour: the colour 90 % of the way to black (for the
+/// default amber, as measured on recordings).
+pub fn text_on(primary: [f64; 3]) -> [f64; 3] {
+    if primary == AMBER { [26.0, 18.0, 5.0] } else { primary.map(|c| c * 0.1) }
+}
+
 pub fn full_mode() -> bool {
     std::env::var("MTC_SYNTH_FULL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
@@ -195,6 +204,10 @@ const FAST_PICKS: &[(&str, &str)] = &[
 /// Returns representative backdrops for fast runs, or all 90 backdrops when `MTC_SYNTH_FULL=1`.
 pub fn active_backdrops() -> Vec<&'static Backdrop> {
     let all = all_backdrops();
+    // `MTC_SYNTH_BACKDROP`: only the backdrops whose id contains it (a targeted rerun).
+    if let Ok(part) = std::env::var("MTC_SYNTH_BACKDROP") {
+        return all.iter().filter(|b| b.id().contains(&part)).collect();
+    }
     if full_mode() {
         return all.iter().collect();
     }

@@ -283,7 +283,7 @@ mod tests {
     use crate::loading::Card;
 
     fn menu(seat: MenuSeat, cards: &[(CardCharge, u32)]) -> Menu {
-        Menu { seat, cards: cards.iter().map(|&(charge, bags)| Card { centre_x: 0.0, charge, bags }).collect() }
+        Menu { seat, cards: cards.iter().map(|&(charge, bags)| Card { centre_x: 0.0, charge, bags }).collect(), shift: 0 }
     }
 
     fn frame<'a>(t_ms: u64, menu: Option<&'a Menu>, countdown: bool, gunner_slot: Option<usize>, loader_bar: Option<&'a LoaderBar>) -> LoadingFrame<'a> {

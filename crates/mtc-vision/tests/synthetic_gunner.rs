@@ -54,10 +54,9 @@ fn loading_view(
     (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(lsx, lsy, lsw as u32, lsh as u32), lrect))
 }
 
-fn read_aim_frame(raw: FrameView<'_>, placement: Placement, layout: UiLayout, bo: (i32, i32), expected: bool) -> AimResult {
+fn read_aim_frame(raw: FrameView<'_>, placement: Placement, layout: UiLayout, bo: (i32, i32)) -> AimResult {
     let mut aim = AimReader::with_scale(layout.readout_text());
     aim.set_shadow_offsets(layout.readout_shadow());
-    aim.set_expected(expected);
     let aim_rect = AimReader::whole_region(bo);
     let (asx, asy, asw, ash) = placement.bottom_source(aim_rect, (layout.width, layout.height));
     let aim_rem = (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(asx, asy, asw as u32, ash as u32), aim_rect));
@@ -165,7 +164,7 @@ fn gunner_hud_matrix() {
             let screen = Screen { view: raw, placement };
 
             aim_tot += 1;
-            let anchor_x = match read_aim_frame(raw, placement, layout, bo, true) {
+            let anchor_x = match read_aim_frame(raw, placement, layout, bo) {
                 AimResult::Read(r) => {
                     if r.elevation_text == elev && r.azimuth_text == az {
                         aim_ok += 1;
@@ -276,7 +275,7 @@ fn gunner_hud_matrix() {
             // 4. Negative cases: pure scenery (no HUD), notice pill only, scoreboard cover.
             neg_tot += 1;
             let braw = FrameView::rgb(&base, layout.width, layout.height);
-            if matches!(read_aim_frame(braw, placement, layout, bo, false), AimResult::Read(_)) {
+            if matches!(read_aim_frame(braw, placement, layout, bo), AimResult::Read(_)) {
                 fp_aim += 1;
                 details.push(format!("FP AIM SCENERY {} {}", cfg.name, bd.id()));
             }
@@ -352,7 +351,7 @@ fn gunner_hud_matrix() {
             let scene = GunnerScene::standard("155 mm M284", "-12.34", "270.85", &m284_slots, 1);
             draw_gunner_scene(&mut buf, layout, sprites, &scene);
             let raw = FrameView::rgb(&buf, layout.width, layout.height);
-            match read_aim_frame(raw, placement, layout, bo, true) {
+            match read_aim_frame(raw, placement, layout, bo) {
                 AimResult::Read(r) if r.elevation_text == "-12.34" && r.azimuth_text == "270.85" => stress_ok += 1,
                 AimResult::Read(r) => {
                     stress_wrong += 1;
@@ -431,7 +430,7 @@ fn loading_menu_and_countdown_matrix() {
     let m284_kinds = ["TIME FUZE", "HE", "PROXIMITY FUZE", "SMOKE"];
 
     let (mut menu_ok, mut charge_ok, mut card_bags_ok, mut card_icon_ok, mut card_text_ok) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    let (mut hover_ok, mut loader_ok) = (0usize, 0usize);
+    let (mut hover_ok, mut loader_ok, mut loader_wrong) = (0usize, 0usize, 0usize);
     let (mut cd_ok, mut cd_move_ok, mut cd_quick_ok, mut cd_fp) = (0usize, 0usize, 0usize, 0usize);
     let (mut tot, mut menu_sub_tot) = (0usize, 0usize);
     let mut details: Vec<String> = Vec::new();
@@ -452,7 +451,7 @@ fn loading_menu_and_countdown_matrix() {
                 cards: &m284_cards,
                 shift_y: 0.0,
                 hover_card: None,
-                loader_weapon: None,
+                loader_weapon: None, primary: synth::AMBER,
             };
             draw_loading_menu(&mut mbuf, layout, sprites, &mscene);
             let mraw = FrameView::rgb(&mbuf, layout.width, layout.height);
@@ -460,7 +459,7 @@ fn loading_menu_and_countdown_matrix() {
             let mview = mrem.as_ref().map_or(mraw, |r| r.view());
             let screen = Screen { view: mraw, placement };
 
-            if let Some(menu) = read_menu(&mview, bo) {
+            if let Some(menu) = mtc_vision::loading::checked_menu(&mview, bo, read_menu(&mview, bo), Some(4)) {
                 if menu.seat == MenuSeat::Gunner && menu.cards.len() == 4 {
                     menu_ok += 1;
                     let want_charges = [CardCharge::Selected(Charge::High), CardCharge::Selected(Charge::Medium), CardCharge::Selected(Charge::Low), CardCharge::Selected(Charge::High)];
@@ -518,13 +517,13 @@ fn loading_menu_and_countdown_matrix() {
                     cards: &m284_cards,
                     shift_y: 0.0,
                     hover_card: Some(1),
-                    loader_weapon: None,
+                    loader_weapon: None, primary: synth::AMBER,
                 };
                 draw_loading_menu(&mut hbuf, layout, sprites, &hscene);
                 let hraw = FrameView::rgb(&hbuf, layout.width, layout.height);
                 let hrem = loading_view(hraw, placement, layout, bo);
                 let hview = hrem.as_ref().map_or(hraw, |r| r.view());
-                if let Some(hm) = read_menu(&hview, bo) {
+                if let Some(hm) = mtc_vision::loading::checked_menu(&hview, bo, read_menu(&hview, bo), Some(4)) {
                     if hm.cards.len() == 4 && hm.cards[1].charge == CardCharge::Hidden {
                         hover_ok += 1;
                     } else {
@@ -539,13 +538,20 @@ fn loading_menu_and_countdown_matrix() {
                     cards: &m284_cards[..2],
                     shift_y: LOADER_SHIFT as f64,
                     hover_card: None,
-                    loader_weapon: Some(("155 mm M284", false)),
+                    loader_weapon: Some(("155 mm M284", false)), primary: synth::AMBER,
                 };
                 draw_loading_menu(&mut lbuf, layout, sprites, &lscene);
                 let lraw = FrameView::rgb(&lbuf, layout.width, layout.height);
                 let lrem = loading_view(lraw, placement, layout, bo);
                 let lview = lrem.as_ref().map_or(lraw, |r| r.view());
-                let lm_ok = read_menu(&lview, bo).is_some_and(|m| m.seat == MenuSeat::Loader && m.cards.len() == 2);
+                // The loader seat shows no bar: its menu is checked with no slot count. Read at
+                // another seat's place or as another number of cards is read wrong.
+                let lm = mtc_vision::loading::checked_menu(&lview, bo, read_menu(&lview, bo), None);
+                let lm_ok = lm.as_ref().is_some_and(|m| m.seat == MenuSeat::Loader && m.cards.len() == 2);
+                if lm.as_ref().is_some_and(|_| !lm_ok) {
+                    loader_wrong += 1;
+                    details.push(format!("LOADER MENU WRONG {} {}: {:?}", cfg.name, bd.id(), lm.as_ref().map(|m| (m.seat, m.cards.len()))));
+                }
                 let wl_ok = read_weapon_label_among(&lview, bo, &text_reader, &weapons).as_deref() == Some("155 mm M284");
                 if lm_ok && wl_ok {
                     loader_ok += 1;
@@ -608,7 +614,7 @@ fn loading_menu_and_countdown_matrix() {
     println!("  Card icons      : {card_icon_ok}/{tot} ok");
     println!("  Card name & VEL : {card_text_ok}/{tot} ok");
     println!("  Hover detail    : {hover_ok}/{menu_sub_tot} ok");
-    println!("  Loader seat+lbl : {loader_ok}/{menu_sub_tot} ok");
+    println!("  Loader seat+lbl : {loader_ok}/{menu_sub_tot} ok, menu read wrong {loader_wrong}");
     println!("  Countdown norm  : {cd_ok}/{tot} ok");
     println!("  Countdown X key : {cd_move_ok}/{tot} ok");
     println!("  Countdown E key : {cd_quick_ok}/{tot} ok");
@@ -616,6 +622,11 @@ fn loading_menu_and_countdown_matrix() {
     if !details.is_empty() {
         println!("\n  --- FIRST 40 DETAILS (total {}) ---", details.len());
         for d in details.iter().take(40) {
+            println!("    {d}");
+        }
+        // The menus' misses all: fewer than the countdown's.
+        println!("\n  --- MENU DETAILS ---");
+        for d in details.iter().filter(|d| !d.starts_with("CD ")) {
             println!("    {d}");
         }
     }
@@ -627,4 +638,83 @@ fn loading_menu_and_countdown_matrix() {
     assert!(cd_ok * 100 >= tot * 97, "normal countdown missed too often: {cd_ok}/{tot}");
     assert!(cd_move_ok * 100 >= tot * 97, "X move-ammo key cap missed too often: {cd_move_ok}/{tot}");
     assert!(cd_quick_ok * 100 >= tot * 97, "E quick-reload key cap missed too often: {cd_quick_ok}/{tot}");
+}
+
+/// Menus of one to four cards at the gunner's and the loader's place, read as the HUD does: the
+/// gunner's checked against the open bar's slot count, and with no count as over a folded bar; the
+/// loader's with no count (the loader sees no bar). Never another number of cards, another seat or
+/// another charge.
+#[test]
+fn loading_menu_counts() {
+    let backdrops = active_backdrops();
+    let Some(sprites) = SpriteBank::get().filter(|_| !backdrops.is_empty()) else {
+        eprintln!("skipped: backdrops or reference icons not present");
+        return;
+    };
+    let cards = [
+        CardSpec { icon: "time-fuze", name: "M107 High...", velocity_ms: 684, bags: 3, selected_charge: Some(2), count: 14 },
+        CardSpec { icon: "he", name: "M107", velocity_ms: 563, bags: 2, selected_charge: Some(1), count: 14 },
+        CardSpec { icon: "proximity-fuze", name: "M107 High...", velocity_ms: 377, bags: 1, selected_charge: Some(0), count: 14 },
+        CardSpec { icon: "smoke-shell", name: "M110", velocity_ms: 684, bags: 3, selected_charge: Some(2), count: 14 },
+    ];
+    let want = [Charge::High, Charge::Medium, Charge::Low, Charge::High];
+    let cases = ["gunner, slot count known", "gunner, slot count unknown", "loader"];
+    // Per case: right (every charge read), right with a charge not read, wrong, not read.
+    let mut tally = [[0usize; 4]; 3];
+    let mut by_count = [[[0usize; 4]; 4]; 3];
+    let mut details = Vec::new();
+    for (ci, cfg) in active_configs().iter().enumerate() {
+        let layout = cfg.layout;
+        let placement = Placement::new((0, 0), layout);
+        let bo = placement.bottom_origin();
+        for (bi, bd) in backdrops.iter().enumerate() {
+            let n = 1 + (ci + bi) % 4;
+            let base = resize_backdrop(&bd.image, layout.width, layout.height);
+            for (seat, shift) in [(MenuSeat::Gunner, 0), (MenuSeat::Loader, LOADER_SHIFT)] {
+                let mut buf = base.clone();
+                let loader_weapon = (seat == MenuSeat::Loader).then_some(("155 mm M284", false));
+                draw_loading_menu(&mut buf, layout, sprites, &LoadingMenuScene { cards: &cards[..n], shift_y: f64::from(shift), hover_card: None, loader_weapon, primary: synth::AMBER });
+                let raw = FrameView::rgb(&buf, layout.width, layout.height);
+                let rem = loading_view(raw, placement, layout, bo);
+                let view = rem.as_ref().map_or(raw, |r| r.view());
+                let read = read_menu(&view, bo);
+                let checks: &[(usize, Option<usize>)] = if seat == MenuSeat::Gunner { &[(0, Some(n)), (1, None)] } else { &[(2, None)] };
+                for &(case, slots) in checks {
+                    let at = format!("{} {} {}, {n} cards", cases[case], cfg.name, bd.id());
+                    let outcome = match mtc_vision::loading::checked_menu(&view, bo, read.clone(), slots) {
+                        Some(m) if m.seat == seat && m.cards.len() == n && m.cards.iter().zip(want).all(|(c, w)| !matches!(c.charge, CardCharge::Selected(g) if g != w)) => {
+                            if m.cards.iter().zip(want).all(|(c, w)| c.charge == CardCharge::Selected(w)) {
+                                0
+                            } else {
+                                details.push(format!("CHARGE UNREAD {at}: {:?}", m.cards.iter().map(|c| c.charge).collect::<Vec<_>>()));
+                                1
+                            }
+                        }
+                        Some(m) => {
+                            details.push(format!("WRONG {at}: {:?} {} cards {:?}", m.seat, m.cards.len(), m.cards.iter().map(|c| c.charge).collect::<Vec<_>>()));
+                            2
+                        }
+                        None => {
+                            details.push(format!("NOT READ {at}"));
+                            3
+                        }
+                    };
+                    tally[case][outcome] += 1;
+                    by_count[case][n - 1][outcome] += 1;
+                }
+            }
+        }
+    }
+    println!("\n=== LOADING MENU CARD COUNTS ({} configs x {} backdrops, 1-4 cards) ===", active_configs().len(), backdrops.len());
+    for (case, name) in cases.iter().enumerate() {
+        let [right, uncharged, wrong, unread] = tally[case];
+        println!("  {name}: right {right}, a charge not read {uncharged}, wrong {wrong}, not read {unread}; by cards (right, charge, wrong, not read) {:?}", by_count[case]);
+    }
+    for d in details.iter().filter(|d| d.starts_with("WRONG")) {
+        println!("    {d}");
+    }
+    for d in details.iter().filter(|d| !d.starts_with("WRONG")).take(30) {
+        println!("    {d}");
+    }
+    assert_eq!(tally.iter().map(|t| t[2]).sum::<usize>(), 0, "a menu read as another number of cards, seat or charge");
 }

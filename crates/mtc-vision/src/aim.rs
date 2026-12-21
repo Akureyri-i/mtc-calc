@@ -6,9 +6,10 @@
 //!   time.
 //! - Ink is grey coverage over the ground, (lowest channel − ground) / (255 − ground), each value
 //!   line stretched so its brightest strokes count as full ink.
-//! - The "Elevation" label is found along the row by normalised correlation of a grey template
-//!   (blurred, broad light ramps taken out) at the given scale, light on dark and dark on bright
-//!   (snow): half resolution first, the best places refined at full resolution. The best few are
+//! - The "Elevation" label is found by normalised correlation of a grey template (blurred, broad
+//!   light ramps taken out) at the given scale, light on dark and dark on bright (snow), at the few
+//!   places the ammo bar's rule leaves it (the game hangs it left of the centred bar) and where it
+//!   was read before; the whole row, half resolution first, only now and then. The best few are
 //!   tried in turn; the "Azimuth" label must sit under the one taken.
 //! - Each value line is resampled so its digits match the templates (their bottom on a fixed row),
 //!   and every run of ink is compared with each symbol's mean glyph slid along it (one row up or
@@ -125,6 +126,9 @@ const G_MAX_DIGIT: f32 = 12.0;
 const G_MAX_DIGIT_FWD: f32 = 8.5;
 const G_MAX_ONE_FWD: f32 = 7.2;
 const G_MAX_OTHER: f32 = 15.0;
+/// A sign and the digit after it cut out of one run (bright ground joining them): where the cut goes
+/// is a guess, and a loose fit takes strokes from the one for the other ("+9" read as "+4").
+const G_MAX_SIGN_AND_DIGIT: f32 = 17.0;
 const M_MIN: f32 = 3.0;
 /// Minimum runner-up margin even for a loose cross-check read so an exact tie (0.0 margin) on a
 /// blurry low-res digit cannot be rubber-stamped by coincidence.
@@ -178,13 +182,48 @@ const SHADOW_AZ: f32 = 0.30;
 const SHADOW_PAIR_MAX: f32 = 0.55;
 /// The best this many label candidates of a search are read with the forward shadow model.
 const SHADOW_CANDIDATES: usize = 3;
-/// Where the readout is not expected (another seat, the map open) a search looks on both planes
-/// with the forward shadow model and the rescue pass at most this often (ms of the frames' clock,
-/// `set_clock`): they cost several times a plain search, which runs every 100–200 ms while the
-/// readout is absent, and a readout that comes back is still found within about a second and a
-/// half (an unread result can be reused for half a second), then read at its place. Without a
-/// clock every search does.
-const UNEXPECTED_DEEP_MS: u64 = 1_000;
+/// The game hangs the readout left of the ammo bar, which it centres on the client, so a search
+/// looks at the places bars of 1–9 cells put it (`bar::centred_readout_anchor`). On recordings of
+/// six display configurations the readout stood at most 4 px off them; a reading within this many
+/// columns of a place stands there.
+const PLACE_REACH: i32 = 8;
+/// The half-resolution look at a place spans half the way to the next one (bars one cell apart
+/// put it 55 px apart), so a label anywhere between two (a bar centred on its weapon tabs) is
+/// matched where it stands: at the edge of a look short of it the digits would still read, and
+/// `read_near` keep them there, beside which no ammo bar is found.
+const LOOK_REACH: i32 = 28;
+/// The places are looked at at half resolution first (both labels, both planes, the plain, mid-light
+/// and bright templates); this many, best first, are matched at full resolution within
+/// `FINE_REACH` px of the half-resolution match and read. Columns each side of a place's window
+/// let the blur and high-pass settle (full resolution).
+const PLACES_READ: usize = 2;
+const FINE_REACH: i32 = 3;
+/// How much better the "Azimuth" label has to match than the "Elevation" one to place the readout:
+/// a faint "Elevation" label on rough ground matched 0.37 below it, a clear one within 0.01, and
+/// a pixel's difference in the place can cost a sign on white ground.
+const AZ_PLACES_LABEL: f32 = 0.15;
+const PLACE_PAD: i32 = 12;
+/// While the readout does not read, the forward shadow model and the rescue templates are tried at
+/// the places at most this often (ms of the frames' clock, `set_clock`): a decode through the model
+/// costs about five plain ones. A readout on snow is still read within half a second, then at its
+/// place every frame. Without a clock every search tries them.
+const DEEP_MS: u64 = 500;
+/// Where the readout's anchor stands from those places until it was read here: 2–4 px left on
+/// every configuration recorded. Readings at the places then give this machine's own shift (the
+/// median of the last `SHIFTS_KEPT`).
+const PLACE_SHIFT: f32 = -3.0;
+const SHIFTS_KEPT: usize = 15;
+/// A readout read farther than `PLACE_REACH` from every place stands beside a bar centred on
+/// its weapon tabs (wider than its cells) or placed by settings the rule does not know; up to this
+/// many such places are kept and looked at like the others.
+const OTHER_PLACES: usize = 6;
+/// While the places hold no readout, the whole strip is searched (labels on one plane, plain
+/// decode) at most this often (ms of the frames' clock, `set_clock`), for a readout where no place
+/// is yet. Without a clock every search does.
+const STRIP_SEARCH_MS: u64 = 2_000;
+/// While the readout is read at its place, its label is scored again this often (ms of the frames'
+/// clock, `set_clock`; without one on every frame): it takes a sixth as long as the reading.
+const LABEL_AGAIN_MS: u64 = 250;
 /// Soft-clipping scale for high-pass label strips on the fallback rescue pass so strong
 /// background brightness cliffs do not drown out faint grey labels.
 const LABEL_SOFT_CLIP: f32 = 16.0;
@@ -283,6 +322,10 @@ pub struct AimReading {
     pub label_x: i32,
     /// Decoding cost of both lines, rounded; 0 is a perfect match.
     pub cost: u32,
+    /// How well the "Elevation" label matches over these digits, scored where the readout was found
+    /// and there again every `LABEL_AGAIN_MS` (normalised correlation at the reader's scale): a weak
+    /// match can be the label translated over the same digits, or washed out by bright ground.
+    pub label: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -450,6 +493,15 @@ struct Candidate {
     /// Frame x of the label's left edge and frame y of its top.
     x: i32,
     y: i32,
+}
+
+/// The labels at one place of the readout (`AimReader::look_at_places`): both labels' half-resolution
+/// scores summed, the plane they matched on, and the rough frame top-left of the "Elevation" label.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    score: f32,
+    white: bool,
+    at: (i32, i32),
 }
 
 /// Reference digit height and baseline row in the value-line canvas (`ROWS + 2 * MARGIN` rows).
@@ -655,22 +707,30 @@ pub struct AimReader {
     shadow_first: usize,
     /// How each value line read last (elevation, azimuth), tried first.
     line_paths: std::cell::Cell<[Option<LinePath>; 2]>,
-    /// Searches of the whole area so far that tried the forward shadow model and the rescue pass
-    /// (`UNEXPECTED_DEEP_MS`): the shadow offsets rotate over these.
-    deep_searches: usize,
-    /// The frame about to be read and the last deep search, on the caller's clock (ms).
+    /// Searches so far: the shadow offsets rotate over these.
+    searches: usize,
+    /// The frame about to be read and the last search of the whole strip, on the caller's clock
+    /// (ms).
     now_ms: Option<u64>,
+    strip_at_ms: Option<u64>,
+    /// The last search that tried the forward shadow model and the rescue templates (`DEEP_MS`).
     deep_at_ms: Option<u64>,
+    /// The label's score at the last place and when it was made (`LABEL_AGAIN_MS`).
+    label_now: Option<(f32, u64)>,
     /// The plane the labels were last found on (whiteness rather than the lowest channel), tried
-    /// first; searches since a reading, the other plane taken on every other one.
+    /// first; strip searches since a reading, the other plane taken on every other one.
     labels_on_whiteness: bool,
     searches_unread: usize,
     /// The plane the value lines last read from (whiteness rather than the lowest channel), tried
     /// first, the other one after it: whiteness lifts white digits out of bright coloured ground
     /// (snow, sand), the lowest channel keeps neutral grit on coloured ground from joining them.
     digits_on_whiteness: bool,
-    /// The readout should be on screen (`set_expected`).
-    expected: bool,
+    /// The readout's anchor offsets from the places it was read at (`PLACE_SHIFT`), latest last.
+    shifts: std::collections::VecDeque<f32>,
+    /// Places (client x of the anchor) the readout was read at off the bar's rule
+    /// (`OTHER_PLACES`), and the latest such place found, until taken (`take_new_place`).
+    other_places: Vec<f32>,
+    new_place: Option<i32>,
     /// Rows the value lines sit below where the reference geometry puts them (`fit`): the rules
     /// place them a pixel or two off on configurations they were not measured on, and raising
     /// Roblox's text size moves them.
@@ -786,11 +846,6 @@ impl Area {
     }
 
     #[inline]
-    fn at(&self, x: i32, y: i32) -> f32 {
-        Self::get(self.label_plane(), self.x0, self.y0, self.w, self.h, x, y)
-    }
-
-    #[inline]
     fn get(data: &[f32], x0: i32, y0: i32, w: usize, h: usize, x: i32, y: i32) -> f32 {
         let (bx, by) = (x - x0, y - y0);
         if bx < 0 || by < 0 || bx >= w as i32 || by >= h as i32 {
@@ -814,10 +869,20 @@ impl Area {
 
     fn crop(&self, x: i32, y: i32, w: usize, h: usize) -> Plane {
         let mut p = Plane::new(w, h);
+        let data = self.label_plane();
+        // The columns of the crop inside the area, copied row by row; the rest stays 0.
+        let (c0, c1) = ((self.x0 - x).clamp(0, w as i32) as usize, (self.x0 + self.w as i32 - x).clamp(0, w as i32) as usize);
+        if c0 >= c1 {
+            return p;
+        }
+        let bx = (x + c0 as i32 - self.x0) as usize;
         for r in 0..h {
-            for c in 0..w {
-                p.data[r * w + c] = self.at(x + c as i32, y + r as i32);
+            let by = y + r as i32 - self.y0;
+            if by < 0 || by >= self.h as i32 {
+                continue;
             }
+            let row = by as usize * self.w;
+            p.data[r * w + c0..r * w + c1].copy_from_slice(&data[row + bx..row + bx + (c1 - c0)]);
         }
         p
     }
@@ -1785,13 +1850,17 @@ impl AimReader {
             shadow_offsets: Vec::new(),
             shadow_first: 0,
             line_paths: std::cell::Cell::new([None; 2]),
-            deep_searches: 0,
+            searches: 0,
             now_ms: None,
+            strip_at_ms: None,
             deep_at_ms: None,
+            label_now: None,
             labels_on_whiteness: false,
             searches_unread: 0,
             digits_on_whiteness: false,
-            expected: false,
+            shifts: std::collections::VecDeque::new(),
+            other_places: Vec::new(),
+            new_place: None,
             line_dy: 0,
         };
         reader.set_scale(scale);
@@ -2020,6 +2089,28 @@ impl AimReader {
         (x0, x1.max(x0 + 1))
     }
 
+    /// The label's score for a reading at the last place `c`: made again when due.
+    fn label_again(&mut self, area: &Area, oy: i32, c: Candidate) -> f32 {
+        if let (Some((score, at)), Some(now)) = (self.label_now, self.now_ms)
+            && now.saturating_sub(at) < LABEL_AGAIN_MS
+        {
+            return score;
+        }
+        let score = self.label_at(area, oy, c);
+        self.label_now = self.now_ms.map(|now| (score, now));
+        score
+    }
+
+    /// The "Elevation" label's match at `c` itself, on the plane the labels were last found on
+    /// (`AimReading::label`).
+    fn label_at(&self, area: &Area, oy: i32, c: Candidate) -> f32 {
+        let strip = (LABEL_STRIP.1 - LABEL_STRIP.0) as usize;
+        let elev: [(&(Plane, f32), &[f32]); 2] = [(&self.label, &[1.0]), (&self.label_bright, &[1.0])];
+        let on = |area: &Area| self.fine_near(area, (c.x, c.y), 0, oy + LABEL_TOP + LABEL_STRIP.0, strip, &elev, false, 0.0, -1.0);
+        let found = if self.labels_on_whiteness { on(&area.whiteness_labels()) } else { on(area) };
+        found.map_or(0.0, |f| f.score)
+    }
+
     /// Whether the readout's place is known: `wanted_region` is then the columns around it.
     pub fn knows_place(&self) -> bool {
         self.last.is_some()
@@ -2047,13 +2138,13 @@ impl AimReader {
                 self.shadow_first = i;
             }
             self.last_corrected = shadows.hit.get().is_some();
-            return Some(AimResult::Read(r));
+            return Some(AimResult::Read(AimReading { label: self.label_again(&area, client_origin.1, c), ..r }));
         }
         let alt = area.digits_on(!self.digits_on_whiteness);
         if let Some(r) = self.decode_at(&alt, &Shadows::none(), client_origin.1, c, true) {
             self.last_corrected = false;
             self.digits_on_whiteness = !self.digits_on_whiteness;
-            return Some(AimResult::Read(r));
+            return Some(AimResult::Read(AimReading { label: self.label_again(&area, client_origin.1, c), ..r }));
         }
         if debug_on() {
             eprintln!("  cached place {c:?} failed (az {az:.2})");
@@ -2143,16 +2234,33 @@ impl AimReader {
         Some(ForeignLabels { score, azimuth, english, digits, centre: centre.round() as i32, found: digits })
     }
 
-    /// Whether the readout should be on screen now (the gunner seat, or read a moment ago): a
-    /// search then looks for its labels on both planes when one finds nothing.
-    pub fn set_expected(&mut self, on: bool) {
-        self.expected = on;
-    }
-
     /// The time of the frame about to be read (ms, any clock that only goes forward), which paces
-    /// the deep searches where the readout is not expected (`UNEXPECTED_DEEP_MS`).
+    /// the searches of the whole strip (`STRIP_SEARCH_MS`).
     pub fn set_clock(&mut self, now_ms: u64) {
         self.now_ms = Some(now_ms);
+    }
+
+    /// A place the readout was found at off the bar's rule since the last call (frame x of its
+    /// anchor), kept and looked at from then on.
+    pub fn take_new_place(&mut self) -> Option<i32> {
+        self.new_place.take()
+    }
+
+    /// The readout's anchor from the places the bar's rule gives, as learnt here (`PLACE_SHIFT`).
+    pub fn place_shift(&self) -> f32 {
+        if self.shifts.is_empty() {
+            return PLACE_SHIFT;
+        }
+        let mut s: Vec<f32> = self.shifts.iter().copied().collect();
+        s.sort_by(f32::total_cmp);
+        s[s.len() / 2]
+    }
+
+    /// The places (client x of the anchor) the readout is looked for at: beside centred bars of
+    /// 1–9 cells moved by the learnt shift, then those it was read at off them.
+    fn places(&self) -> Vec<f32> {
+        let shift = self.place_shift();
+        (1..=9).map(|n| crate::bar::centred_readout_anchor(n) as f32 + shift).chain(self.other_places.iter().copied()).collect()
     }
 
     pub fn read(&mut self, view: &FrameView, client_origin: (i32, i32)) -> AimResult {
@@ -2164,84 +2272,29 @@ impl AimReader {
             return r;
         }
         let base = Area::from_view(view, ax, ay, aw as usize, ah as usize);
-        // The labels are looked for on the plane they were last found on, and on the other one
-        // every other search until they read: on bright sand the grey labels wash out of the lowest
-        // channel and stand out of the sand's whiteness, while on snow they are found by their drop
-        // shadow in the lowest channel. A deep search (`UNEXPECTED_DEEP_MS`) that finds nothing on
-        // one plane tries the other in the same frame; the searches between keep to one plane, which
-        // keeps looking for an absent readout cheap.
-        let first = self.labels_on_whiteness != (self.searches_unread % 2 == 1);
-        self.searches_unread += 1;
-        let deep = self.expected || self.now_ms.zip(self.deep_at_ms).is_none_or(|(now, at)| now.saturating_sub(at) >= UNEXPECTED_DEEP_MS);
-        let planes = if deep { vec![first, !first] } else { vec![first] };
-        let deep_turn = self.deep_searches;
+        let shadows = self.shadows_for_search(self.searches);
+        let deep = self.now_ms.zip(self.deep_at_ms).is_none_or(|(now, at)| now.saturating_sub(at) >= DEEP_MS);
         if deep {
-            self.deep_searches = self.deep_searches.wrapping_add(1);
             self.deep_at_ms = self.now_ms;
+            // Counted by the searches that use the shadows, so that each offset has its turn.
+            self.searches = self.searches.wrapping_add(1);
         }
+        let places = self.places();
         let mut sure = None;
-        for white in planes {
-            let area = if white { base.whiteness_labels() } else { base.clone() };
-            let mut shadow_tries = 0;
-            for c in self.candidates(&area, ox, oy) {
-                let tried_here = tried.is_some_and(|l| l.x == c.x && l.y == c.y);
-                let cx = self.centre(c);
-                let az = self.az_score(&area, cx, c.y as f32);
-                if debug_on() {
-                    eprintln!("  label candidate x {} y {} score {:.2}, azimuth label {az:.2}", c.x, c.y, c.score);
-                }
-                if az < AZ_MIN {
-                    continue;
-                }
-                let is_sure = c.score >= UNREADABLE_LABEL && az >= UNREADABLE_AZ;
-                if sure.is_none() && is_sure {
-                    sure = Some(c);
-                }
-                if tried_here {
-                    continue;
-                }
-                // A label sure enough for the forward model: its plain decode leaves bright ground to
-                // it, which only a deep search tries. The first such labels are counted whether or
-                // not this search tries it, so the ones after them get the whole plain decode.
-                let shadow_fit = c.score >= SHADOW_LABEL && az >= SHADOW_AZ && c.score.max(az) >= SHADOW_PAIR_MAX && shadow_tries < SHADOW_CANDIDATES;
-                let will_shadow = deep && shadow_fit;
-                if shadow_fit && !deep {
-                    shadow_tries += 1;
-                }
-                for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
-                    if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c, shadow_fit) {
-                        self.last = Some(c);
-                        self.last_corrected = false;
-                        (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
-                        return AimResult::Read(r);
-                    }
-                }
-                // The label is likely there but plain positive digits did not decode: on bright
-                // white/snow ground or across brightness cliffs the forward shadow model carries them.
-                if will_shadow {
-                    shadow_tries += 1;
-                    if debug_on() {
-                        eprintln!("  forward-model digits under the label at {}", c.x);
-                    }
-                    let shadows = self.shadows_for_search(deep_turn);
-                    if let Some(r) = self.decode_at(&base.digits_on(false), &shadows, oy, c, true) {
-                        if let Some(i) = shadows.hit.get() {
-                            self.shadow_first = i;
-                        }
-                        self.last = Some(c);
-                        self.last_corrected = shadows.hit.get().is_some();
-                        (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, false);
-                        return AimResult::Read(r);
-                    }
-                }
+        // The places whose labels look best (on bright sand the grey labels wash out of the lowest
+        // channel and stand out of the sand's whiteness; on snow they are found by their drop shadow
+        // in the lowest channel), each matched at full resolution and read: plainly, and in a deep
+        // search through the forward shadow model and, failing that, with the rescue templates.
+        for look in self.look_at_places(&base, ox, oy, &places).into_iter().take(PLACES_READ) {
+            let area = if look.white { base.whiteness_labels() } else { base.clone() };
+            let candidates = self.look_candidates(&area, oy, &look);
+            if let Some(r) = self.read_candidates(&base, &area, oy, candidates, tried, deep.then_some(&shadows), look.white, &mut sure) {
+                return self.read_at_place(r, ox);
             }
-        }
-        // Fallback label rescue pass: runs only when the fast pass found no reading, searching
-        // soft-clamped high-pass strips with shadow-aware dipole/bright templates and Azimuth-first
-        // projection so mid-light grey ground, pure white snow, and bright/dark cliffs are covered.
-        if deep {
-            let shadows = self.shadows_for_search(deep_turn);
-            for (c, elev_sc, az_sc) in self.rescue_candidates(&base, ox, oy) {
+            if !deep {
+                continue;
+            }
+            for (c, elev_sc, az_sc) in self.rescue_candidates(&base, oy, &look) {
                 if debug_on() {
                     eprintln!("  rescue candidate x {} y {} elev {:.2} az {:.2}", c.x, c.y, elev_sc, az_sc);
                 }
@@ -2255,14 +2308,26 @@ impl AimReader {
                     self.last = Some(c);
                     self.last_corrected = shadows.hit.get().is_some();
                     (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (false, 0, false);
-                    return AimResult::Read(r);
+                    return self.read_at_place(r, ox);
                 }
                 if let Some(r) = self.decode_at(&base.digits_on(true), &Shadows::none(), oy, c, true) {
                     self.last = Some(c);
                     self.last_corrected = false;
                     (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (false, 0, true);
-                    return AimResult::Read(r);
+                    return self.read_at_place(r, ox);
                 }
+            }
+        }
+        // Now and then the whole strip: the labels on one plane (the other one every other time). A
+        // sure label on white ground has its value lines read through the shadow model only.
+        let due = self.now_ms.zip(self.strip_at_ms).is_none_or(|(now, at)| now.saturating_sub(at) >= STRIP_SEARCH_MS);
+        if due {
+            self.strip_at_ms = self.now_ms;
+            let white = self.labels_on_whiteness != (self.searches_unread % 2 == 1);
+            self.searches_unread += 1;
+            let area = if white { base.whiteness_labels() } else { base.clone() };
+            if let Some(r) = self.read_candidates(&base, &area, oy, self.candidates(&area, ox, oy), tried, Some(&shadows), white, &mut sure) {
+                return self.read_at_place(r, ox);
             }
         }
         self.last = None;
@@ -2273,6 +2338,85 @@ impl AimReader {
             },
             None => AimResult::Absent,
         }
+    }
+
+    /// Label candidates `candidates` (found on the labels' plane `white`) read in turn: plainly on
+    /// both digit planes, then, with `shadows`, through the forward shadow model when the labels are
+    /// sure enough for it. Notes the first label sure enough to call the readout unreadable in
+    /// `sure`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_candidates(&mut self, base: &Area, area: &Area, oy: i32, candidates: Vec<Candidate>, tried: Option<Candidate>, shadows: Option<&Shadows>, white: bool, sure: &mut Option<Candidate>) -> Option<AimReading> {
+        let mut shadow_tries = 0;
+        for c in candidates {
+            let tried_here = tried.is_some_and(|l| l.x == c.x && l.y == c.y);
+            let cx = self.centre(c);
+            let az = self.az_score(area, cx, c.y as f32);
+            if debug_on() {
+                eprintln!("  label candidate x {} y {} score {:.2}, azimuth label {az:.2}", c.x, c.y, c.score);
+            }
+            if az < AZ_MIN {
+                continue;
+            }
+            if sure.is_none() && c.score >= UNREADABLE_LABEL && az >= UNREADABLE_AZ {
+                *sure = Some(c);
+            }
+            if tried_here {
+                continue;
+            }
+            // A label sure enough for the forward model: its plain decode leaves bright ground to it.
+            // The first such labels are counted whether or not the model is tried, so the ones after
+            // them get the whole plain decode.
+            let shadow_fit = c.score >= SHADOW_LABEL && az >= SHADOW_AZ && c.score.max(az) >= SHADOW_PAIR_MAX && shadow_tries < SHADOW_CANDIDATES;
+            if shadow_fit {
+                shadow_tries += 1;
+            }
+            for digits_white in [self.digits_on_whiteness, !self.digits_on_whiteness] {
+                if let Some(r) = self.decode_at(&area.digits_on(digits_white), &Shadows::none(), oy, c, shadow_fit) {
+                    self.last = Some(c);
+                    self.last_corrected = false;
+                    (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, digits_white);
+                    return Some(r);
+                }
+            }
+            // The label is likely there but plain digits did not decode: on bright white or snowy
+            // ground or across brightness cliffs the forward shadow model carries them.
+            if let Some(shadows) = shadows.filter(|_| shadow_fit) {
+                if debug_on() {
+                    eprintln!("  forward-model digits under the label at {}", c.x);
+                }
+                if let Some(r) = self.decode_at(&base.digits_on(false), shadows, oy, c, true) {
+                    if let Some(i) = shadows.hit.get() {
+                        self.shadow_first = i;
+                    }
+                    self.last = Some(c);
+                    self.last_corrected = shadows.hit.get().is_some();
+                    (self.labels_on_whiteness, self.searches_unread, self.digits_on_whiteness) = (white, 0, false);
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+
+    /// A reading a search found, its place learnt: near one of the bar's places its offset joins the
+    /// shift; elsewhere the place is kept (`take_new_place`).
+    fn read_at_place(&mut self, r: AimReading, ox: i32) -> AimResult {
+        self.label_now = self.now_ms.map(|now| (r.label, now));
+        let at = (r.anchor_x - ox) as f32;
+        let nearest = (1..=9).map(|n| at - crate::bar::centred_readout_anchor(n) as f32).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(f32::INFINITY);
+        if (nearest - self.place_shift()).abs() <= PLACE_REACH as f32 {
+            if self.shifts.len() == SHIFTS_KEPT {
+                self.shifts.pop_front();
+            }
+            self.shifts.push_back(nearest);
+        } else if self.other_places.iter().all(|p| (p - at).abs() > PLACE_REACH as f32) {
+            if self.other_places.len() == OTHER_PLACES {
+                self.other_places.remove(0);
+            }
+            self.other_places.push(at);
+            self.new_place = Some(r.anchor_x);
+        }
+        AimResult::Read(r)
     }
 
     /// The shadow offsets to try (view px). Development: `MTC_AIM_SHADOW="x,y;x,y"` gives them
@@ -2553,6 +2697,130 @@ impl AimReader {
         Self::best_label_match(&win, &self.az, &self.az_mid, &self.az_bright, LABEL_MIN_STD * 0.5)
     }
 
+    /// The best match of `templates` (half resolution, each with the signs its score counts with)
+    /// whose left edge stands within `LOOK_REACH` columns of frame x `left`, in `half`: the label
+    /// strip prepared at half resolution from frame (`x0`, `y0`). The score and the frame x, y of the
+    /// template's top-left.
+    fn coarse_near(half: &Plane, (x0, y0): (i32, i32), left: i32, templates: &[(&(Plane, f32), &[f32])]) -> Option<(f32, i32, i32)> {
+        let c0 = ((left - LOOK_REACH - x0) / 2).max(0) as usize;
+        let c1 = ((left + LOOK_REACH - x0) / 2).max(0) as usize;
+        let mut best: Option<(f32, i32, i32)> = None;
+        for &((t, tt), signs) in templates {
+            if t.height > half.height || c0 + t.width > half.width {
+                continue;
+            }
+            let sub = sub_plane(half, c0, 0, (c1 - c0 + t.width).min(half.width - c0), half.height);
+            let (res, sd) = match_template(&sub, t, *tt);
+            for y in 0..res.height {
+                for x in 0..res.width {
+                    if sd.at(x, y) < LABEL_MIN_STD * COARSE_STD * 0.6 {
+                        continue;
+                    }
+                    for &sign in signs {
+                        let v = sign * res.at(x, y);
+                        if best.is_none_or(|b| v > b.0) {
+                            best = Some((v, x0 + 2 * (c0 + x) as i32, y0 + 2 * y as i32));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// The best full-resolution match of `templates` whose top-left stands within `reach` px of
+    /// frame (`x`, `y`), on a strip `h` rows tall from frame row `y0` (soft-clamped with `clip`);
+    /// `None` where none scores `min` with a spread of `min_sd`.
+    #[allow(clippy::too_many_arguments)]
+    fn fine_near(&self, area: &Area, (x, y): (i32, i32), reach: i32, y0: i32, h: usize, templates: &[(&(Plane, f32), &[f32])], clip: bool, min_sd: f32, min: f32) -> Option<Candidate> {
+        let widest = templates.iter().map(|(t, _)| t.0.width).max()?;
+        let x0 = x - reach - PLACE_PAD;
+        let mut local = self.prepared_rows(area, x0, y0, widest + 2 * (reach + PLACE_PAD) as usize, h, false);
+        if clip {
+            local = soft_clip_plane(&local, LABEL_SOFT_CLIP);
+        }
+        let c0 = PLACE_PAD as usize;
+        let mut best: Option<Candidate> = None;
+        for &((t, tt), signs) in templates {
+            if t.height > local.height || c0 + t.width > local.width {
+                continue;
+            }
+            let r0 = (y - reach - y0).clamp(0, (local.height - t.height) as i32) as usize;
+            let r1 = (y + reach - y0).clamp(0, (local.height - t.height) as i32) as usize;
+            let sub = sub_plane(&local, c0, r0, (2 * reach as usize + t.width).min(local.width - c0), r1 - r0 + t.height);
+            let (res, sd) = match_template(&sub, t, *tt);
+            for ry in 0..res.height {
+                for rx in 0..res.width {
+                    if sd.at(rx, ry) < min_sd {
+                        continue;
+                    }
+                    for &sign in signs {
+                        let v = sign * res.at(rx, ry);
+                        if v >= min && best.is_none_or(|b| v > b.score) {
+                            best = Some(Candidate { score: v, x: x0 + (c0 + rx) as i32, y: y0 + (r0 + ry) as i32 });
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Frame x of the left edge of a label `width` wide centred on the anchor `at` (client x).
+    fn left_of(ox: i32, at: f32, width: usize) -> i32 {
+        (ox as f32 + at - width as f32 / 2.0).round() as i32
+    }
+
+    /// The labels at each of the `places`, on both planes, at half resolution with the plain,
+    /// mid-light and bright templates: best first, one look per place, each with the plane and the
+    /// rough top-left of its "Elevation" label (from the "Azimuth" label where that matched better).
+    fn look_at_places(&self, base: &Area, ox: i32, oy: i32, places: &[f32]) -> Vec<Look> {
+        let strip = (LABEL_STRIP.1 - LABEL_STRIP.0) as usize;
+        let elev_y0 = oy + LABEL_TOP + LABEL_STRIP.0;
+        let az_dy = AZIMUTH_TOP - ELEVATION_TOP;
+        let elev: [(&(Plane, f32), &[f32]); 3] = [(&self.label_half, &[1.0, -1.0]), (&self.label_mid_half, &[1.0]), (&self.label_bright_half, &[1.0])];
+        let az: [(&(Plane, f32), &[f32]); 3] = [(&self.az_half, &[1.0, -1.0]), (&self.az_mid_half, &[1.0]), (&self.az_bright_half, &[1.0])];
+        let (lw, aw) = (self.label.0.width as f32, self.az.0.width as f32);
+        // Each strip prepared once over the columns the places span, each place matched in its own.
+        let lefts = places.iter().map(|&at| Self::left_of(ox, at, self.label.0.width.max(self.az.0.width)));
+        let (lo, hi) = lefts.fold((i32::MAX, i32::MIN), |(lo, hi), l| (lo.min(l), hi.max(l)));
+        if lo > hi {
+            return Vec::new();
+        }
+        let x0 = lo - LOOK_REACH - PLACE_PAD;
+        let w = (hi - lo + 2 * (LOOK_REACH + PLACE_PAD)) as usize + self.label.0.width.max(self.az.0.width);
+        let mut looks: Vec<Look> = Vec::new();
+        for white in [self.labels_on_whiteness, !self.labels_on_whiteness] {
+            let area = if white { base.whiteness_labels() } else { base.clone() };
+            let elev_half = soft_clip_plane(&self.prepared_rows(&area, x0, elev_y0, w, strip, true), LABEL_SOFT_CLIP);
+            let az_half = soft_clip_plane(&self.prepared_rows(&area, x0, elev_y0 + az_dy, w, strip, true), LABEL_SOFT_CLIP);
+            for &at in places {
+                let e = Self::coarse_near(&elev_half, (x0, elev_y0), Self::left_of(ox, at, self.label.0.width), &elev);
+                let a = Self::coarse_near(&az_half, (x0, elev_y0 + az_dy), Self::left_of(ox, at, self.az.0.width), &az);
+                let from_az = |a: (f32, i32, i32)| ((a.1 as f32 + aw / 2.0 - lw / 2.0).round() as i32, a.2 - az_dy);
+                let at_xy = match (e, a) {
+                    (Some(e), Some(a)) if a.0 > e.0 => from_az(a),
+                    (Some(e), _) => (e.1, e.2),
+                    (None, Some(a)) => from_az(a),
+                    (None, None) => continue,
+                };
+                let score = e.map_or(0.0, |e| e.0.max(0.0)) + a.map_or(0.0, |a| a.0.max(0.0));
+                if debug_on() {
+                    eprintln!("  look at {at:.0} on {}: elevation {:.2} azimuth {:.2}", if white { "whiteness" } else { "lowest" }, e.map_or(-1.0, |e| e.0), a.map_or(-1.0, |a| a.0));
+                }
+                looks.push(Look { score, white, at: at_xy });
+            }
+        }
+        looks.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut out: Vec<Look> = Vec::new();
+        for l in looks {
+            if out.iter().all(|o| (o.at.0 - l.at.0).abs() > LOOK_REACH) {
+                out.push(l);
+            }
+        }
+        out
+    }
+
     fn elev_score_clamped(&self, area: &Area, c: Candidate) -> f32 {
         let t = &self.label.0;
         let win = soft_clip_plane(
@@ -2562,125 +2830,49 @@ impl AimReader {
         Self::best_label_match(&win, &self.label, &self.label_mid, &self.label_bright, LABEL_MIN_STD * 0.5)
     }
 
-    /// Searches one soft-clamped high-pass strip across `plain ±1`, `mid +1`, and `bright +1`
-    /// label templates at half resolution and refines the top seeds at full resolution.
-    fn search_clamped_strip(
-        &self,
-        area: &Area,
-        x0: i32,
-        y0: i32,
-        full_set: [&(Plane, f32); 3],
-        half_set: [&(Plane, f32); 3],
-    ) -> Vec<Candidate> {
-        let half = soft_clip_plane(
-            &self.prepared_strip(area, x0, y0, (LABEL_SEARCH.1 - LABEL_SEARCH.0) as usize, true),
-            LABEL_SOFT_CLIP,
-        );
-        // (score, half_x, half_y, tmpl_idx, sign)
-        let mut coarse: Vec<(f32, usize, usize, usize, f32)> = Vec::new();
-        for (ti, (ht, htt)) in half_set.iter().enumerate() {
-            if ht.height > half.height || ht.width > half.width {
-                continue;
-            }
-            let (res, sd) = match_template(&half, ht, *htt);
-            let signs: &[f32] = if ti == 0 { &[1.0, -1.0] } else { &[1.0] };
-            for &sign in signs {
-                for x in 0..res.width {
-                    let (mut best, mut row) = (-1.0f32, 0usize);
-                    for y in 0..res.height {
-                        let v = if sd.at(x, y) < LABEL_MIN_STD * COARSE_STD * 0.6 {
-                            -1.0
-                        } else {
-                            sign * res.at(x, y)
-                        };
-                        if v > best {
-                            best = v;
-                            row = y;
-                        }
-                    }
-                    if best >= COARSE_MIN {
-                        coarse.push((best, x, row, ti, sign));
-                    }
-                }
+    /// The "Elevation" label at one look, matched at full resolution; where the "Azimuth" label
+    /// under it matches clearly better (`AZ_PLACES_LABEL`), the label centred over that one first
+    /// (both labels share the readout's centre, and a faint "Elevation" label is matched a few
+    /// pixels off on rough ground).
+    fn look_candidates(&self, area: &Area, oy: i32, look: &Look) -> Vec<Candidate> {
+        let strip = (LABEL_STRIP.1 - LABEL_STRIP.0) as usize;
+        let elev_y0 = oy + LABEL_TOP + LABEL_STRIP.0;
+        let az_dy = AZIMUTH_TOP - ELEVATION_TOP;
+        let elev: [(&(Plane, f32), &[f32]); 2] = [(&self.label, &[1.0]), (&self.label_bright, &[1.0])];
+        let az: [(&(Plane, f32), &[f32]); 2] = [(&self.az, &[1.0]), (&self.az_bright, &[1.0])];
+        let (lw, aw) = (self.label.0.width as f32, self.az.0.width as f32);
+        let e = self.fine_near(area, look.at, FINE_REACH, elev_y0, strip, &elev, false, LABEL_MIN_STD, LABEL_MIN);
+        let az_at = ((look.at.0 as f32 + lw / 2.0 - aw / 2.0).round() as i32, look.at.1 + az_dy);
+        let a = self.fine_near(area, az_at, FINE_REACH, elev_y0 + az_dy, strip, &az, false, LABEL_MIN_STD, LABEL_MIN);
+        let mut out = Vec::new();
+        if let Some(a) = a.filter(|a| e.is_none_or(|e| a.score >= e.score + AZ_PLACES_LABEL)) {
+            let at = ((a.x as f32 + aw / 2.0 - lw / 2.0).round() as i32, a.y - az_dy);
+            if e.is_none_or(|e| (e.x, e.y) != at) {
+                // The "Elevation" label's own score there, however low: the label a reading was
+                // found under (`AimReading::label`).
+                out.extend(self.fine_near(area, at, 0, elev_y0, strip, &elev, false, 0.0, -1.0));
             }
         }
-        coarse.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        let mut seeds: Vec<(f32, usize, usize, usize, f32)> = Vec::new();
-        for c in coarse {
-            if seeds.iter().all(|s| (c.1 as i32 - s.1 as i32).abs() >= COARSE_APART || s.3 != c.3) {
-                seeds.push(c);
-                if seeds.len() == COARSE_SEEDS + 4 {
-                    break;
-                }
-            }
-        }
-        let mut peaks = Vec::new();
-        for (_, hx, hy, ti, sign) in seeds {
-            let (t, tt) = full_set[ti];
-            let lx0 = x0 + 2 * hx as i32 - REFINE_MARGIN;
-            let local = soft_clip_plane(
-                &self.prepared_strip(area, lx0, y0, t.width + 2 * REFINE_MARGIN as usize, false),
-                LABEL_SOFT_CLIP,
-            );
-            let mut best: Option<Candidate> = None;
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    let (x, y) = (REFINE_MARGIN + dx, 2 * hy as i32 + dy);
-                    if x < 0 || y < 0 || x as usize + t.width > local.width || y as usize + t.height > local.height {
-                        continue;
-                    }
-                    let (v, s) = ncc_at(&local, x as usize, y as usize, t, *tt);
-                    let v = sign * v;
-                    if s < LABEL_MIN_STD * 0.6 || v < 0.42 {
-                        continue;
-                    }
-                    if best.is_none_or(|b| v > b.score) {
-                        best = Some(Candidate { score: v, x: lx0 + x, y: y0 + y });
-                    }
-                }
-            }
-            if let Some(p) = best {
-                peaks.push(p);
-            }
-        }
-        peaks.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.x.cmp(&a.x)));
-        let mut out: Vec<Candidate> = Vec::new();
-        for p in peaks {
-            if out.iter().all(|q| (p.x - q.x).abs() >= LABEL_APART / 2) {
-                out.push(p);
-                if out.len() == 6 {
-                    break;
-                }
-            }
-        }
+        out.extend(e);
         out
     }
 
-    /// Fallback label search combining soft-clamped "Elevation" and "Azimuth" strip matches
-    /// across plain, mid-light dipole, and bright/white shadow templates.
-    fn rescue_candidates(&self, area: &Area, ox: i32, oy: i32) -> Vec<(Candidate, f32, f32)> {
-        let x0 = ox + LABEL_SEARCH.0;
+    /// Fallback label search at one look: soft-clamped "Elevation" and "Azimuth" matches across
+    /// plain, mid-light dipole and bright/white shadow templates on the lowest channel, an "Azimuth"
+    /// match standing for the "Elevation" label above it; kept where both labels score well enough.
+    fn rescue_candidates(&self, area: &Area, oy: i32, look: &Look) -> Vec<(Candidate, f32, f32)> {
+        let strip = (LABEL_STRIP.1 - LABEL_STRIP.0) as usize;
         let elev_y0 = oy + LABEL_TOP + LABEL_STRIP.0;
-        let az_y0 = oy + LABEL_TOP + (AZIMUTH_TOP - ELEVATION_TOP) + LABEL_STRIP.0;
-        let mut raw = self.search_clamped_strip(
-            area,
-            x0,
-            elev_y0,
-            [&self.label, &self.label_mid, &self.label_bright],
-            [&self.label_half, &self.label_mid_half, &self.label_bright_half],
-        );
-        let az_peaks = self.search_clamped_strip(
-            area,
-            x0,
-            az_y0,
-            [&self.az, &self.az_mid, &self.az_bright],
-            [&self.az_half, &self.az_mid_half, &self.az_bright_half],
-        );
-        for a in az_peaks {
-            let cx = a.x as f32 + self.az.0.width as f32 / 2.0;
-            let ex = (cx - self.label.0.width as f32 / 2.0).round() as i32;
-            let ey = a.y - (AZIMUTH_TOP - ELEVATION_TOP);
-            raw.push(Candidate { score: a.score, x: ex, y: ey });
+        let az_dy = AZIMUTH_TOP - ELEVATION_TOP;
+        let (min_sd, min) = (LABEL_MIN_STD * 0.6, 0.42);
+        let elev: [(&(Plane, f32), &[f32]); 3] = [(&self.label, &[1.0, -1.0]), (&self.label_mid, &[1.0]), (&self.label_bright, &[1.0])];
+        let az: [(&(Plane, f32), &[f32]); 3] = [(&self.az, &[1.0, -1.0]), (&self.az_mid, &[1.0]), (&self.az_bright, &[1.0])];
+        let (lw, aw) = (self.label.0.width as f32, self.az.0.width as f32);
+        let mut raw: Vec<Candidate> = Vec::new();
+        raw.extend(self.fine_near(area, look.at, FINE_REACH, elev_y0, strip, &elev, true, min_sd, min));
+        let az_at = ((look.at.0 as f32 + lw / 2.0 - aw / 2.0).round() as i32, look.at.1 + az_dy);
+        if let Some(a) = self.fine_near(area, az_at, FINE_REACH, elev_y0 + az_dy, strip, &az, true, min_sd, min) {
+            raw.push(Candidate { score: a.score, x: (a.x as f32 + aw / 2.0 - lw / 2.0).round() as i32, y: a.y - az_dy });
         }
         raw.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.x.cmp(&a.x)));
         let mut dedup: Vec<Candidate> = Vec::new();
@@ -2689,23 +2881,16 @@ impl AimReader {
                 dedup.push(c);
             }
         }
-        let mut scored: Vec<(Candidate, f32, f32)> = dedup
+        dedup
             .into_iter()
             .filter_map(|c| {
                 let elev_sc = self.elev_score_clamped(area, c);
                 let az_sc = self.az_score_inner(area, self.centre(c), c.y as f32, true);
                 let hi = elev_sc.max(az_sc);
                 let lo = elev_sc.min(az_sc);
-                (hi >= 0.52 && (lo >= 0.22 || hi >= 0.65)).then_some((
-                    Candidate { score: elev_sc, ..c },
-                    elev_sc,
-                    az_sc,
-                ))
+                (hi >= 0.52 && (lo >= 0.22 || hi >= 0.65)).then_some((Candidate { score: elev_sc, ..c }, elev_sc, az_sc))
             })
-            .collect();
-        scored.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
-        scored.truncate(4);
-        scored
+            .collect()
     }
 
     /// Both lines decoded under candidate `c`, aligned under one label. With forward-model offsets
@@ -2767,6 +2952,7 @@ impl AimReader {
             anchor_x: cx.round() as i32,
             label_x: c.x,
             cost: (ec + ac).round() as u32,
+            label: c.score,
         })
     }
 
@@ -3444,6 +3630,7 @@ impl AimReader {
                     _ => G_MAX_OTHER,
                 })
                 .sum();
+            let cap = if p.symbols.len() > 1 && p.slots.contains(&'s') { cap.min(G_MAX_SIGN_AND_DIGIT) } else { cap };
             if mine > cap {
                 if debug {
                     eprintln!("  decode: {text} glyph {:?} cost {mine:.1} > {cap}", p.symbols);
@@ -3526,6 +3713,26 @@ impl AimReader {
                 if touches_one {
                     if debug {
                         eprintln!("  decode: {text} in-band noise run x {} w {} ({:.1}) touches '1'", r.x, r.w, noise[i]);
+                    }
+                    return None;
+                }
+            }
+        }
+        // A dot not found is taken to be where the format puts it; a dot dropped between two other
+        // digits says the digits are placed wrong ("+10.13" with its "3" washed out, read as "+1.01").
+        if !picks.iter().any(|p| p.slots.contains(&'.')) {
+            let dot_at = text.find('.').expect("every format has a dot");
+            let ends = |p: &&Pick| (p.slot, runs[p.run].x, runs[p.run].x + runs[p.run].w);
+            let before = picks.iter().filter(|p| p.slot < dot_at).max_by_key(|p| p.slot).as_ref().map(ends);
+            let after = picks.iter().filter(|p| p.slot > dot_at).min_by_key(|p| p.slot).as_ref().map(ends);
+            if let (Some((_, _, from)), Some((_, to, _))) = (before, after) {
+                let astray = |i: usize| {
+                    let r = runs[i];
+                    !used[i] && r.x > x0 && r.x < x1 && (r.x + r.w <= from || r.x >= to) && shape(r.x, r.w).3
+                };
+                if let Some(i) = (0..runs.len()).find(|&i| astray(i)) {
+                    if debug {
+                        eprintln!("  decode: {text} dot at x {} dropped, its place taken as {from}..{to}", runs[i].x);
                     }
                     return None;
                 }
@@ -3725,6 +3932,93 @@ mod tests {
         reader.read(&view, bo)
     }
 
+    /// A readout anywhere along the strip is read in its own place, not beside it: the ammo bar and
+    /// all it shows are found from there. A bar centred on weapon tabs wider than its cells stands
+    /// between the places bars of whole cells have.
+    #[test]
+    fn a_readout_between_the_bars_places_is_read_where_it_stands() {
+        let grounds: [[u8; 3]; 4] = [[42, 46, 40], [120, 118, 104], [226, 205, 163], [235, 240, 246]];
+        let configs = [UiLayout::REFERENCE, UiLayout { width: 1920, height: 1080, dpi: 96 }, UiLayout { width: 2560, height: 1440, dpi: 120 }];
+        for layout in configs {
+            // The anchor beside a readout drawn at a place of its own.
+            let anchor = |cx: f64, ground: [u8; 3]| {
+                let frame = render_synthetic_frame(layout, cx, Some(("+12.34", "105.67")), |_, _| ground);
+                let mut reader = AimReader::with_scale(layout.readout_text());
+                reader.set_shadow_offsets(layout.readout_shadow());
+                // Each search has other shadow offsets.
+                (0..6).find_map(|_| match read_synthetic_frame(&mut reader, layout, &frame) {
+                    AimResult::Read(r) => Some(f64::from(r.anchor_x)),
+                    _ => None,
+                })
+            };
+            let at_place = crate::bar::centred_readout_anchor(4) + f64::from(PLACE_SHIFT);
+            let off = anchor(at_place, grounds[0]).expect("read at a place") - at_place;
+            for ground in grounds {
+                for step in 0..14 {
+                    let cx = at_place + 4.0 * f64::from(step);
+                    let read = anchor(cx, ground).unwrap_or_else(|| panic!("not read at {cx} on {ground:?} at {}x{}", layout.width, layout.height));
+                    assert!((read - cx - off).abs() <= 3.0, "read {:+.0} px beside its place {cx} on {ground:?} at {}x{}", read - cx - off, layout.width, layout.height);
+                }
+            }
+        }
+    }
+
+    /// Far from every place the bar's rule gives (a bar aligned to a side), on white ground too: read
+    /// by the search of the whole strip, each time through other shadow offsets.
+    #[test]
+    fn a_readout_far_from_every_place_is_read_on_white_ground() {
+        for layout in [UiLayout::REFERENCE, UiLayout { width: 1920, height: 1080, dpi: 96 }] {
+            for cx in [450.0, 600.0, 1400.0] {
+                for ground in [[60u8; 3], [235; 3], [252; 3]] {
+                    let frame = render_synthetic_frame(layout, cx, Some(("+12.34", "105.67")), |_, _| ground);
+                    let mut reader = AimReader::with_scale(layout.readout_text());
+                    reader.set_shadow_offsets(layout.readout_shadow());
+                    let read = (0..=60).any(|k| {
+                        reader.set_clock(1_000 + 200 * k);
+                        matches!(read_synthetic_frame(&mut reader, layout, &frame), AimResult::Read(r) if r.elevation_text == "+12.34" && r.azimuth_text == "105.67")
+                    });
+                    assert!(read, "not read in 12 s at {cx} on {ground:?} at {}x{}", layout.width, layout.height);
+                }
+            }
+        }
+    }
+
+    /// The end of the elevation washed out by bright ground, wherever it starts: unread, never the
+    /// digits left put one place off ("+10.13" read as "+1.01").
+    #[test]
+    fn an_elevation_without_its_end_is_not_read_as_a_shorter_one() {
+        let ground = [226u8, 205, 163];
+        let configs = [UiLayout::REFERENCE, UiLayout { width: 1920, height: 1080, dpi: 96 }, UiLayout { width: 2560, height: 1440, dpi: 120 }];
+        let ref_cx = 900.0;
+        for layout in configs {
+            let sim = layout.bottom();
+            let to_screen = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
+            for elevation in ["+10.13", "+31.51", "+24.61"] {
+                let whole = render_synthetic_frame(layout, ref_cx, Some((elevation, "075.82")), |_, _| ground);
+                let mut warm = AimReader::with_scale(layout.readout_text());
+                warm.set_shadow_offsets(layout.readout_shadow());
+                assert!(matches!(read_synthetic_frame(&mut warm, layout, &whole), AimResult::Read(_)), "{elevation} whole");
+                for end in (0..40).step_by(2) {
+                    let mut cut = whole.clone();
+                    let (x0, y0) = to_screen(ref_cx + f64::from(end), f64::from(ELEVATION_TOP) - 4.0);
+                    let (x1, y1) = to_screen(ref_cx + 64.0, f64::from(ELEVATION_TOP) + f64::from(DIGIT_BOTTOM) + 6.0);
+                    for y in y0 as usize..y1 as usize {
+                        for x in x0 as usize..x1 as usize {
+                            let i = (y * layout.width as usize + x) * 3;
+                            cut[i..i + 3].copy_from_slice(&ground);
+                        }
+                    }
+                    let mut reader = AimReader::with_scale(layout.readout_text());
+                    reader.set_shadow_offsets(layout.readout_shadow());
+                    assert!(matches!(read_synthetic_frame(&mut reader, layout, &whole), AimResult::Read(_)));
+                    if let AimResult::Read(r) = read_synthetic_frame(&mut reader, layout, &cut) {
+                        assert_eq!(r.elevation_text, elevation, "cut {end} px right of the middle at {}x{}", layout.width, layout.height);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn readout_reads_bright_white_and_split_backgrounds_without_misreads() {
         let ref_cx = 933.0f64;
@@ -3778,7 +4072,6 @@ mod tests {
                     let frame = render_synthetic_frame(*layout, ref_cx, Some((elev, az)), |x, y| bg(x, y));
                     let mut reader = AimReader::with_scale(layout.readout_text());
                     reader.set_shadow_offsets(layout.readout_shadow());
-                    reader.set_expected(true);
                     let mut res = AimResult::Absent;
                     for _ in 0..4 {
                         res = read_synthetic_frame(&mut reader, *layout, &frame);
@@ -3807,7 +4100,6 @@ mod tests {
             let dark = render_synthetic_frame(*layout, ref_cx, Some(("+12.69", "230.18")), |_, _| [42, 46, 52]);
             let mut reader = AimReader::with_scale(layout.readout_text());
             reader.set_shadow_offsets(layout.readout_shadow());
-            reader.set_expected(true);
             assert!(matches!(read_synthetic_frame(&mut reader, *layout, &dark), AimResult::Read(_)));
             let cliff = render_synthetic_frame(*layout, ref_cx, Some(("+31.51", "231.70")), |x, _| {
                 if x < ref_cx - 4.0 { [252, 252, 252] } else { [42, 46, 40] }
@@ -3827,8 +4119,7 @@ mod tests {
                 let blank = render_synthetic_frame(*layout, ref_cx, None, |x, y| bg(x, y));
                 let mut reader = AimReader::with_scale(layout.readout_text());
                 reader.set_shadow_offsets(layout.readout_shadow());
-                reader.set_expected(true);
-                let res = read_synthetic_frame(&mut reader, *layout, &blank);
+                    let res = read_synthetic_frame(&mut reader, *layout, &blank);
                 assert!(
                     matches!(res, AimResult::Absent),
                     "false positive on blank {bname} {cname}: {res:?}"

@@ -7,7 +7,13 @@
 //! (`<cache>/parts`), a connection that breaks costs its own block only, and a download cut short,
 //! by the program's end too, goes on with the blocks it lacks. Once all are in, the file is put
 //! together, checked as a whole and moved into place.
+//!
+//! Some networks let a connection to the host carry about 25 KB and then nothing more, however often
+//! it is tried: no block comes through. Each block is published a second time in pieces smaller than
+//! that (`pieces/<sha256 of the block>/<number>`, `Cut`), fetched one a connection once the
+//! connections are seen to end so (`State::capped`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
@@ -28,11 +34,18 @@ const MANIFEST_FILE: &str = "world-manifest.json";
 /// Blocks of unfinished downloads, in the cache folder.
 const PARTS_DIR: &str = "parts";
 /// Blocks fetched at once. A connection stalls on its own while others carry on, so a few of them
-/// keep a bad line busy; the blocks are small enough that a slow line still finishes each.
+/// keep a bad line busy; the blocks are small enough that a line that is only slow finishes each.
 const CONNECTIONS: usize = 6;
 /// A download is given up (to be tried again later, from the blocks it has) once this many requests
 /// in a row brought nothing.
 const FRUITLESS: u32 = 2 * CONNECTIONS as u32;
+/// A request that ended with less than this of a longer block may have met a limit on what a
+/// connection carries; `CAPPED` of them in a row, with no block coming whole between, are taken for
+/// one. Where lines just break, one breaks this early about once in five times.
+const CAPPED_UNDER: usize = 64 << 10;
+const CAPPED: u32 = 5;
+/// A piece is asked for this many times before its block goes back to the ones to ask for.
+const PIECE_TRIES: u32 = 4;
 /// The rest after a request that reached no server, so that being offline is not asked about over
 /// and over at once.
 const UNREACHED_REST: Duration = Duration::from_millis(500);
@@ -40,9 +53,21 @@ const UNREACHED_REST: Duration = Duration::from_millis(500);
 const MAX_BLOCK: u64 = 8 << 20;
 const MAX_MANIFEST: u64 = 4 << 20;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Manifest {
+    /// Bytes of a block (a file's last may be shorter) and of its pieces, where it has them.
+    #[serde(default)]
+    block_bytes: Option<u64>,
+    #[serde(default)]
+    piece_bytes: Option<u64>,
     maps: HashMap<String, MapEntry>,
+}
+
+/// How files are cut: blocks of `block` bytes, in pieces of `piece`.
+#[derive(Clone, Copy, Debug)]
+struct Cut {
+    block: u64,
+    piece: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -80,6 +105,17 @@ static ASKING: Mutex<()> = Mutex::new(());
 /// Reference counts for part paths in `parts/` currently held by active downloads, so concurrent
 /// downloads sharing a block hash in the same cache do not remove it while another download still needs it.
 static ACTIVE_PARTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, usize>>> = std::sync::OnceLock::new();
+
+/// The services whose connections were seen to carry only so much this run (`Job::meets_a_cap`).
+static CAPPED_LINES: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
+fn capped_lines() -> MutexGuard<'static, HashSet<String>> {
+    CAPPED_LINES.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn line_is_capped(service: &str) -> bool {
+    capped_lines().contains(service)
+}
 
 fn active_parts() -> MutexGuard<'static, HashMap<PathBuf, usize>> {
     ACTIVE_PARTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -206,9 +242,9 @@ fn cached_manifest(cache: &Path) -> Option<Manifest> {
 fn manifest(cache: &Path, service: &str) -> Result<Manifest, (String, Option<Manifest>)> {
     let connections = Connections::to(service, 1);
     let url = format!("{service}/manifest.json");
-    let bytes = match connections.fetch(&url, MAX_MANIFEST, &|| {}) {
+    let bytes = match connections.fetch(&url, MAX_MANIFEST, &|_| {}) {
         Ok(bytes) => bytes,
-        Err(Failure::Absent(_)) => return Ok(Manifest { maps: HashMap::new() }),
+        Err(Failure::Absent(_)) => return Ok(Manifest::default()),
         Err(e) => return Err((format!("{url}: {e}"), cached_manifest(cache))),
     };
     let parsed = serde_json::from_slice::<Manifest>(&bytes).map_err(|e| e.to_string()).and_then(|m| m.check().map(|()| m));
@@ -226,6 +262,11 @@ impl Manifest {
         let is_sha = |s: &String| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let files = || self.maps.values().flat_map(|m| m.files.values());
         if files().all(|f| is_sha(&f.sha256) && f.blocks.iter().all(is_sha)) { Ok(()) } else { Err("not a manifest of SHA-256 names".to_owned()) }
+    }
+
+    fn cut(&self) -> Option<Cut> {
+        let (block, piece) = (self.block_bytes?, self.piece_bytes?);
+        (piece > 0 && piece < block && block <= MAX_BLOCK).then_some(Cut { block, piece })
     }
 
     /// Removes the blocks left of downloads of files since published anew.
@@ -268,7 +309,7 @@ fn fetch_in(cache: &Path, service: &str, manifest: Result<&Manifest, &(String, O
     if in_place() {
         return Published::Ready { new: false };
     }
-    let result = download(service, &cache.join(PARTS_DIR), entry, &path, urgent);
+    let result = download(service, &cache.join(PARTS_DIR), entry, manifest.cut(), &path, urgent);
     net::note_file(kind, result.is_ok());
     match result {
         Ok(()) => Published::Ready { new: true },
@@ -281,7 +322,12 @@ struct Job {
     service: String,
     parts: PathBuf,
     blocks: Vec<String>,
+    /// The file's size, and how its blocks are cut into pieces where they are.
+    bytes: u64,
+    cut: Option<Cut>,
     connections: Connections,
+    /// For the pieces: each over a connection of its own.
+    singles: Connections,
     urgent: bool,
     state: Mutex<State>,
     changed: Condvar,
@@ -297,6 +343,8 @@ struct State {
     left: usize,
     /// Requests in a row that brought nothing.
     fruitless: u32,
+    /// Those in a row that ended early (`CAPPED_UNDER`), and when the first of them did.
+    early: Option<(u32, Instant)>,
     again: u32,
     /// Why the download was given up.
     failed: Option<String>,
@@ -348,12 +396,20 @@ impl Job {
                 net::give_way();
             }
             let Some((i, request)) = self.next() else { return };
-            let heard = || {
+            let started = Instant::now();
+            let got = Cell::new(0);
+            let heard = |bytes: usize| {
+                got.set(bytes);
                 if let Some(a) = self.state().asked.iter_mut().find(|a| a.request == request) {
                     a.heard = Instant::now();
                 }
             };
-            let result = self.block(&self.blocks[i], &heard);
+            let cut = self.cut.filter(|_| line_is_capped(&self.service));
+            let result = match cut {
+                Some(cut) => self.pieces(i, cut, &|| heard(0)),
+                None => self.connections.fetch(&format!("{}/blocks/{}", self.service, self.blocks[i]), MAX_BLOCK, &heard),
+            };
+            let result = result.and_then(|bytes| self.checked(i, bytes));
             let mut s = self.state();
             s.asked.retain(|a| a.request != request);
             let mut rest = false;
@@ -366,8 +422,16 @@ impl Job {
                     s.arrived[i] = true;
                     s.left -= 1;
                     s.fruitless = 0;
+                    s.early = None;
                     if let Some(transfer) = s.transfer.as_mut() {
                         transfer.add(bytes);
+                    }
+                }
+                Err(_) if self.cut.is_some() && cut.is_none() && self.meets_a_cap(&mut s, got.get(), started) => {
+                    s.fruitless = 0;
+                    if !s.asked.iter().any(|a| a.block == i) {
+                        s.again += 1;
+                        s.waiting.push_back(i);
                     }
                 }
                 Err(e) => {
@@ -390,10 +454,56 @@ impl Job {
         }
     }
 
-    /// Fetches a block and checks it.
-    fn block(&self, sha: &str, heard: &dyn Fn()) -> Result<Vec<u8>, Failure> {
-        let bytes = self.connections.fetch(&format!("{}/blocks/{sha}", self.service), MAX_BLOCK, heard)?;
-        if sha256_hex(&bytes) == sha { Ok(bytes) } else { Err(Failure::Other(format!("block {sha} came damaged"))) }
+    fn checked(&self, i: usize, bytes: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        let sha = &self.blocks[i];
+        if sha256_hex(&bytes) == *sha { Ok(bytes) } else { Err(Failure::Other(format!("block {sha} came damaged"))) }
+    }
+
+    /// Whether a block's request made at `started` that failed after `got` bytes shows, with those
+    /// before it, that the connections carry only so much: from then on this service's blocks are
+    /// fetched in pieces. One made after an earlier one ended has to end early too: the network
+    /// dropping once ends all those under way together.
+    fn meets_a_cap(&self, s: &mut State, got: usize, started: Instant) -> bool {
+        if line_is_capped(&self.service) {
+            return true;
+        }
+        // One that brought nothing at all says neither.
+        match got {
+            0 => {}
+            1..CAPPED_UNDER => s.early = Some(s.early.map_or((1, Instant::now()), |(n, first)| (n + 1, first))),
+            _ => s.early = None,
+        }
+        if !s.early.is_some_and(|(n, first)| n >= CAPPED && started > first) {
+            return false;
+        }
+        log::info!("Published map data: {CAPPED} connections in a row ended early, the last after {:.0} KB: fetching the blocks in pieces, one a connection", got as f64 / 1024.0);
+        capped_lines().insert(self.service.clone());
+        true
+    }
+
+    /// Block `i` from its pieces.
+    fn pieces(&self, i: usize, cut: Cut, heard: &dyn Fn()) -> Result<Vec<u8>, Failure> {
+        let length = self.bytes.saturating_sub(i as u64 * cut.block).min(cut.block);
+        let mut bytes = Vec::with_capacity(length as usize);
+        for k in 0..length.div_ceil(cut.piece) {
+            let url = format!("{}/pieces/{}/{k}", self.service, self.blocks[i]);
+            let mut tries = 1;
+            bytes.extend(loop {
+                match self.singles.fetch(&url, cut.piece, &|_| heard()) {
+                    Ok(piece) => break piece,
+                    Err(e) if tries == PIECE_TRIES || matches!(e, Failure::Absent(_)) => return Err(e),
+                    Err(e) if self.over(i) => return Err(e),
+                    Err(_) => tries += 1,
+                }
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Whether block `i` is no longer needed: here over another connection, or the download over.
+    fn over(&self, i: usize) -> bool {
+        let s = self.state();
+        s.arrived[i] || s.failed.is_some()
     }
 
     /// Puts a block among the parts; its size.
@@ -418,7 +528,7 @@ impl Job {
 }
 
 /// Downloads the blocks of `entry` not among the `parts` yet and puts the file together at `path`.
-fn download(service: &str, parts: &Path, entry: &FileEntry, path: &Path, urgent: bool) -> io::Result<()> {
+fn download(service: &str, parts: &Path, entry: &FileEntry, cut: Option<Cut>, path: &Path, urgent: bool) -> io::Result<()> {
     std::fs::create_dir_all(parts)?;
     let hold = PartsHold::acquire(parts, &entry.blocks);
     let mut arrived = vec![false; entry.blocks.len()];
@@ -439,9 +549,12 @@ fn download(service: &str, parts: &Path, entry: &FileEntry, path: &Path, urgent:
         service: service.to_owned(),
         parts: parts.to_path_buf(),
         blocks: entry.blocks.clone(),
+        bytes: entry.bytes,
+        cut,
         connections: Connections::to(service, CONNECTIONS),
+        singles: Connections::to(service, 0),
         urgent,
-        state: Mutex::new(State { waiting, asked: Vec::new(), arrived, left, fruitless: 0, again: 0, failed: None, transfer: Some(transfer) }),
+        state: Mutex::new(State { waiting, asked: Vec::new(), arrived, left, fruitless: 0, early: None, again: 0, failed: None, transfer: Some(transfer) }),
         changed: Condvar::new(),
     });
     // Threads of their own, not joined: one stalling on a block another has brought may take its
@@ -525,26 +638,35 @@ mod tests {
     struct Service {
         url: String,
         asked: Arc<Mutex<Vec<String>>>,
+        /// Connections made.
+        connections: Arc<AtomicU64>,
         stop: Arc<AtomicBool>,
     }
 
     impl Service {
         /// Answers by `answer(path, times asked before)`, connections kept open as a real one does.
         fn start(answer: impl Fn(&str, usize) -> Answer + Send + Sync + 'static) -> Self {
+            Self::carrying(usize::MAX, answer)
+        }
+
+        /// As `start`, a connection carrying `most` bytes and then ending, whatever is asked on it.
+        fn carrying(most: usize, answer: impl Fn(&str, usize) -> Answer + Send + Sync + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let (asked, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
-            let (answer, log, ended) = (Arc::new(answer), asked.clone(), stop.clone());
+            let connections = Arc::new(AtomicU64::new(0));
+            let (answer, log, ended, count) = (Arc::new(answer), asked.clone(), stop.clone(), connections.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     if ended.load(Ordering::Relaxed) {
                         return;
                     }
+                    count.fetch_add(1, Ordering::Relaxed);
                     let (answer, log, ended) = (answer.clone(), log.clone(), ended.clone());
-                    std::thread::spawn(move || serve(stream, &*answer, &log, &ended));
+                    std::thread::spawn(move || serve(stream, most, &*answer, &log, &ended));
                 }
             });
-            Self { url, asked, stop }
+            Self { url, asked, connections, stop }
         }
 
         fn asked(&self) -> Vec<String> {
@@ -559,7 +681,7 @@ mod tests {
         }
     }
 
-    fn serve(stream: TcpStream, answer: &dyn Fn(&str, usize) -> Answer, log: &Mutex<Vec<String>>, ended: &AtomicBool) {
+    fn serve(stream: TcpStream, mut most: usize, answer: &dyn Fn(&str, usize) -> Answer, log: &Mutex<Vec<String>>, ended: &AtomicBool) {
         let mut reader = BufReader::new(stream);
         loop {
             let mut first = String::new();
@@ -580,7 +702,13 @@ mod tests {
             let head = |n: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n");
             match answer(&path, before) {
                 Answer::Whole(body) => {
-                    let _ = out.write_all(head(body.len()).as_bytes()).and_then(|()| out.write_all(&body));
+                    let mut all = head(body.len()).into_bytes();
+                    all.extend(body);
+                    let _ = out.write_all(&all[..all.len().min(most)]);
+                    if all.len() > most {
+                        return;
+                    }
+                    most -= all.len();
                 }
                 Answer::Cut(body) => {
                     let _ = out.write_all(head(body.len()).as_bytes()).and_then(|()| out.write_all(&body[..body.len() / 2]));
@@ -611,7 +739,7 @@ mod tests {
     }
 
     fn publishing(files: &[(&str, &[u8])]) -> Manifest {
-        Manifest { maps: files.iter().map(|(slug, data)| ((*slug).to_owned(), MapEntry { files: HashMap::from([("world.bin".to_owned(), entry(data))]) })).collect() }
+        Manifest { block_bytes: Some(BLOCK as u64), piece_bytes: None, maps: files.iter().map(|(slug, data)| ((*slug).to_owned(), MapEntry { files: HashMap::from([("world.bin".to_owned(), entry(data))]) })).collect() }
     }
 
     /// The block a path asks for.
@@ -725,6 +853,77 @@ mod tests {
         // Block 2 came over the second connection while its first still hung: not asked for again.
         let times = |i: usize| service.asked().iter().filter(|p| p.ends_with(&sha256_hex(&data[i * BLOCK..(i + 1) * BLOCK]))).count();
         assert_eq!((0..8).map(times).collect::<Vec<_>>(), [1, 1, 2, 1, 1, 3, 1, 1]);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// A network that lets a connection carry 700 bytes: no block of 1000 comes through, every
+    /// piece of 300 does, one a connection.
+    #[test]
+    fn where_connections_carry_only_so_much_the_blocks_come_in_pieces() {
+        const PIECE: usize = 300;
+        // The last block is shorter, and still too long for one connection with its head.
+        let data = file(8, 9 * BLOCK + 690);
+        let manifest = Manifest { piece_bytes: Some(PIECE as u64), ..publishing(&[("hill", &data), ("lake", &data)]) };
+        let cache = cache("capped");
+        let all = data.clone();
+        let service = Service::carrying(700, move |path, _| {
+            let piece = path.strip_prefix("/pieces/").and_then(|p| p.split_once('/')).map(|(sha, k)| (sha.to_owned(), k.parse::<usize>().unwrap()));
+            match piece {
+                Some((sha, k)) => block_of(&all, &format!("/blocks/{sha}")).and_then(|(_, b)| b.chunks(PIECE).nth(k).map(|p| Answer::Whole(p.to_vec()))).unwrap_or(Answer::None404),
+                None => block_of(&all, path).map_or(Answer::None404, |(_, b)| Answer::Whole(b)),
+            }
+        });
+        assert_eq!(get(&cache, &service, &manifest, "hill"), Published::Ready { new: true });
+        assert_eq!(std::fs::read(cache.join("hill/world.bin")).unwrap(), data);
+        // Each piece once: 9 blocks of 4 and a last of 3.
+        let pieces = |s: &Service| s.asked().iter().filter(|p| p.starts_with("/pieces/")).count();
+        assert_eq!(service.asked().iter().filter(|p| p.starts_with("/pieces/")).collect::<HashSet<_>>().len(), 9 * 4 + 3);
+        // The next file goes in pieces from the start.
+        let before = service.asked().len();
+        assert_eq!(get(&cache, &service, &manifest, "lake"), Published::Ready { new: true });
+        assert!(service.asked()[before..].iter().all(|p| p.starts_with("/pieces/")), "{:?}", &service.asked()[before..]);
+        assert!(service.connections.load(Ordering::Relaxed) >= pieces(&service) as u64, "a connection for each piece");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// The network dropping as a download starts cuts all its connections at once: no sign of a line
+    /// that carries only so much.
+    #[test]
+    fn connections_cut_all_together_keep_to_the_blocks() {
+        let data = file(10, 14 * BLOCK);
+        let manifest = Manifest { piece_bytes: Some(300), ..publishing(&[("hill", &data)]) };
+        let cache = cache("dropped");
+        let all = data.clone();
+        let (asked, under_way) = (AtomicU64::new(0), std::sync::Barrier::new(CONNECTIONS));
+        let service = Service::start(move |path, _| match block_of(&all, path) {
+            Some((_, b)) if asked.fetch_add(1, Ordering::Relaxed) < CONNECTIONS as u64 => {
+                under_way.wait();
+                Answer::Cut(b)
+            }
+            Some((_, b)) => Answer::Whole(b),
+            None => Answer::None404,
+        });
+        assert_eq!(get(&cache, &service, &manifest, "hill"), Published::Ready { new: true });
+        assert!(service.asked().iter().all(|p| p.starts_with("/blocks/")), "{:?}", service.asked());
+        assert_eq!(std::fs::read(cache.join("hill/world.bin")).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// Lines that break now and then keep fetching whole blocks, pieces published or not.
+    #[test]
+    fn a_line_that_breaks_now_and_then_keeps_to_the_blocks() {
+        let data = file(9, 12 * BLOCK);
+        let manifest = Manifest { piece_bytes: Some(300), ..publishing(&[("hill", &data)]) };
+        let cache = cache("breaking");
+        let all = data.clone();
+        let service = Service::start(move |path, before| match block_of(&all, path) {
+            Some((i, b)) if i % 4 == 1 && before == 0 => Answer::Cut(b),
+            Some((_, b)) => Answer::Whole(b),
+            None => Answer::None404,
+        });
+        assert_eq!(get(&cache, &service, &manifest, "hill"), Published::Ready { new: true });
+        assert!(service.asked().iter().all(|p| p.starts_with("/blocks/")));
+        assert_eq!(std::fs::read(cache.join("hill/world.bin")).unwrap(), data);
         let _ = std::fs::remove_dir_all(&cache);
     }
 

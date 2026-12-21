@@ -52,9 +52,18 @@ pub struct GunnerScene<'a> {
     pub has_rangefinder: bool,
     pub notice_pill: Option<&'a str>,
     pub hdr_amber: bool,
+    /// The "Action bar color" setting (`super::AMBER` by default).
+    pub primary: [f64; 3],
     pub text_factor: f64,
     pub scoreboard_cover: bool,
     pub collapsed_under_map: bool,
+    /// The "Weapon selection layout" setting at Vertical: the weapon's box in a column right of the
+    /// bar, with `next_weapon` (and the C key above) when the vehicle has another.
+    pub weapon_column: bool,
+    pub next_weapon: Option<&'a str>,
+    /// The width (game units) of the row the weapon's name stands in where it is wider than the
+    /// cells: the bar is centred on it, its cells from its left end.
+    pub name_row: Option<f64>,
 }
 
 impl<'a> GunnerScene<'a> {
@@ -69,11 +78,53 @@ impl<'a> GunnerScene<'a> {
             has_rangefinder: true,
             notice_pill: None,
             hdr_amber: false,
+            primary: super::AMBER,
             text_factor: 1.0,
             scoreboard_cover: false,
             collapsed_under_map: false,
+            weapon_column: false,
+            next_weapon: None,
+            name_row: None,
         }
     }
+}
+
+/// The weapon's box in its column right of the bar (`bar_right`, reference x of the last cell's
+/// right edge): 4 units right of it, level with the cells' bottom; 26 units high, the name left at 9
+/// units in a box 18 units wider than it. With another weapon the current box stands 30 units
+/// higher, the next one dimmed under it and the C key's tab above.
+fn draw_weapon_column(buf: &mut [u8], layout: UiLayout, scene: &GunnerScene<'_>, weapon: &str, bar_right: f64, stroke_f: f64) {
+    let (w, h) = (layout.width, layout.height);
+    let sim = layout.bottom();
+    let s = layout.hud_scale();
+    let to_s = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
+    let l12 = layout.text_line_at(12.0, scene.text_factor) as i32;
+    let left = bar_right + 4.0 * UNIT;
+    let tab = |name: &str, bottom: f64| {
+        let drawn = GameFont::get().text(Weight::Regular, name, l12, 0).expect("weapon font");
+        let (x0, y0) = to_s(left, bottom - 26.0 * UNIT);
+        let (x1, y1) = to_s(left + drawn.width as f64 / s + 18.0 * UNIT, bottom);
+        let (tx, _) = to_s(left + 9.0 * UNIT, bottom);
+        (x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32, tx.round() as i32)
+    };
+    let current_bottom = if scene.next_weapon.is_some() { CELL_BOTTOM - 30.0 * UNIT } else { CELL_BOTTOM };
+    if let Some(next) = scene.next_weapon {
+        let (x0, y0, x1, y1, tx) = tab(next, CELL_BOTTOM);
+        fill_rect(buf, w, h, x0, y0, x1, y1, [10.0, 13.0, 15.0], 0.216);
+        stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, [255.0, 255.0, 255.0], 0.23);
+        super::draw_text_left_box(buf, w, h, Weight::Regular, next, l12, tx, y0, y1, [255.0, 255.0, 255.0], 0.72, true);
+        let (cx0, cy0) = to_s(left, current_bottom - 26.0 * UNIT - 31.0 * UNIT);
+        let (cx1, cy1) = to_s(left + 28.0 * UNIT, current_bottom - 26.0 * UNIT - 9.0 * UNIT);
+        let (cx0, cy0, cx1, cy1) = (cx0.round() as i32, cy0.round() as i32, cx1.round() as i32, cy1.round() as i32);
+        fill_rect(buf, w, h, cx0, cy0, cx1, cy1, [10.0, 13.0, 15.0], 0.42);
+        stroke_rect_aa(buf, w, h, cx0, cy0, cx1, cy1, stroke_f, [255.0, 255.0, 255.0], 0.22);
+        draw_text_centred_box(buf, w, h, Weight::Regular, "C", layout.text_line_at(14.0, scene.text_factor) as i32, cx0, cy0, cx1, cy1, [255.0, 255.0, 255.0], 0.9, true);
+    }
+    let (x0, y0, x1, y1, tx) = tab(weapon, current_bottom);
+    let frame = if scene.hdr_amber { [255.0, 255.0, 106.0] } else { scene.primary };
+    fill_rect(buf, w, h, x0, y0, x1, y1, [10.0, 13.0, 15.0], 0.66);
+    stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, frame, 1.0);
+    super::draw_text_left_box(buf, w, h, Weight::Regular, weapon, l12, tx, y0, y1, [255.0, 255.0, 255.0], 1.0, true);
 }
 
 fn draw_collapse_button(
@@ -194,7 +245,7 @@ pub fn draw_gunner_scene(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank,
     let to_s = |rx: f64, ry: f64| if layout.is_reference() { (rx, ry) } else { sim.to_client((rx, ry)) };
     let total_cells = scene.slots.len() + usize::from(scene.has_rangefinder);
     let bar_w = if total_cells > 0 { total_cells as f64 * CELL_PITCH - 4.0 } else { 0.0 };
-    let first_cell_x = (1280.0 - bar_w / 2.0).round();
+    let first_cell_x = (1280.0 - scene.name_row.map_or(bar_w, |row| bar_w.max(row * UNIT)) / 2.0).round();
     let ref_cx = first_cell_x - (48.0 * UNIT - 3.6);
     let stroke_f = (layout.dpi as f64 / 96.0).max(1.0);
     let tf = scene.text_factor;
@@ -216,14 +267,17 @@ pub fn draw_gunner_scene(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank,
 
     // 2. Weapon box above the first cell (shifted down 103 ref px when collapsed under full map).
     let wbox_top = if scene.collapsed_under_map { WEAPON_BOX_TOP + 103.0 } else { WEAPON_BOX_TOP };
-    if let Some(weapon) = scene.weapon {
+    if let Some(weapon) = scene.weapon.filter(|_| scene.weapon_column) {
+        draw_weapon_column(buf, layout, scene, weapon, first_cell_x + bar_w, stroke_f);
+    }
+    if let Some(weapon) = scene.weapon.filter(|_| !scene.weapon_column) {
         let l12 = layout.text_line_at(12.0, tf) as i32;
         let w_drawn = GameFont::get().text(Weight::Regular, weapon, l12, 0).expect("weapon font");
         let box_w_ref = (w_drawn.width as f64 / s + 28.0).max(118.0);
         let (wl, wt) = to_s(first_cell_x, wbox_top);
         let (wr, wb) = to_s(first_cell_x + box_w_ref, wbox_top + WEAPON_BOX_HEIGHT);
         let (wx0, wy0, wx1, wy1) = (wl.round() as i32, wt.round() as i32, wr.round() as i32, wb.round() as i32);
-        let amber = if scene.hdr_amber { [255.0, 255.0, 106.0] } else { [240.0, 183.0, 74.0] };
+        let amber = if scene.hdr_amber { [255.0, 255.0, 106.0] } else { scene.primary };
         fill_rect(buf, w, h, wx0, wy0, wx1, wy1, [10.0, 13.0, 15.0], 0.66);
         stroke_rect_aa(buf, w, h, wx0, wy0, wx1, wy1, stroke_f, amber, 1.0);
         draw_text_centred_box(buf, w, h, Weight::Regular, weapon, l12, wx0, wy0, wx1, wy1, [255.0, 255.0, 255.0], 1.0, true);
@@ -241,14 +295,29 @@ pub fn draw_gunner_scene(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank,
                 let (cr, hb) = to_s(cx_ref + CELL_WIDTH, 1322.0);
                 let (x0, y0, x1, y1) = (cl.round() as i32, ht.round() as i32, cr.round() as i32, hb.round() as i32);
                 if selected {
-                    fill_rect(buf, w, h, x0, y0, x1, y1, [240.0, 183.0, 74.0], 0.98);
-                    stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, [240.0, 183.0, 74.0], 1.0);
-                    draw_text_centred_box(buf, w, h, Weight::Regular, &(i + 1).to_string(), l_hdr, x0, y0, x1, y1, [26.0, 18.0, 5.0], 1.0, false);
+                    fill_rect(buf, w, h, x0, y0, x1, y1, scene.primary, 0.98);
+                    stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, scene.primary, 1.0);
+                    draw_text_centred_box(buf, w, h, Weight::Regular, &(i + 1).to_string(), l_hdr, x0, y0, x1, y1, super::text_on(scene.primary), 1.0, false);
                 } else {
                     fill_rect(buf, w, h, x0, y0, x1, y1, [10.0, 13.0, 15.0], 0.78);
                     stroke_rect_aa(buf, w, h, x0, y0, x1, y1, 1.0 * s, [255.0, 255.0, 255.0], 0.22);
                     draw_text_centred_box(buf, w, h, Weight::Regular, &(i + 1).to_string(), l_hdr, x0, y0, x1, y1, [255.0, 255.0, 255.0], 0.85, true);
                 }
+            }
+            // The rangefinder's cell folds to its key, left, and its reading, right ("V — m").
+            if scene.has_rangefinder {
+                let cx_ref = first_cell_x + scene.slots.len() as f64 * CELL_PITCH;
+                let (cl, ht) = to_s(cx_ref, 1294.0);
+                let (cr, hb) = to_s(cx_ref + CELL_WIDTH, 1322.0);
+                let (x0, y0, x1, y1) = (cl.round() as i32, ht.round() as i32, cr.round() as i32, hb.round() as i32);
+                fill_rect(buf, w, h, x0, y0, x1, y1, [10.0, 13.0, 15.0], 0.78);
+                stroke_rect_aa(buf, w, h, x0, y0, x1, y1, 1.0 * s, [255.0, 255.0, 255.0], 0.22);
+                let (kl, _) = to_s(cx_ref + 8.0 * UNIT, 1294.0);
+                let (kr, _) = to_s(cx_ref + 20.0 * UNIT, 1294.0);
+                draw_text_centred_box(buf, w, h, Weight::Regular, "V", l_hdr, kl.round() as i32, y0, kr.round() as i32, y1, [255.0, 255.0, 255.0], 0.85, true);
+                let (vl, _) = to_s(cx_ref + CELL_WIDTH - 34.0 * UNIT, 1294.0);
+                let (vr, _) = to_s(cx_ref + CELL_WIDTH - 4.0 * UNIT, 1294.0);
+                draw_text_centred_box(buf, w, h, Weight::Regular, "— m", l_hdr, vl.round() as i32, y0, vr.round() as i32, y1, [235.0, 240.0, 244.0], 0.85, true);
             }
         } else {
             draw_collapse_button(buf, w, h, s, &to_s, first_cell_x + bar_w, HEADER_TOP - 5.0);
@@ -263,10 +332,10 @@ pub fn draw_gunner_scene(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank,
                 let (_, cb) = to_s(cx_ref + CELL_WIDTH, CELL_BOTTOM);
                 let (x0, y0, x1, yh, y1) = (cl.round() as i32, ht.round() as i32, cr.round() as i32, hb.round() as i32, cb.round() as i32);
                 if selected {
-                    fill_rect(buf, w, h, x0, y0, x1, yh, [240.0, 183.0, 74.0], 0.98);
+                    fill_rect(buf, w, h, x0, y0, x1, yh, scene.primary, 0.98);
                     fill_rect(buf, w, h, x0, yh + 1, x1, y1, [10.0, 13.0, 15.0], 0.66);
-                    stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, [240.0, 183.0, 74.0], 1.0);
-                    draw_text_centred_box(buf, w, h, Weight::Regular, &(i + 1).to_string(), l_hdr, x0, y0, x1, yh, [26.0, 18.0, 5.0], 1.0, false);
+                    stroke_rect_aa(buf, w, h, x0, y0, x1, y1, stroke_f, scene.primary, 1.0);
+                    draw_text_centred_box(buf, w, h, Weight::Regular, &(i + 1).to_string(), l_hdr, x0, y0, x1, yh, super::text_on(scene.primary), 1.0, false);
                 } else if ready {
                     fill_rect(buf, w, h, x0, y0, x1, yh, [10.0, 13.0, 15.0], 0.60);
                     fill_rect(buf, w, h, x0, yh + 1, x1, y1, [10.0, 13.0, 15.0], 0.32);

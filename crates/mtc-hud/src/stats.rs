@@ -26,19 +26,24 @@ pub fn name_this_thread(name: &str) {
     }
 }
 
-/// Cycles per second of the cycle counter (it runs at a fixed rate), from a busy loop at the first
-/// call.
+/// Cycles per second of the counter the threads' cycles are counted in: the processor's time stamp
+/// counter, which runs at a fixed rate whether this thread is on a core or not, over 100 ms at the
+/// first call. Counting this thread's own cycles in that time instead comes out low on a busy
+/// machine, which takes the thread off its core meanwhile, and every CPU figure as much too high.
 fn cycle_hz() -> f64 {
     static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *HZ.get_or_init(|| {
-        let start_cycles = this_thread_cycles();
-        let start = Instant::now();
-        let mut x = 0u64;
-        while start.elapsed() < Duration::from_millis(100) {
-            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
-        }
-        (this_thread_cycles() - start_cycles) as f64 / start.elapsed().as_secs_f64()
-    })
+    *HZ.get_or_init(measure_cycle_hz)
+}
+
+fn measure_cycle_hz() -> f64 {
+    let (start, ticks) = (Instant::now(), time_stamp());
+    std::thread::sleep(Duration::from_millis(100));
+    (time_stamp() - ticks) as f64 / start.elapsed().as_secs_f64()
+}
+
+fn time_stamp() -> u64 {
+    // SAFETY: reads a counter every x86-64 processor has.
+    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 fn this_thread_cycles() -> u64 {
@@ -606,5 +611,55 @@ impl Stats {
             ..Self::with(watch, threads)
         };
         Some(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::SetThreadAffinityMask;
+
+    /// Cycles a busy thread was counted over 100 ms of time, as a rate.
+    fn own_cycle_rate() -> f64 {
+        let (start, cycles) = (Instant::now(), this_thread_cycles());
+        while start.elapsed() < Duration::from_millis(100) {
+            std::hint::spin_loop();
+        }
+        (this_thread_cycles() - cycles) as f64 / start.elapsed().as_secs_f64()
+    }
+
+    /// Threads' cycles are counted at the time stamp counter's rate, which a core shared with
+    /// other busy threads does not change, while a thread's own count falls with its share.
+    #[test]
+    fn the_cycle_rate_holds_on_a_busy_core() {
+        let free = (0..5).map(|_| own_cycle_rate()).fold(0.0, f64::max);
+        let rate = measure_cycle_hz();
+        // Other tests run beside this one: a free core all the time is not certain.
+        assert!((0.5..1.05).contains(&(free / rate)), "a thread alone on a core: {free:.3e}, the counter {rate:.3e}");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let core = || unsafe { SetThreadAffinityMask(GetCurrentThread(), 1) };
+        let others: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    core();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let (shared, busy) = std::thread::spawn(move || {
+            core();
+            std::thread::sleep(Duration::from_millis(50));
+            (own_cycle_rate(), measure_cycle_hz())
+        })
+        .join()
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        others.into_iter().for_each(|t| t.join().unwrap());
+        println!("alone {free:.3e}, sharing a core {shared:.3e}, the counter {rate:.3e} and {busy:.3e}");
+        assert!((busy / rate - 1.0).abs() < 0.01, "{busy:.3e} against {rate:.3e}");
+        assert!(shared < 0.8 * rate, "the core was not shared: {shared:.3e} of {rate:.3e}");
     }
 }

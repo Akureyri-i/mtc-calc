@@ -22,6 +22,11 @@ const FOREIGN_WITHIN_MS: u64 = 10_000;
 /// translated-label checks stop for the rest of the run.
 const ENGLISH_CONFIRM_READS: u32 = 5;
 const ENGLISH_CONFIRM_GAP_MS: u64 = 250;
+/// A reading counts as made under English labels when its "Elevation" label matched this well
+/// (`AimReading::label`): the digits are not translated and read under translated labels too, whose
+/// match stays near 0.5, while English ones matched 0.55 or better in 98.7 % of the recordings'
+/// readings.
+pub const ENGLISH_LABEL_MIN: f32 = 0.55;
 /// The translated labels are looked for at most this often, while the readout is not read.
 pub const FOREIGN_CHECK_MS: u64 = 1_000;
 
@@ -105,7 +110,8 @@ pub struct Seen {
     pub readout_missing: bool,
     pub map_data_failed: bool,
     pub map_unknown: bool,
-    /// The readout was read this frame (English labels, including reused cached reads).
+    /// The readout was read this frame under its English labels (`ENGLISH_LABEL_MIN`), including
+    /// reused cached reads.
     pub readout_read: bool,
     /// The readout was freshly decoded this frame (not reused from the skip cache).
     pub readout_fresh: bool,
@@ -122,6 +128,8 @@ pub struct StatusWatch {
     /// Distinct fresh English angle readout frames decoded in this run, and the last one's time.
     english_reads: u32,
     last_english_ms: Option<u64>,
+    /// The last reading under the English label, a standing one's repeats included.
+    english_seen_ms: Option<u64>,
     not_english: bool,
     /// Per problem (`Problem::ALL` order): times it came up, times it went away again.
     shown: [u32; 5],
@@ -150,6 +158,7 @@ impl StatusWatch {
     /// The problems this frame; returns them, logging and counting the ones that came up or went.
     pub fn update(&mut self, seen: Seen) {
         if seen.readout_read {
+            self.english_seen_ms = Some(seen.now_ms);
             if seen.readout_fresh
                 && self.last_english_ms.is_none_or(|t| seen.now_ms.saturating_sub(t) >= ENGLISH_CONFIRM_GAP_MS)
             {
@@ -206,6 +215,11 @@ impl StatusWatch {
 
     pub fn not_english(&self) -> bool {
         self.not_english
+    }
+
+    /// The readout read under its English label in the last `within_ms`.
+    pub fn english_lately(&self, now_ms: u64, within_ms: u64) -> bool {
+        self.english_seen_ms.is_some_and(|t| now_ms.saturating_sub(t) <= within_ms)
     }
 
     /// True once enough English readout frames have been read in this run to rule out a

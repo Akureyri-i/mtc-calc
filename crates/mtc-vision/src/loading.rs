@@ -24,6 +24,17 @@ pub const CARD_PITCH: f64 = 146.67;
 const CARD_HALF_WIDTH: f64 = 70.75;
 /// Client y of the number row's top and bottom frame lines (gunner seat).
 const NUMBER_ROW: (i32, i32) = (873, 899);
+/// Client y of the cards' bottom line (gunner seat).
+const CARD_BOTTOM: i32 = 1131;
+/// Between two cards the ground shows through a gap about 5 px wide, each card's side line about
+/// 2 px from its middle; a card's middle is its translucent dark fill, with a glyph or icon across
+/// some rows. A side line is brighter than the card this many px further in by `LINE_CONTRAST`;
+/// one at a place read as a card's middle, down this share of the rows from the number row to the
+/// cards' bottom, puts the place between two cards or just outside one (on recordings a card's
+/// side line shows down at least 0.9 of them, and a card's middle at most 0.57 on one side).
+const GAP_SIDE: [i32; 3] = [1, 2, 3];
+const GAP_INSIDE: i32 = 3;
+const MIN_SIDE_ROWS: f64 = 0.8;
 /// Client y of the charge panel's top line and the height of one charge row (gunner seat).
 const CHARGE_TOP: f64 = 751.0;
 const CHARGE_ROW: f64 = 38.5;
@@ -31,6 +42,11 @@ const CHARGE_ROW: f64 = 38.5;
 /// lower still (the on-foot hotbar below it).
 pub const LOADER_SHIFT: i32 = 150;
 pub const DISMOUNTED_SHIFT: i32 = 191;
+/// The gunner's menu over a folded bar (the game's "Keep action bar expanded while loading" off,
+/// or the bar collapsed with its button): the bar's cells shrink to their headers, 65 of the game's
+/// units (103.7 px at the reference), and everything above them comes down as much; the rows land on
+/// either whole pixel.
+pub const FOLDED_SHIFTS: [i32; 2] = [104, 103];
 /// A frame line is this much brighter (channel mean) than the pixels two rows away.
 const LINE_CONTRAST: i32 = 12;
 /// Bright ground behind the UI: each channel at least this (the snow on Arctic Airbase is about
@@ -226,6 +242,21 @@ pub const WEAPON_BOX_FIND_REACH: i32 = 40;
 /// least this share of the top line's span.
 const WEAPON_BOX_BOTTOM_SLACK: i32 = 2;
 const WEAPON_BOX_BOTTOM_SPAN: f32 = 0.8;
+/// With the game's "Weapon selection layout" set to Vertical the weapon box stands in a column
+/// right of the bar instead: its left frame line `COLUMN_GAP` px right of the last cell's right
+/// edge (4 units), within `COLUMN_GAP_SLACK`; its top frame line at the first of `COLUMN_BOX_TOPS`
+/// with one weapon, at the second with several (the next one's box under it, level with the cells'
+/// bottom); `COLUMN_BOX_HEIGHT` high (26 units against the bar's 22); names up to
+/// `COLUMN_BOX_WIDEST` wide. It does not move with the bar's fold or under the full map.
+pub const COLUMN_GAP: i32 = 6;
+const COLUMN_GAP_SLACK: i32 = 4;
+const COLUMN_BOX_TOPS: [i32; 2] = [1280, 1232];
+const COLUMN_BOX_HEIGHT: i32 = 42;
+pub const COLUMN_BOX_WIDEST: i32 = 480;
+/// The name starts 9 units (14 px) in from the box's left frame line: the text rect starts this
+/// far in, clear of the frame, which a bright backdrop under a thick high-scaling stroke otherwise
+/// reads as a leading "i".
+const COLUMN_TEXT_INSET: i32 = 8;
 /// Loader's weapon label: centred in the strip under the cards or the simplified bar (client y);
 /// dimmer under the simplified bar. On foot the strip is `DISMOUNTED_SHIFT - LOADER_SHIFT` lower.
 const LOADER_LABEL: (i32, i32, i32, i32) = (1000, 1294, 1560, 1314);
@@ -307,6 +338,9 @@ pub struct Card {
 pub struct Menu {
     pub seat: MenuSeat,
     pub cards: Vec<Card>,
+    /// Rows (reference px) the menu stands below the gunner's over the open bar: the seat's
+    /// (`LOADER_SHIFT`, `DISMOUNTED_SHIFT`) or a folded bar's (`FOLDED_SHIFTS`).
+    pub shift: i32,
 }
 
 /// Frame x of the midline of card `i` of `n`.
@@ -314,13 +348,9 @@ pub fn card_centre(i: usize, n: usize) -> f64 {
     CARD_CENTRE_X + CARD_PITCH * (i as f64 - (n as f64 - 1.0) / 2.0)
 }
 
-/// Client y of the middle of the `charge` row on the cards of a menu in `seat`.
-pub fn charge_row_centre(seat: MenuSeat, charge: Charge) -> f64 {
-    let shift = match seat {
-        MenuSeat::Gunner => 0,
-        MenuSeat::Loader => LOADER_SHIFT,
-        MenuSeat::Dismounted => DISMOUNTED_SHIFT,
-    };
+/// Client y of the middle of the `charge` row on the cards of a menu `shift` rows below the
+/// gunner's (`Menu::shift`).
+pub fn charge_row_centre(shift: i32, charge: Charge) -> f64 {
     let k = CHARGES.iter().position(|&c| c == charge).unwrap_or(0) as f64;
     f64::from(shift) + CHARGE_TOP + CHARGE_ROW * (k + 0.5)
 }
@@ -359,6 +389,14 @@ fn line_share(view: &FrameView, x0: i32, x1: i32, y: i32, inside: i32) -> f64 {
     share(y - 1).max(share(y)).max(share(y + 1))
 }
 
+/// Share of `x0..x1` on frame row `y` (±1) brighter than two rows away on the card's side,
+/// whatever the ground on the other side: `line_share` without its test there, which misses a line
+/// over ground a little darker than it, for boxes known to be there.
+fn edge_share(view: &FrameView, x0: i32, x1: i32, y: i32, inside: i32) -> f64 {
+    let share = |y: i32| (x0..x1).filter(|&x| mean(view.px(x, y)) > mean(view.px(x, y + 2 * inside)) + LINE_CONTRAST).count() as f64 / f64::from((x1 - x0).max(1));
+    share(y - 1).max(share(y)).max(share(y + 1))
+}
+
 /// A pixel of bright ground behind the UI (snow, sky): its lowest channel above this.
 fn bright_ground(p: [u8; 3]) -> bool {
     p[0].min(p[1]).min(p[2]) >= BRIGHT_GROUND
@@ -367,9 +405,12 @@ fn bright_ground(p: [u8; 3]) -> bool {
 /// A pixel of the action-bar colour's fill (the selected charge row, the loaded slot's header):
 /// amber, about (228, 176, 72). Bright and warm rather than a narrow band of levels, so a picture
 /// made brighter still counts: Windows HDR captured as 8 bits lifts it to (255, 255, 106).
-fn is_selected_fill(p: [u8; 3]) -> bool {
-    let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-    r > 200 && g >= 150 && b < 130 && r + g - 2 * b >= 220 && r >= g - 8
+/// Another "Action bar color" (`ui_color`): that colour.
+fn is_selected_fill(colour: Option<&crate::ui_color::Custom>, p: [u8; 3]) -> bool {
+    match colour {
+        Some(c) => c.is_fill(p),
+        None => crate::ui_color::amber_fill(p),
+    }
 }
 
 /// Countdown bar pixel: neutral (black, grey, white), green (r = b) or red and cyan (g = b) fill.
@@ -381,42 +422,184 @@ fn bar_pixel(p: [u8; 3]) -> bool {
 
 /// The ammo cards, if a loading menu is open.
 pub fn read_menu(view: &FrameView, client_origin: (i32, i32)) -> Option<Menu> {
-    let (ox, oy) = client_origin;
-    for (seat, shift) in [(MenuSeat::Gunner, 0), (MenuSeat::Loader, LOADER_SHIFT), (MenuSeat::Dismounted, DISMOUNTED_SHIFT)] {
-        let rows = (oy + NUMBER_ROW.0 + shift, oy + NUMBER_ROW.1 + shift);
-        // The widest menu's number row (a read-back region holds just the menu).
-        let (left, right) = (ox + menu_left(MAX_SLOTS) as i32, ox + (card_centre(MAX_SLOTS - 1, MAX_SLOTS) + CARD_HALF_WIDTH) as i32 + 1);
-        if !view.covers(left, rows.0 - 3, right - left, rows.1 - rows.0 + 7) {
-            continue;
+    read_menu_at(view, client_origin, &[(MenuSeat::Gunner, 0), (MenuSeat::Loader, LOADER_SHIFT), (MenuSeat::Dismounted, DISMOUNTED_SHIFT)])
+}
+
+/// The gunner's menu over the bar folded to its headers (`FOLDED_SHIFTS` lower): looked for only
+/// with the bar seen folded, as a vehicle's level edges there can pass for a card's number row.
+pub fn read_folded_menu(view: &FrameView, client_origin: (i32, i32)) -> Option<Menu> {
+    read_menu_at(view, client_origin, &[(MenuSeat::Gunner, FOLDED_SHIFTS[0]), (MenuSeat::Gunner, FOLDED_SHIFTS[1])])
+}
+
+fn read_menu_at(view: &FrameView, client_origin: (i32, i32), places: &[(MenuSeat, i32)]) -> Option<Menu> {
+    // The place whose cards show their number rows best: another seat's cards stand higher or
+    // lower, and the top of a lower menu can pass for a card's number row at the place above.
+    let mut best: Option<(f64, MenuSeat, i32, (i32, i32), usize)> = None;
+    for &(seat, shift) in places {
+        let Some(rows) = number_rows(view, client_origin, shift) else { continue };
+        if let Some((n, shown)) = cards_at(view, client_origin, shift, rows)
+            && best.is_none_or(|b| shown > b.0)
+        {
+            best = Some((shown, seat, shift, rows, n));
         }
-        let shows = |c: f64| {
-            let (x0, x1) = ((c - CARD_HALF_WIDTH) as i32 + 6, (c + CARD_HALF_WIDTH) as i32 - 6);
-            (line_share(view, x0, x1, rows.0, 1) + line_share(view, x0, x1, rows.1, -1)) / 2.0 >= LINE_COVER
-        };
-        let Some(n) = (1..=MAX_SLOTS).rev().find(|&n| (0..n).all(|i| shows(f64::from(ox) + card_centre(i, n)))) else { continue };
-        let centres: Vec<f64> = (0..n).map(|i| f64::from(ox) + card_centre(i, n)).collect();
-        // The box is centred on the hovered card: dark above it, with the box's edges where they
-        // belong (a dark vehicle behind the cards has no such edges).
-        let detail = centres
-            .iter()
-            .map(|&c| (c, detail_box_share(view, c, rows.0)))
-            .filter(|&(c, share)| share >= MIN_DETAIL_SHARE && detail_box_edge_step(view, c, rows.0) >= MIN_DETAIL_EDGE_STEP)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(c, _)| c);
-        let cards = centres
-            .iter()
-            .map(|&c| {
-                let hidden = detail.is_some_and(|d| (c - d).abs() < DETAIL_HALF_WIDTH + CARD_HALF_WIDTH);
-                Card {
-                    centre_x: c,
-                    charge: if hidden { CardCharge::Hidden } else { read_charge(view, c, oy + shift) },
-                    bags: read_bags(view, c, oy + shift),
-                }
-            })
-            .collect();
-        return Some(Menu { seat, cards });
+    }
+    let (_, seat, shift, rows, n) = best?;
+    let centres: Vec<f64> = (0..n).map(|i| f64::from(client_origin.0) + card_centre(i, n)).collect();
+    Some(menu_of(view, client_origin.1, seat, shift, rows, &centres))
+}
+
+/// The cards at a menu's place (`shift` rows below the gunner's, number row lines at frame rows
+/// `rows`): how many, and how well their number rows show (mean line share). The largest count
+/// whose every card shows both lines; a card's middle at each of its places, not a card's side
+/// line: the places of `n` cards are the gaps of `n + 1` and lie just outside the outer cards of
+/// `n - 1`, read when the lines of some cards are lost or the ground beside a narrower menu
+/// passes for more cards. Half a card off, the count one fewer, or one more whose lines show also
+/// where the ground just outside them is a little darker (`edge_share`); none when neither fits.
+fn cards_at(view: &FrameView, (ox, oy): (i32, i32), shift: i32, rows: (i32, i32)) -> Option<(usize, f64)> {
+    type Share = fn(&FrameView, i32, i32, i32, i32) -> f64;
+    let centre = |i: usize, n: usize| f64::from(ox) + card_centre(i, n);
+    let shown = |i: usize, n: usize, share: Share| {
+        let (top, bottom) = card_lines(view, centre(i, n), rows, share);
+        (top + bottom) / 2.0
+    };
+    let fits = |n: usize, share: Share| (0..n).all(|i| shown(i, n, share) >= LINE_COVER);
+    let average = |n: usize, share: Share| (0..n).map(|i| shown(i, n, share)).sum::<f64>() / n as f64;
+    let span = (oy + NUMBER_ROW.0 + shift, oy + CARD_BOTTOM + shift);
+    let off = |n: usize| (0..n).any(|i| {
+        let [left, right, _] = side_line_shares(view, centre(i, n), span);
+        left.max(right) >= MIN_SIDE_ROWS
+    });
+    let n = (1..=MAX_SLOTS).rev().find(|&n| fits(n, line_share))?;
+    if !off(n) {
+        return Some((n, average(n, line_share)));
+    }
+    if n > 1 && fits(n - 1, line_share) && !off(n - 1) {
+        return Some((n - 1, average(n - 1, line_share)));
+    }
+    if n < MAX_SLOTS && fits(n + 1, edge_share) && !off(n + 1) {
+        return Some((n + 1, average(n + 1, edge_share)));
     }
     None
+}
+
+/// Frame rows of the number row's top and bottom lines of a menu `shift` rows below the gunner's,
+/// when the view holds the widest menu's (a read-back region holds just the menu).
+fn number_rows(view: &FrameView, (ox, oy): (i32, i32), shift: i32) -> Option<(i32, i32)> {
+    let rows = (oy + NUMBER_ROW.0 + shift, oy + NUMBER_ROW.1 + shift);
+    let (left, right) = (ox + menu_left(MAX_SLOTS) as i32, ox + (card_centre(MAX_SLOTS - 1, MAX_SLOTS) + CARD_HALF_WIDTH) as i32 + 1);
+    view.covers(left, rows.0 - 3, right - left, rows.1 - rows.0 + 7).then_some(rows)
+}
+
+/// Shares of the rows `span` with a card's side line just left of frame x `x`, just right of it,
+/// and on both sides.
+fn side_line_shares(view: &FrameView, x: f64, (top, bottom): (i32, i32)) -> [f64; 3] {
+    let g = x.round() as i32;
+    let reach = GAP_SIDE[GAP_SIDE.len() - 1] + GAP_INSIDE;
+    if bottom <= top || !view.covers(g - reach, top, 2 * reach + 1, bottom - top) {
+        return [0.0; 3];
+    }
+    let side = |y: i32, dir: i32| GAP_SIDE.iter().any(|&d| mean(view.px(g + dir * d, y)) > mean(view.px(g + dir * (d + GAP_INSIDE), y)) + LINE_CONTRAST);
+    let mut counts = [0usize; 3];
+    for y in top..bottom {
+        let (l, r) = (side(y, -1), side(y, 1));
+        counts[0] += usize::from(l);
+        counts[1] += usize::from(r);
+        counts[2] += usize::from(l && r);
+    }
+    counts.map(|c| c as f64 / f64::from(bottom - top))
+}
+
+/// Shares of rows with a card's side line (left, right, both: `side_line_shares`) at the middle
+/// of each of `slots` cards and at each gap between them, for a menu `shift` rows below the
+/// gunner's (development: tuning `MIN_SIDE_ROWS`).
+pub fn menu_gap_shares(view: &FrameView, client_origin: (i32, i32), shift: i32, slots: usize) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let (ox, oy) = client_origin;
+    let span = (oy + NUMBER_ROW.0 + shift, oy + CARD_BOTTOM + shift);
+    let middles = (0..slots).map(|i| side_line_shares(view, f64::from(ox) + card_centre(i, slots), span)).collect();
+    let gaps = (1..slots).map(|i| side_line_shares(view, f64::from(ox) + (card_centre(i - 1, slots) + card_centre(i, slots)) / 2.0, span)).collect();
+    (middles, gaps)
+}
+
+/// Shares of the number row's top and bottom lines (frame rows `rows`) of the card at `centre_x`
+/// that show as lines by `share`.
+fn card_lines(view: &FrameView, centre_x: f64, rows: (i32, i32), share: fn(&FrameView, i32, i32, i32, i32) -> f64) -> (f64, f64) {
+    let (x0, x1) = ((centre_x - CARD_HALF_WIDTH) as i32 + 6, (centre_x + CARD_HALF_WIDTH) as i32 - 6);
+    (share(view, x0, x1, rows.0, 1), share(view, x0, x1, rows.1, -1))
+}
+
+/// The menu whose cards stand at `centres`: each card's charge and bags, a card under the hover
+/// detail box hidden.
+fn menu_of(view: &FrameView, oy: i32, seat: MenuSeat, shift: i32, rows: (i32, i32), centres: &[f64]) -> Menu {
+    // The box is centred on the hovered card: dark above it, with the box's edges where they
+    // belong (a dark vehicle behind the cards has no such edges).
+    let detail = centres
+        .iter()
+        .map(|&c| (c, detail_box_share(view, c, rows.0)))
+        .filter(|&(c, share)| share >= MIN_DETAIL_SHARE && detail_box_edge_step(view, c, rows.0) >= MIN_DETAIL_EDGE_STEP)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(c, _)| c);
+    let cards = centres
+        .iter()
+        .map(|&c| {
+            let hidden = detail.is_some_and(|d| (c - d).abs() < DETAIL_HALF_WIDTH + CARD_HALF_WIDTH);
+            Card {
+                centre_x: c,
+                charge: if hidden { CardCharge::Hidden } else { read_charge(view, c, oy + shift) },
+                bags: read_bags(view, c, oy + shift),
+            }
+        })
+        .collect();
+    Menu { seat, cards, shift }
+}
+
+/// A menu `read_menu` (or `read_folded_menu`) found, checked against the weapon's shell slot count
+/// (`slots`, one card each, as its gunner's bar shows them): cards whose lines are lost in the
+/// ground behind them leave fewer counted, and a narrower menu's places are the middle ones of one
+/// two cards wider. With the count known, a menu counted short is read again as that many
+/// (`menu_as`) and dropped when they do not show (a vehicle's edges counted as a card, a frame with
+/// the menu a couple of rows off its place); with it unknown, a menu that also shows as two cards
+/// wider is dropped.
+pub fn checked_menu(view: &FrameView, client_origin: (i32, i32), menu: Option<Menu>, slots: Option<usize>) -> Option<Menu> {
+    let menu = menu?;
+    let n = menu.cards.len();
+    match slots {
+        Some(k) if n < k => menu_as(view, client_origin, &menu, k),
+        None if n + 2 <= MAX_SLOTS && menu_as(view, client_origin, &menu, n + 2).is_some() => None,
+        _ => Some(menu),
+    }
+}
+
+/// The menu read as `slots` cards at its place: each card must show its number row's lines, here
+/// also where the ground just outside a line is a little darker than it (`edge_share`); none when
+/// one does not.
+fn menu_as(view: &FrameView, client_origin: (i32, i32), menu: &Menu, slots: usize) -> Option<Menu> {
+    if menu.cards.len() == slots {
+        return Some(menu.clone());
+    }
+    if !(1..=MAX_SLOTS).contains(&slots) {
+        return None;
+    }
+    let rows = number_rows(view, client_origin, menu.shift)?;
+    let centres: Vec<f64> = (0..slots).map(|i| f64::from(client_origin.0) + card_centre(i, slots)).collect();
+    let shows = |c: f64| {
+        let (top, bottom) = card_lines(view, c, rows, edge_share);
+        (top + bottom) / 2.0 >= LINE_COVER
+    };
+    centres.iter().all(|&c| shows(c)).then(|| menu_of(view, client_origin.1, menu.seat, menu.shift, rows, &centres))
+}
+
+/// Top and bottom number-row line shares of each of `slots` cards at a menu `shift` rows below the
+/// gunner's, as `read_menu` and `menu_as` see them (development: tuning the two).
+pub fn menu_line_shares(view: &FrameView, client_origin: (i32, i32), shift: i32, slots: usize) -> Vec<[f64; 4]> {
+    let Some(rows) = number_rows(view, client_origin, shift) else { return Vec::new() };
+    (0..slots)
+        .map(|i| {
+            let c = f64::from(client_origin.0) + card_centre(i, slots);
+            let (t, b) = card_lines(view, c, rows, line_share);
+            let (te, be) = card_lines(view, c, rows, edge_share);
+            [t, b, te, be]
+        })
+        .collect()
 }
 
 /// Share of detail-box pixels in the band where the hover detail box of the card at `centre_x`
@@ -606,10 +789,11 @@ pub fn gunner_bar_key_card(view: &FrameView, client_origin: (i32, i32), layout: 
         }
         let total = f64::from(((x1 - x0) * (y1 - y0)).max(1));
         let (mut filled, mut grey) = (0usize, 0usize);
+        let colour = crate::ui_color::custom();
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = view.px(x, y);
-                if is_selected_fill(p) {
+                if is_selected_fill(colour.as_ref(), p) {
                     filled += 1;
                 }
                 let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
@@ -689,7 +873,8 @@ fn read_charge(view: &FrameView, centre_x: f64, top_y: i32) -> CardCharge {
             return 0.0;
         }
         let total = (x1 - x0) * (y1 - y0);
-        let yellow = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| is_selected_fill(view.px(x, y))).count();
+        let colour = crate::ui_color::custom();
+        let yellow = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| is_selected_fill(colour.as_ref(), view.px(x, y))).count();
         yellow as f64 / f64::from(total)
     };
     let charge = (0..3).map(|k| (k, filled(k))).filter(|&(_, s)| s >= MIN_SELECTED_SHARE).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| CHARGES[k]);
@@ -701,8 +886,8 @@ fn read_charge(view: &FrameView, centre_x: f64, top_y: i32) -> CardCharge {
     }
 }
 
-fn yellowness(p: [u8; 3]) -> i32 {
-    (i32::from(p[0]) + i32::from(p[1])) / 2 - i32::from(p[2])
+fn yellowness(colour: Option<&crate::ui_color::Custom>, p: [u8; 3]) -> i32 {
+    crate::ui_color::yellowness_for(colour, p)
 }
 
 /// Shell slot (0-based) whose header in the gunner's bar is filled yellow: the loaded slot (or
@@ -719,8 +904,49 @@ fn amber_share(view: &FrameView, layout: &BarLayout, i: usize, (y0, y1): (i32, i
     if !view.covers(x0, y0, x1 - x0, y1 - y0) {
         return 0.0;
     }
-    let yellow = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| is_selected_fill(view.px(x, y))).count();
+    let colour = crate::ui_color::custom();
+    let yellow = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| is_selected_fill(colour.as_ref(), view.px(x, y))).count();
     yellow as f64 / f64::from((x1 - x0) * (y1 - y0))
+}
+
+/// A filled header: this share of its band within `FILL_EVEN` of its median in every channel (the
+/// slot's number, drawn dark on the fill, takes a few percent).
+const FILLED_EVEN: f64 = 0.7;
+const FILL_EVEN: i32 = 24;
+
+/// The "Action bar color" as the gunner's open bar shows it, which fills the loaded (or loading)
+/// slot's header: the median colour of the one shell slot header filled evenly with a colour told
+/// from grey (`ui_color::usable`); the unlit headers are the bar's translucent dark. `None` when no
+/// header or more than one is so filled (nothing loaded, a flash) or the bar is not all in view.
+pub fn measure_action_color(view: &FrameView, client_origin: (i32, i32), layout: &BarLayout) -> Option<[u8; 3]> {
+    let mut filled = None;
+    for i in 0..layout.shell_slots {
+        if let Some(rgb) = header_fill(view, client_origin, layout.cell_x(i))? {
+            if filled.is_some() {
+                return None;
+            }
+            filled = Some(rgb);
+        }
+    }
+    filled
+}
+
+/// The colour that evenly fills the header of the cell whose left edge is at `cell_x`, one told
+/// from grey (`ui_color::usable`); the outer `None` when the header is not in view.
+pub(crate) fn header_fill(view: &FrameView, client_origin: (i32, i32), cell_x: i32) -> Option<Option<[u8; 3]>> {
+    let (y0, y1) = (client_origin.1 + BAR_HEADER.0, client_origin.1 + BAR_HEADER.1);
+    let (x0, x1) = (cell_x + BAR_HEADER_INSET, cell_x + BarLayout::CELL_WIDTH - BAR_HEADER_INSET);
+    if !view.covers(x0, y0, x1 - x0, y1 - y0) {
+        return None;
+    }
+    let px: Vec<[u8; 3]> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| view.px(x, y)).collect();
+    let median: [u8; 3] = std::array::from_fn(|k| {
+        let mut c: Vec<u8> = px.iter().map(|p| p[k]).collect();
+        c.sort_unstable();
+        c[c.len() / 2]
+    });
+    let even = px.iter().filter(|p| (0..3).all(|k| (i32::from(p[k]) - i32::from(median[k])).abs() <= FILL_EVEN)).count();
+    Some((even as f64 >= FILLED_EVEN * px.len() as f64 && crate::ui_color::usable(median)).then_some(median))
 }
 
 /// Under the full map, the collapsed bar of the open bar's `layout`: `Some(Some(slot))` with
@@ -886,7 +1112,8 @@ impl ShellIcons {
     pub fn scores(&self, view: &FrameView, client_origin: (i32, i32), layout: &BarLayout, slot: usize) -> Option<Vec<(f32, String)>> {
         let header_y = client_origin.1 + (BAR_HEADER.0 + BAR_HEADER.1) / 2;
         let cell = layout.cell_x(slot);
-        let x0 = (cell - 6..cell + 12).find(|&x| view.covers(x, header_y, 1, 1) && is_selected_fill(view.px(x, header_y)))?;
+        let colour = crate::ui_color::custom();
+        let x0 = (cell - 6..cell + 12).find(|&x| view.covers(x, header_y, 1, 1) && is_selected_fill(colour.as_ref(), view.px(x, header_y)))?;
         let n = self.side as i32;
         let (left, top) = (x0 + ICON_LEFT, client_origin.1 + ICON_TOP);
         if !view.covers(left, top, n, n) {
@@ -905,11 +1132,7 @@ impl ShellIcons {
     /// Correlation of loading card `card_index`'s icon with every icon of the library, best first.
     pub fn card_scores(&self, view: &FrameView, client_origin: (i32, i32), menu: &Menu, card_index: usize) -> Option<Vec<(f32, String)>> {
         let card = menu.cards.get(card_index)?;
-        let shift = match menu.seat {
-            MenuSeat::Gunner => 0,
-            MenuSeat::Loader => LOADER_SHIFT,
-            MenuSeat::Dismounted => DISMOUNTED_SHIFT,
-        };
+        let shift = menu.shift;
         let n = self.side as i32;
         let left = card.centre_x.round() as i32 - n / 2;
         let top = client_origin.1 + shift + CARD_ICON_TOP;
@@ -972,7 +1195,9 @@ pub struct LoaderBar {
 }
 
 /// The loader's simplified bar, found like the cards: the largest box count whose every box shows
-/// its top and bottom frame lines.
+/// its top and bottom frame lines. Boxes over ground about as light as their lines are lost, and a
+/// narrower bar's places are the middle ones of one two boxes wider: a bar that also shows as two
+/// boxes wider (`loader_bar_as`) names no loaded box.
 pub fn read_loader_bar(view: &FrameView, client_origin: (i32, i32)) -> Option<LoaderBar> {
     let (ox, oy) = client_origin;
     let rows = (oy + LOADER_BAR_ROWS.0, oy + LOADER_BAR_ROWS.1);
@@ -983,23 +1208,61 @@ pub fn read_loader_bar(view: &FrameView, client_origin: (i32, i32)) -> Option<Lo
         return None;
     }
     let span = |c: f64| ((c - LOADER_BAR_HALF_WIDTH) as i32 + 6, (c + LOADER_BAR_HALF_WIDTH) as i32 - 6);
-    let shows = |c: f64| {
+    let colour = crate::ui_color::custom();
+    let framed = |c: f64| loader_box_framed(view, colour.as_ref(), span(c), rows);
+    // A box shows by its light frame lines; the loaded one in a colour darker than amber (blue,
+    // green, red) is no lighter than mid-bright ground around it, and shows by its colour, beside
+    // at least one box with light lines: alone it may be the middle box of a wider bar whose outer
+    // boxes are lost in bright sky.
+    let lined = |c: f64| {
         let (x0, x1) = span(c);
         (line_share(view, x0, x1, rows.0, 1) + line_share(view, x0, x1, rows.1, -1)) / 2.0 >= LINE_COVER
     };
-    let n = (1..=MAX_SLOTS).rev().find(|&n| (0..n).all(|i| shows(centre(i, n))))?;
-    let loaded = (0..n).find(|&i| {
-        let (x0, x1) = span(centre(i, n));
-        // `inward`: +1 below the top line, −1 above the bottom line.
-        let yellow = |y: i32, inward: i32| {
-            (y - 1..=y + 1)
-                .map(|y| (x0..x1).filter(|&x| yellowness(view.px(x, y)) - yellowness(view.px(x, y + 3 * inward)) >= MIN_FRAME_YELLOWING).count())
-                .max()
-                .unwrap_or(0)
-        };
-        (yellow(rows.0, 1) + yellow(rows.1, -1)) as f64 >= MIN_FRAME_YELLOW_SHARE * 2.0 * f64::from(x1 - x0)
-    });
-    Some(LoaderBar { slots: n, loaded })
+    let fits = |n: usize| {
+        let by_lines = (0..n).filter(|&i| lined(centre(i, n))).count();
+        by_lines == n || (colour.is_some() && by_lines >= 1 && by_lines + 1 == n && (0..n).any(|i| !lined(centre(i, n)) && framed(centre(i, n))))
+    };
+    let n = (1..=MAX_SLOTS).rev().find(|&n| fits(n))?;
+    let loaded = (0..n).find(|&i| framed(centre(i, n)));
+    let wider = n + 2 <= MAX_SLOTS && loader_bar_as(view, client_origin, n + 2).is_some();
+    Some(LoaderBar { slots: n, loaded: loaded.filter(|_| !wider) })
+}
+
+/// The loader's bar read as `slots` boxes: each box must show its frame lines, here also where the
+/// ground just outside a line is a little darker than it, or its loaded frame; none when one does
+/// not.
+fn loader_bar_as(view: &FrameView, client_origin: (i32, i32), slots: usize) -> Option<LoaderBar> {
+    if !(1..=MAX_SLOTS).contains(&slots) {
+        return None;
+    }
+    let (ox, oy) = client_origin;
+    let rows = (oy + LOADER_BAR_ROWS.0, oy + LOADER_BAR_ROWS.1);
+    let centre = |i: usize| f64::from(ox) + CARD_CENTRE_X + LOADER_BAR_PITCH * (i as f64 - (slots as f64 - 1.0) / 2.0);
+    let (left, right) = ((centre(0) - LOADER_BAR_HALF_WIDTH) as i32, (centre(slots - 1) + LOADER_BAR_HALF_WIDTH) as i32 + 1);
+    if !view.covers(left, rows.0 - 3, right - left, rows.1 - rows.0 + 7) {
+        return None;
+    }
+    let colour = crate::ui_color::custom();
+    let span = |c: f64| ((c - LOADER_BAR_HALF_WIDTH) as i32 + 6, (c + LOADER_BAR_HALF_WIDTH) as i32 - 6);
+    let framed = |c: f64| loader_box_framed(view, colour.as_ref(), span(c), rows);
+    let lined = |c: f64| {
+        let (x0, x1) = span(c);
+        (edge_share(view, x0, x1, rows.0, 1) + edge_share(view, x0, x1, rows.1, -1)) / 2.0 >= LINE_COVER
+    };
+    (0..slots).all(|i| lined(centre(i)) || framed(centre(i))).then(|| LoaderBar { slots, loaded: (0..slots).find(|&i| framed(centre(i))) })
+}
+
+/// A loader's bar box (inset frame x span, top and bottom frame rows) framed in the action-bar
+/// colour: the loaded one.
+fn loader_box_framed(view: &FrameView, colour: Option<&crate::ui_color::Custom>, (x0, x1): (i32, i32), rows: (i32, i32)) -> bool {
+    // `inward`: +1 below the top line, −1 above the bottom line.
+    let yellow = |y: i32, inward: i32| {
+        (y - 1..=y + 1)
+            .map(|y| (x0..x1).filter(|&x| yellowness(colour, view.px(x, y)) - yellowness(colour, view.px(x, y + 3 * inward)) >= MIN_FRAME_YELLOWING).count())
+            .max()
+            .unwrap_or(0)
+    };
+    (yellow(rows.0, 1) + yellow(rows.1, -1)) as f64 >= MIN_FRAME_YELLOW_SHARE * 2.0 * f64::from(x1 - x0)
 }
 
 /// What a card's text says: the shell name (often cut, "M107 High..."; look-alike glyphs may be
@@ -1043,18 +1306,10 @@ const VELOCITY_MATCH_MIN_LEAD: f32 = 0.05;
 /// card where the digits ran into the unit the right one scored 0.66 and no other fitted.
 const VELOCITY_LINE: (f32, f32) = (0.6, 0.1);
 
-fn menu_shift(seat: MenuSeat) -> i32 {
-    match seat {
-        MenuSeat::Gunner => 0,
-        MenuSeat::Loader => LOADER_SHIFT,
-        MenuSeat::Dismounted => DISMOUNTED_SHIFT,
-    }
-}
-
 /// The name and VEL value of every card of `menu` (a few milliseconds per card; read when the
 /// cards change rather than every frame).
 pub fn read_card_texts(view: &FrameView, client_origin: (i32, i32), menu: &Menu, reader: &TextReader) -> Vec<CardText> {
-    let top = client_origin.1 + menu_shift(menu.seat);
+    let top = client_origin.1 + menu.shift;
     let text_box = |c: f64, (l, r, y0, y1): (f64, f64, i32, i32)| ((c + l) as i32, top + y0, (c + r) as i32, top + y1);
     menu.cards
         .iter()
@@ -1084,7 +1339,7 @@ pub fn read_card_texts_among(
     candidates: &dyn Fn(Option<u32>) -> Vec<String>,
     screen: &Screen,
 ) -> Vec<CardText> {
-    let top = client_origin.1 + menu_shift(menu.seat);
+    let top = client_origin.1 + menu.shift;
     let text_box = |c: f64, (l, r, y0, y1): (f64, f64, i32, i32)| ((c + l) as i32, top + y0, (c + r) as i32, top + y1);
     let known = velocities();
     // On the screen: an edge, the line's middle row and the field's span.
@@ -1175,18 +1430,31 @@ fn digit_calibre(text: String, number: impl FnOnce() -> Option<u32>) -> String {
 /// and `g <= r + 8`) separates resampled amber from bright desaturated desert sand (`r - b` ~58–68,
 /// saturation ~25–31 %), rusty brown terrain (`g - b` small), and greenish-yellow notice pills
 /// (`g` well above `r`).
-fn is_weapon_frame(p: [u8; 3]) -> bool {
+/// Another "Action bar color": a pixel of that colour's hue at least `CUSTOM_FRAME_TINT` of its way
+/// from grey.
+fn is_weapon_frame(colour: Option<&crate::ui_color::Custom>, p: [u8; 3]) -> bool {
+    if let Some(c) = colour {
+        return c.is_frame(p, CUSTOM_FRAME_TINT);
+    }
     let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
     let rb = r - b;
     let gb = g - b;
     r > 105 && g <= r + 8 && gb * 2 >= rb && (rb > 72 || (rb > 55 && rb * 100 >= r * 38))
 }
 
+/// Another "Action bar color"'s weapon box frame: a pixel this share of the colour's way from grey
+/// (the amber test's red minus blue of 55–72 against the colour's 166).
+const CUSTOM_FRAME_TINT: f32 = 0.35;
+/// A pixel of the weapon box's grey interior leans the action-bar colour's way less than this, on
+/// the amber scale (red minus blue).
+const NEUTRAL_LEAN: f32 = 45.0;
+
 /// Reject solid yellow/sand background patches: the weapon box interior is neutral dark grey, so
 /// rows just inside the top and bottom borders must not be amber.
 fn has_neutral_weapon_box_interior(view: &FrameView, l: i32, r: i32, y: i32, by: i32) -> bool {
     let inner_rows = [y + 5, by - 5];
     let (mut checked, mut non_amber) = (0usize, 0usize);
+    let colour = crate::ui_color::custom();
     for iy in inner_rows {
         if !view.covers(l, iy, r - l, 1) {
             return false;
@@ -1194,7 +1462,7 @@ fn has_neutral_weapon_box_interior(view: &FrameView, l: i32, r: i32, y: i32, by:
         for x in (l + 4..r - 4).step_by(4) {
             let p = view.px(x, iy);
             checked += 1;
-            if i32::from(p[0]) - i32::from(p[2]) < 45 {
+            if crate::ui_color::lean_for(colour.as_ref(), p) < NEUTRAL_LEAN {
                 non_amber += 1;
             }
         }
@@ -1211,10 +1479,11 @@ fn neutral_weapon_box_span(view: &FrameView, l: i32, r: i32, y: i32, by: i32) ->
     if !view.covers(l, iy0, r - l, 1) || !view.covers(l, iy1, r - l, 1) {
         return None;
     }
+    let colour = crate::ui_color::custom();
     let is_neutral = |x: i32| {
         let a = view.px(x, iy0);
         let b = view.px(x, iy1);
-        i32::from(a[0]) - i32::from(a[2]) < 45 && i32::from(b[0]) - i32::from(b[2]) < 45
+        crate::ui_color::lean_for(colour.as_ref(), a) < NEUTRAL_LEAN && crate::ui_color::lean_for(colour.as_ref(), b) < NEUTRAL_LEAN
     };
     if has_neutral_weapon_box_interior(view, l, r, y, by) {
         let mut nl = l;
@@ -1274,8 +1543,9 @@ fn frame_runs(view: &FrameView, y: i32, x0: i32, x1: i32) -> Vec<(i32, i32)> {
         return out;
     }
     let mut start = None;
+    let colour = crate::ui_color::custom();
     for x in x0..=x1 {
-        match (x < x1 && is_weapon_frame(view.px(x, y)), start) {
+        match (x < x1 && is_weapon_frame(colour.as_ref(), view.px(x, y)), start) {
             (true, None) => start = Some(x),
             (false, Some(a)) => {
                 if x - a >= MIN_WEAPON_BOX_WIDTH {
@@ -1300,14 +1570,52 @@ fn frame_run(view: &FrameView, y: i32, x0: i32, x1: i32) -> Option<(i32, i32)> {
 /// notice pills at the same row are not taken for the weapon box.
 pub fn weapon_box(view: &FrameView, client_origin: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let (ox, oy) = client_origin;
-    let (sx0, sx1) = (WEAPON_BOX_SEARCH.0 + ox, WEAPON_BOX_SEARCH.1 + ox);
+    let rows = (oy + WEAPON_BOX_TOP - WEAPON_BOX_REACH, oy + WEAPON_BOX_TOP + WEAPON_BOX_REACH);
+    let (left, right) = if crate::ui_color::custom().is_some() { CUSTOM_TEXT_INSET } else { (3, 2) };
+    framed_box(view, rows, WEAPON_BOX_HEIGHT, (WEAPON_BOX_SEARCH.0 + ox, WEAPON_BOX_SEARCH.1 + ox)).map(|(y, l, r)| (l + left, y + 3, r - right, y + WEAPON_BOX_HEIGHT - 2))
+}
+
+/// With another action-bar colour the text rect keeps this far inside the frame (left, right): a
+/// saturated frame blended with bright ground beside it (blue over a sunset sky) is light enough to
+/// read as a leading "(" or "?"; the name is centred 6 units (10 px) in from either side.
+const CUSTOM_TEXT_INSET: (i32, i32) = (6, 5);
+
+/// The text rect inside the weapon box in its column right of the bar (`COLUMN_GAP`), the bar's
+/// last cell ending at frame x `bar_right`: one weapon's place first, then several's.
+pub fn weapon_column_box(view: &FrameView, client_origin: (i32, i32), bar_right: i32) -> Option<(i32, i32, i32, i32)> {
+    let left = bar_right + COLUMN_GAP;
+    let right = (left + COLUMN_BOX_WIDEST).min(view.origin.0 + view.width as i32 - 1);
+    COLUMN_BOX_TOPS.iter().find_map(|&top| {
+        let y = client_origin.1 + top;
+        framed_box(view, (y - WEAPON_BOX_REACH, y + WEAPON_BOX_REACH), COLUMN_BOX_HEIGHT, (left - COLUMN_GAP_SLACK, right))
+            .filter(|&(_, l, _)| l <= left + COLUMN_GAP_SLACK)
+            .map(|(y, l, r)| (l + COLUMN_TEXT_INSET, y + 3, r - 4, y + COLUMN_BOX_HEIGHT - 2))
+    })
+}
+
+/// Whether the weapon box stands in the column right of a centred bar of any number of cells, for a
+/// vehicle with no readout to tell where its bar ends (`weapon_column_box`). Looked for only where
+/// `view` reaches past the usual region (`LOADING_REGION`).
+pub fn weapon_column_box_beside_any(view: &FrameView, client_origin: (i32, i32)) -> bool {
+    view.origin.0 + view.width as i32 > client_origin.0 + LOADING_REGION.0 + LOADING_REGION.2
+        && (1..=crate::bar::MAX_CELLS).any(|n| weapon_column_box(view, client_origin, client_origin.0 + crate::bar::centred_bar_right(n)).is_some())
+}
+
+/// The client x of the reference the region has to reach to for the column beside a tank's bar.
+pub const COLUMN_REACH: i32 = 2160;
+
+/// The widest box framed in the action-bar colour with its top frame line on rows `rows` (first,
+/// last) between frame x `span`, its bottom line `height` lower over the same span and a neutral
+/// inside: (top row, left, right).
+fn framed_box(view: &FrameView, rows: (i32, i32), height: i32, span: (i32, i32)) -> Option<(i32, i32, i32)> {
+    let (sx0, sx1) = span;
     // The box's top frame line: the longest amber run with a matching bottom frame line.
     let mut best: Option<(i32, i32, i32)> = None;
-    for y in oy + WEAPON_BOX_TOP - WEAPON_BOX_REACH..=oy + WEAPON_BOX_TOP + WEAPON_BOX_REACH {
+    for y in rows.0..=rows.1 {
         for (l, r) in frame_runs(view, y, sx0, sx1) {
             let bx0 = (l - 4).max(sx0);
             let bx1 = (r + 4).min(sx1);
-            let matched = (y + WEAPON_BOX_HEIGHT - WEAPON_BOX_BOTTOM_SLACK..=y + WEAPON_BOX_HEIGHT + WEAPON_BOX_BOTTOM_SLACK).find_map(|by| {
+            let matched = (y + height - WEAPON_BOX_BOTTOM_SLACK..=y + height + WEAPON_BOX_BOTTOM_SLACK).find_map(|by| {
                 let (nl, nr) = neutral_weapon_box_span(view, l, r, y, by)?;
                 let (bl, br) = frame_run(view, by, (nl - 4).max(bx0), (nr + 4).min(bx1))?;
                 (((br.min(nr) - bl.max(nl)) as f32) >= WEAPON_BOX_BOTTOM_SPAN * (nr - nl) as f32).then_some((nl, nr))
@@ -1319,7 +1627,7 @@ pub fn weapon_box(view: &FrameView, client_origin: (i32, i32)) -> Option<(i32, i
             }
         }
     }
-    best.map(|(y, l, r)| (l + 3, y + 3, r - 2, y + WEAPON_BOX_HEIGHT - 2))
+    best
 }
 
 /// How many rows the gunner's weapon box sits below (positive) or above where `client_origin`
@@ -1486,7 +1794,24 @@ pub fn read_weapon_box_among_on_screen(
     reader: &TextReader,
     candidates: &[String],
 ) -> Option<String> {
-    let rect = weapon_box(view, client_origin)?;
+    read_weapon_rect_among_on_screen(view, screen, weapon_box(view, client_origin)?, reader, candidates)
+}
+
+/// As `read_weapon_box_among_on_screen`, for the box in its column right of the bar
+/// (`weapon_column_box`).
+pub fn read_weapon_column_among_on_screen(
+    view: &FrameView,
+    screen: Option<&Screen>,
+    client_origin: (i32, i32),
+    bar_right: i32,
+    reader: &TextReader,
+    candidates: &[String],
+) -> Option<String> {
+    read_weapon_rect_among_on_screen(view, screen, weapon_column_box(view, client_origin, bar_right)?, reader, candidates)
+}
+
+/// The weapon name in the text rect `rect` of a weapon box.
+fn read_weapon_rect_among_on_screen(view: &FrameView, screen: Option<&Screen>, rect: (i32, i32, i32, i32), reader: &TextReader, candidates: &[String]) -> Option<String> {
     if let Some(screen) = screen
         && let Some(label) = match_weapon_box_drawn(rect, screen, reader, candidates)
     {
@@ -1687,7 +2012,7 @@ mod label_tests {
             let cards: Vec<Card> = (0..slots.len())
                 .map(|i| Card { centre_x: card_centre(i, slots.len()), charge: CardCharge::Selected(Charge::High), bags: 3 })
                 .collect();
-            let menu = Menu { seat, cards };
+            let menu = Menu { seat, cards, shift };
             for (i, (icon_name, _)) in slots.iter().enumerate() {
                 let (premul, alpha) = icons.icon_layer(icon_name).expect("icon in library");
                 let left = menu.cards[i].centre_x.round() as i32 - (side / 2) as i32;

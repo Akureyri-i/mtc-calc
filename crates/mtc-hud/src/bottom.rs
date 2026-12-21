@@ -9,7 +9,7 @@
 //! readout is found apart (`readout_rows`): neither part's place is taken from the other's.
 
 use mtc_vision::layout::Placement;
-use mtc_vision::loading::{find_weapon_box_row, weapon_box};
+use mtc_vision::loading::{FULL_MAP_WEAPON_SHIFT, find_weapon_box_row, weapon_box, weapon_column_box_beside_any};
 use mtc_vision::view::FrameView;
 
 use crate::readout_rows::SETTLE_MS;
@@ -35,7 +35,7 @@ pub struct BottomLocator {
     /// Since when the gunner's view has shown without a break.
     view_since: Option<u64>,
     /// When the loading UI's region was last looked at, and when the weapon box was last found
-    /// where it is looked for.
+    /// anywhere the game's settings put it: above the bar, above a folded bar, right of it.
     last_observed: Option<u64>,
     box_seen: Option<u64>,
 }
@@ -74,7 +74,7 @@ impl BottomLocator {
     pub fn observe(&mut self, view: &FrameView, origin: (i32, i32), gunner_view: bool, now_ms: u64) -> Option<i32> {
         self.last_observed = Some(now_ms);
         let in_place = weapon_box(view, origin).is_some();
-        if in_place {
+        if in_place || weapon_box(view, (origin.0, origin.1 + FULL_MAP_WEAPON_SHIFT)).is_some() || weapon_column_box_beside_any(view, origin) {
             self.box_seen = Some(now_ms);
         }
         self.view_since = if gunner_view { self.view_since.or(Some(now_ms)) } else { None };

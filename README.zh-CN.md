@@ -111,9 +111,9 @@ B 站有玩家制作的使用教程：[MTC 全新智能火炮计算器手把手�
 
 **系统要求**：64 位 Windows 10 1803 或更新的版本，或者 Windows 11；Roblox 桌面版。Windows 10 1803 和 1809（如 LTSC 2019），以及无法直接捕获窗口的电脑，每次打开 Roblox 后计算器会请求在 Windows 的捕获选择窗口中选择 Roblox 窗口。更早的 Windows 版本不支持。
 
-**游戏设置**：计算器按游戏的默认界面识别画面，请确认以下设置：
+**游戏设置**：请确认以下设置：
 
-- 游戏设置的 GUNNER 一节：Align action bar 设为 Center，Action bar color 为 #F0B74A，Hide minimap when aiming 设为 OFF，Weapon selection layout 设为 Horizontal，Keep action bar expanded while loading 设为 ON。
+- 游戏设置的 GUNNER 一节：Align action bar 保持 Center。这一节的其他设置（弹药栏颜色、炮名横排或竖排、装填时是否展开弹药栏、瞄准时隐藏小地图）可按需设置，但弹药栏颜色不支持白、灰、黑。
 - 关闭 Roblox 的自动翻译，游戏界面保持英文。
 - 不要使用替换游戏字体的字体包。Roblox 设置中的“文本大小”保持默认或调大一格；调大两格及以上时游戏会截断自身文字，计算器无法读取。
 - Roblox 以管理员身份运行时，计算器也需以管理员身份运行。

@@ -269,7 +269,7 @@ fn main() {
         for (i, card) in menu.cards.iter().enumerate() {
             for (k, charge) in [Charge::Low, Charge::Medium, Charge::High].into_iter().enumerate() {
                 let reaches = if i % 2 == 0 { k <= 1 } else { k == 2 };
-                let (x, y) = placement.bottom_to_frame((card.centre_x + CARD_HALF - 14.0, f64::from(bottom.1) + charge_row_centre(menu.seat, charge)));
+                let (x, y) = placement.bottom_to_frame((card.centre_x + CARD_HALF - 14.0, f64::from(bottom.1) + charge_row_centre(menu.shift, charge)));
                 dots.push(mtc_overlay::ChargeDot { x: x as f32, y: y as f32, reaches });
             }
         }

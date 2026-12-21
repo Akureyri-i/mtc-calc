@@ -5,12 +5,14 @@
 
 /// What should show is missed after this long without it.
 const MISSING_AFTER_MS: u64 = 5000;
+const LOOK_WIDER_MS: u64 = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Element {
     /// The bottom group at the gunner seat (any: tanks have the weapon box too) off the full map:
-    /// neither the weapon box nor the angle readout found. A game window over the box alone (the
-    /// squad list) leaves the readout showing.
+    /// neither the weapon box nor the angle readout found, now or before at this configuration.
+    /// Found once it is where the rules put it: gone later, a game window covers it or the game
+    /// hides it.
     BottomGroup,
     /// The angle readout of an artillery weapon while the weapon box is found in place.
     Readout,
@@ -33,6 +35,8 @@ pub struct MissingWatch {
     since: [Option<u64>; 2],
     /// Already told for this spell of missing.
     told: [bool; 2],
+    /// The bottom group was found at this configuration.
+    group_found: bool,
 }
 
 impl MissingWatch {
@@ -51,12 +55,19 @@ impl MissingWatch {
         self.missing_for(now_ms).is_some()
     }
 
+    /// The bottom group has not been found for a while where it usually is: time to look for its
+    /// weapon box in the column right of the bar too, before it is told missing.
+    pub fn look_wider(&self, now_ms: u64) -> bool {
+        self.since[0].is_some_and(|t| now_ms.saturating_sub(t) >= LOOK_WIDER_MS)
+    }
+
     /// One frame: whether `element` should show and whether it was found. After
     /// `MISSING_AFTER_MS` of it missing, once per spell, the log names it with `detail` (where it
     /// was looked for, the best score) and the run record counts it.
     pub fn check(&mut self, element: Element, expected: bool, found: bool, now_ms: u64, detail: impl FnOnce() -> String) {
         let i = Element::ALL.iter().position(|&e| e == element).expect("element");
-        if !expected || found {
+        self.group_found |= element == Element::BottomGroup && found;
+        if !expected || found || element == Element::BottomGroup && self.group_found {
             self.since[i] = None;
             self.told[i] = false;
             return;
@@ -96,5 +107,26 @@ mod tests {
         w.check(Element::Readout, true, false, 13_000, &mut detail);
         w.check(Element::Readout, true, false, 18_000, &mut detail);
         assert_eq!(told, 2);
+    }
+
+    /// The bottom group is told missing only while it was never found at the configuration; the
+    /// column is looked at before that.
+    #[test]
+    fn a_group_found_once_is_not_missed_later() {
+        let mut w = MissingWatch::default();
+        w.check(Element::BottomGroup, true, false, 0, String::new);
+        w.check(Element::BottomGroup, true, false, 1900, String::new);
+        assert!(!w.look_wider(1900));
+        assert!(w.look_wider(2000));
+        w.check(Element::BottomGroup, true, false, 6000, String::new);
+        assert!(w.missing_long(6000));
+        w.check(Element::BottomGroup, false, true, 7000, String::new);
+        w.check(Element::BottomGroup, true, false, 8000, String::new);
+        w.check(Element::BottomGroup, true, false, 20_000, String::new);
+        assert!(!w.missing_long(20_000) && !w.look_wider(20_000));
+        w.reset();
+        w.check(Element::BottomGroup, true, false, 21_000, String::new);
+        w.check(Element::BottomGroup, true, false, 26_000, String::new);
+        assert!(w.missing_long(26_000), "another configuration");
     }
 }

@@ -120,7 +120,8 @@ as one zip beside it, with:
 - `places.json` (when the game window is being read): where in the captured picture each of the
   screenshots below was taken, the picture's size, the window's client area in it and the display
   scaling, and where the calculator had found the angle readout, the loading area and the hint row
-  on screen and at what text size, and which map view showed; no picture content;
+  on screen and at what text size, which map view showed, and the game's action bar colour and
+  weapon layout; no picture content;
 - only if *Screenshots* is ticked, or the report is made with *Create problem report with
   screenshots* from the notification area icon, and the game window is being read: pictures of the
   parts of the screen the calculator reads (the angle readout, the loading area, the map view it

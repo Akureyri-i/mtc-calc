@@ -19,6 +19,7 @@ pub mod locate;
 pub mod map;
 pub mod seats;
 pub mod text;
+pub mod ui_color;
 pub mod view;
 
 pub use view::{FrameView, PixelFormat};

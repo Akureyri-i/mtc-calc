@@ -283,7 +283,7 @@ pub(crate) struct Connections {
 }
 
 impl Connections {
-    /// For requests to `url`'s server, up to `kept` at once.
+    /// For requests to `url`'s server, up to `kept` at once; 0: a connection of its own for each.
     pub(crate) fn to(url: &str, kept: usize) -> Self {
         Self::through(system_proxy().filter(|_| !is_loopback(url)), kept)
     }
@@ -317,13 +317,13 @@ impl Connections {
 
     /// The whole body of `url`, at most `limit` bytes; one shorter than its Content-Length fails.
     /// Counts its stalls and failure, and the bytes and time of a body that arrived whole. `heard`
-    /// is called whenever something of it arrives.
-    pub(crate) fn fetch(&self, url: &str, limit: u64, heard: &dyn Fn()) -> Result<Vec<u8>, Failure> {
+    /// is called whenever something of it arrives, with the bytes here so far.
+    pub(crate) fn fetch(&self, url: &str, limit: u64, heard: &dyn Fn(usize)) -> Result<Vec<u8>, Failure> {
         self.fetch_shown(url, limit, heard, false)
     }
 
     /// As `fetch`, with the body in `progress` when `shown`.
-    fn fetch_shown(&self, url: &str, limit: u64, heard: &dyn Fn(), shown: bool) -> Result<Vec<u8>, Failure> {
+    fn fetch_shown(&self, url: &str, limit: u64, heard: &dyn Fn(usize), shown: bool) -> Result<Vec<u8>, Failure> {
         let started = Instant::now();
         let result = self.call(url).and_then(|r| read_body(r, limit, heard, shown));
         let mut s = summary();
@@ -342,10 +342,10 @@ impl Connections {
 
 /// The whole body of `url` over a connection of its own (`Connections::fetch`), shown in `progress`.
 pub(crate) fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
-    Connections::to(url, 1).fetch_shown(url, limit, &|| {}, true)
+    Connections::to(url, 1).fetch_shown(url, limit, &|_| {}, true)
 }
 
-fn read_body(response: ureq::Response, limit: u64, heard: &dyn Fn(), shown: bool) -> Result<Vec<u8>, Failure> {
+fn read_body(response: ureq::Response, limit: u64, heard: &dyn Fn(usize), shown: bool) -> Result<Vec<u8>, Failure> {
     let expected: Option<usize> = response.header("Content-Length").and_then(|v| v.parse().ok());
     let mut reader = response.into_reader().take(limit);
     let mut bytes = Vec::with_capacity(expected.unwrap_or(0).min(limit as usize));
@@ -355,7 +355,6 @@ fn read_body(response: ureq::Response, limit: u64, heard: &dyn Fn(), shown: bool
         let waited = Instant::now();
         let read = reader.read(&mut chunk);
         let wait = waited.elapsed();
-        heard();
         let n = match read {
             Ok(n) => n,
             Err(e) => {
@@ -373,6 +372,7 @@ fn read_body(response: ureq::Response, limit: u64, heard: &dyn Fn(), shown: bool
             break;
         }
         bytes.extend_from_slice(&chunk[..n]);
+        heard(bytes.len());
         if let Some(t) = &mut transfer {
             t.add(n as u64);
         }

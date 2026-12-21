@@ -93,6 +93,10 @@ pub struct Prefs {
     pub readout_rows: Vec<(String, i32)>,
     #[serde(default)]
     pub box_rows: Vec<(String, i32)>,
+    /// The game's "Action bar color" measured on screen when it is not the default
+    /// (`LoadingPipeline::take_action_color`): a run starts reading with it.
+    #[serde(default)]
+    pub action_color: Option<[u8; 3]>,
     /// `DEFAULTS_VERSION` when the file was written (0: before it existed, so a file without it
     /// reads 0, not the new default's version).
     #[serde(default)]
@@ -113,6 +117,7 @@ impl Default for Prefs {
             card_text_fits: Vec::new(),
             readout_rows: Vec::new(),
             box_rows: Vec::new(),
+            action_color: None,
             panel_gunner_offset: None,
             panel_loader_offset: None,
             panel_gunner: None,

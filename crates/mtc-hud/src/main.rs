@@ -96,6 +96,10 @@ const IDLE_INTERVAL: Duration = Duration::from_millis(200);
 /// `UNREAD_INTERVAL` until it reads again: each try then costs some 10–20 ms.
 const UNREAD_SLOW_AFTER: Duration = Duration::from_secs(1);
 const UNREAD_INTERVAL: Duration = Duration::from_millis(100);
+/// The game draws the readout for artillery weapons only: under a weapon decided to be another
+/// kind it is looked for this seldom, which still finds it soon after a switch to an artillery
+/// weapon whose name has not read yet.
+const OTHER_WEAPON_INTERVAL: Duration = Duration::from_secs(1);
 /// The readout's anchor (reader x, from the bottom group's origin) on the reference layout: where
 /// the status card stands before the readout was ever read.
 const DEFAULT_READOUT_ANCHOR_X: i32 = 934;
@@ -472,6 +476,7 @@ impl GraphicsCaptureApiHandler for Hud {
         .map_err(|e| log::warn!("Input reading unavailable: {e}; shots are recorded from the screen only"))
         .ok();
         let mut loading = loading::LoadingPipeline::new();
+        loading.set_action_color(prefs::Prefs::load().action_color);
         // With Roblox elevated, F may never come through: shots are timed from the screen until a
         // key or click shows that input does.
         if input.is_some() && !ctx.flags.roblox_elevated {
@@ -830,18 +835,25 @@ impl GraphicsCaptureApiHandler for Hud {
         if let Some(l) = &self.flags.latency {
             l.lock().expect("latency lock").client = Some((geometry.client.x, geometry.client.y));
         }
-        // The readout is searched for (a wide strip) at the idle rate while absent; once found, only
-        // the columns around it are read back.
+        // The readout is searched for at the idle rate while absent (`OTHER_WEAPON_INTERVAL` under a
+        // weapon decided to be no artillery); once found, only the columns around it are read back.
         let unread_long = self.unread_since.is_some_and(|t| t.elapsed() >= UNREAD_SLOW_AFTER);
-        let read_aim = if unread_long {
-            self.last_aim.elapsed() >= UNREAD_INTERVAL
+        let artillery_or_unknown = self.loading.weapon().is_none() || self.loading.is_artillery();
+        let read_aim = if self.aim_present {
+            !unread_long || self.last_aim.elapsed() >= UNREAD_INTERVAL
         } else {
-            self.aim_present || self.last_aim.elapsed() >= IDLE_INTERVAL
+            self.last_aim.elapsed() >= if artillery_or_unknown { IDLE_INTERVAL } else { OTHER_WEAPON_INTERVAL }
         };
         let near = read_aim && self.aim.knows_place();
         // The readout's region as the reader sees it (at its placement's `bottom_origin`: the
         // readout's own rows, `readout_rows`) and the frame rectangle read for it.
         let rp = placement.bottom_moved(self.readout_rows.shift());
+        self.fail_shots.screen = failshots::Screen {
+            frame: frame_size,
+            client: [origin.0, origin.1, placement.layout.width as i32, placement.layout.height as i32],
+            dpi: placement.layout.dpi,
+            readout_rows: self.readout_rows.shift().1,
+        };
         let bottom = rp.bottom_origin();
         let aim_rect = if read_aim { self.aim.wanted_region(bottom) } else { (0, 0, 0, 0) };
         let (x, y, w, h) = if read_aim { rp.bottom_source(aim_rect, frame_size) } else { (0, 0, 0, 0) };
@@ -869,15 +881,12 @@ impl GraphicsCaptureApiHandler for Hud {
         let mut area_bytes = 0;
         let (result, readout_fresh) = if read_aim {
             self.last_aim = Instant::now();
-            // Expected at the gunner seat or right after a reading: a search there tries both
-            // planes the labels are looked for on.
-            let expected = self.seats.may_be_gunner(cue_ms, SEAT_MENU_RECENT_MS) || self.last_read_at.is_some_and(|t| t.elapsed() <= READOUT_LOST_WITHIN);
-            self.aim.set_expected(expected);
             self.aim.set_clock(cue_ms);
             // The translated labels, looked for once a second while the readout does not read: not
             // only at the gunner seat, as the seat menu does not read translated either.
             // Once confirmed English or already flagged, skip translated-label checks.
-            let foreign_due = !self.status.not_english()
+            let foreign_due = artillery_or_unknown
+                && !self.status.not_english()
                 && !self.status.english_confirmed()
                 && self.foreign_checked_ms.is_none_or(|t| cue_ms.saturating_sub(t) >= status::FOREIGN_CHECK_MS);
             let mut foreign = None;
@@ -927,9 +936,13 @@ impl GraphicsCaptureApiHandler for Hud {
                     (r, true)
                 }
             };
+            if let Some(x) = self.aim.take_new_place() {
+                log::info!("Angle readout found off the places the ammo bar's rule gives, at reader x {x}: looked at there from now on");
+            }
             // A reading that moved faster than the gun turns is a misread: not read.
             let r = self.readout_guard.check(r, self.loading.weapon(), Instant::now());
-            if self.loading.gunner_seen(self.started.elapsed().as_millis() as u64) {
+            // A tank's gunner seat has no readout to read.
+            if artillery_or_unknown && self.loading.gunner_seen(self.started.elapsed().as_millis() as u64) {
                 let kind = match &r {
                     AimResult::Read(_) => 0,
                     AimResult::Unreadable { .. } => 1,
@@ -1239,6 +1252,10 @@ impl GraphicsCaptureApiHandler for Hud {
             self.loading.set_countdown_box(bp.countdown_box());
             let screen = mtc_vision::layout::Screen { view: region_view(&self.loading_region), placement: bp };
             self.loading.process(&view, &screen, box_origin, label_centre(&result), held_x, cues.shows(mtc_vision::map::MapView::Full), now_ms);
+            if let Some(color) = self.loading.take_action_color() {
+                self.prefs.action_color = color;
+                self.prefs.save();
+            }
             // Measured only as at the gunner seat: the readout read on this frame, no map or sight
             // over the screen.
             let gunner_view = matches!(result, AimResult::Read(_)) && cues.primary() == Some(mtc_vision::map::MapView::Mini) && !cues.scoped();
@@ -1278,13 +1295,14 @@ impl GraphicsCaptureApiHandler for Hud {
         }
         let gunner = self.seats.gunner_now() && !cues.shows(mtc_vision::map::MapView::Full);
         let readout_scale = self.aim.scale().label.1 / self.aim_layout.readout_text().label.1;
-        watch_missing(&mut self.missing, &self.bottom, self.readout_rows.shift().1, gunner, (read_aim && self.loading.is_artillery(), !matches!(result, AimResult::Absent)), readout_scale, now_ms);
+        watch_missing(&mut self.missing, &self.bottom, self.readout_rows.shift().1, gunner, (self.loading.is_artillery(), self.aim_present), readout_scale, now_ms);
+        self.loading.look_wider(self.missing.look_wider(now_ms));
         self.status.update(status::Seen {
             admin: self.input_blocked(),
             readout_missing: self.missing.missing_long(now_ms),
             map_data_failed: self.fire.heights_failed(),
             map_unknown: self.maps.unrecognised(),
-            readout_read: matches!(result, AimResult::Read(_)),
+            readout_read: matches!(&result, AimResult::Read(r) if r.label >= status::ENGLISH_LABEL_MIN),
             readout_fresh: readout_fresh && matches!(result, AimResult::Read(_)),
             now_ms,
         });
@@ -1720,8 +1738,8 @@ impl Drop for Hud {
 
 /// What should show at the gunner seat (`gunner`: the seat menu just read says so, off the full
 /// map) and is not found, told by `MissingWatch`: the bottom group while the loading UI's region is
-/// looked at; the readout (`readout`: whether it should show, whether it was found) of an
-/// artillery weapon while the weapon box is in place.
+/// looked at; the readout (`readout`: whether it should show, whether it was there when last
+/// searched for) of an artillery weapon while the weapon box shows.
 fn watch_missing(missing: &mut missing::MissingWatch, bottom: &bottom::BottomLocator, readout_rows: i32, gunner: bool, readout: (bool, bool), readout_scale: f32, now_ms: u64) {
     let (looked, box_found) = bottom.box_watch(now_ms, 1000);
     let shift = bottom.shift().1;
@@ -1794,12 +1812,14 @@ impl Hud {
         std::fs::write(dir.join("report.txt"), summary).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("records.jsonl"), self.diag.run_lines(self.prefs.diag_settings()).join("\n") + "\n").map_err(|e| e.to_string())?;
         let mut taken: Vec<(&str, [i32; 4])> = Vec::new();
+        let mut failed = serde_json::Map::new();
         if screenshots {
             // The readout and the loading UI each where its part is placed, taller by the rows
             // either is looked for around its rule.
             let rp = placement.bottom_moved(self.readout_rows.shift());
             let bp = self.bottom.place(placement);
             let (lx, ly, lw, lh) = mtc_vision::loading::LOADING_REGION;
+            let lw = self.loading.reads_to().map_or(lw, |right| lw.max(right - lx));
             let (reach, b) = (mtc_vision::loading::WEAPON_BOX_FIND_REACH, bp.bottom_origin());
             let mut shots = vec![
                 ("readout", rp.bottom_source(AimReader::rows_region(rp.bottom_origin()), frame_size), None),
@@ -1836,21 +1856,25 @@ impl Hud {
             }
             // Pictures of recent recognition failures, named by kind and the second (as the log).
             for (kind, at_s, parts) in self.fail_shots.all() {
-                for (k, image) in parts.iter().enumerate() {
+                for (k, picture) in parts.iter().enumerate() {
                     let part = if parts.len() > 1 { format!("-{}", k + 1) } else { String::new() };
-                    image.save_png(&dir.join(format!("failed-{kind}-{at_s:.1}s{part}.png"))).map_err(|e| e.to_string())?;
+                    let name = format!("failed-{kind}-{at_s:.1}s{part}");
+                    picture.image.save_png(&dir.join(format!("{name}.png"))).map_err(|e| e.to_string())?;
+                    let s = picture.screen;
+                    failed.insert(name, serde_json::json!({ "at": picture.place, "frame": [s.frame.0, s.frame.1], "client": s.client, "dpi": s.dpi, "readout_rows": s.readout_rows }));
                 }
             }
         }
-        std::fs::write(dir.join("places.json"), self.report_places(placement, frame_size, &taken).to_string() + "
+        std::fs::write(dir.join("places.json"), self.report_places(placement, frame_size, &taken, failed).to_string() + "
 ").map_err(|e| e.to_string())?;
         finish_report(&dir)
     }
 
     /// Where a report's screenshots were taken in the captured frame (x, y, width, height), the
     /// frame and the client in it, and the places and sizes the HUD had found on screen then: the
-    /// report is read again from these as a recording (`report_session`).
-    fn report_places(&self, placement: &Placement, frame_size: (u32, u32), shots: &[(&str, [i32; 4])]) -> serde_json::Value {
+    /// report is read again from these as a recording (`report_session`). `failed`: the same for
+    /// each picture of a recent failure, with the window as it was then.
+    fn report_places(&self, placement: &Placement, frame_size: (u32, u32), shots: &[(&str, [i32; 4])], failed: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
         let l = placement.layout;
         let view = self.last_view.map(|(primary, scoped)| {
             let name = match primary {
@@ -1874,8 +1898,11 @@ impl Hud {
             "readout_settled": self.readout_rows.settled(),
             "readout_text": [(text * 1000.0).round() / 1000.0, self.aim.line_offset()],
             "hint_shift": [self.hint_row.shift().0, self.hint_row.shift().1],
+            "action_color": self.loading.action_color(),
+            "weapon_column": self.loading.reads_to().is_some(),
             "view": view,
             "shots": shots.iter().map(|(name, r)| (name.to_string(), serde_json::json!(r))).collect::<serde_json::Map<_, _>>(),
+            "failed": failed,
         })
     }
 
@@ -2309,7 +2336,7 @@ impl Hud {
         let read_lately = self.readout_seen_ms.is_some_and(|t| now_ms.saturating_sub(t) <= 10_000) && !self.status.not_english();
         let language = if self.status.not_english() {
             item(t("checklist.language"), t("check.not_english").to_owned(), CheckStatus::Problem, Some(t("fix.language")))
-        } else if read_lately || self.status.english_confirmed() {
+        } else if self.status.english_lately(now_ms, 10_000) || self.status.english_confirmed() {
             item(t("checklist.language"), t("check.english").to_owned(), CheckStatus::Ok, None)
         } else {
             item(t("checklist.language"), t("check.unknown").to_owned(), CheckStatus::Waiting, None)
@@ -2479,7 +2506,7 @@ impl Hud {
     fn charge_marks(&mut self, placement: &Placement, now_ms: u64) -> Option<ChargeMarks> {
         use mtc_ammo::ChargeLevel;
         use mtc_vision::loading::{CARD_HALF, Charge, charge_row_centre};
-        let (seat, weapon, cards) = self.loading.menu_cards(now_ms)?;
+        let (shift, weapon, cards) = self.loading.menu_cards(now_ms)?;
         self.fire.selected()?;
         let (fx, fy) = (f64::from(self.screen_offset.0), f64::from(self.screen_offset.1));
         let mut dots = Vec::new();
@@ -2507,7 +2534,7 @@ impl Hud {
                 };
                 // Read at the bottom origin; on screen where the bottom group puts it.
                 let bp = self.bottom.place(placement);
-                let (x, y) = bp.bottom_to_frame((card.centre_x + CARD_HALF - CHARGE_DOT_INSET, f64::from(bp.bottom_origin().1) + charge_row_centre(seat, charge)));
+                let (x, y) = bp.bottom_to_frame((card.centre_x + CARD_HALF - CHARGE_DOT_INSET, f64::from(bp.bottom_origin().1) + charge_row_centre(shift, charge)));
                 dots.push(ChargeDot { x: (fx + x) as f32, y: (fy + y) as f32, reaches });
             }
         }
@@ -3040,7 +3067,9 @@ fn replay(id: &str) {
     // readout text matches the frame last read (`readout_skip`), the two results compared.
     let check_skip = std::env::args().any(|a| a == "--check-readout-skip");
     let mut skip_last: Option<(readout_skip::TextMask, readout_skip::ReaderSettings, AimResult)> = None;
-    let mut last_read_ms: Option<u64> = None;
+    // The readout seen on the frame before, and the last look for it under a weapon that is no
+    // artillery (`OTHER_WEAPON_INTERVAL`), as live.
+    let (mut aim_present, mut other_weapon_look_ms) = (false, None::<u64>);
     // Where the calculator would say it is stuck, as live (the log names each problem as it comes
     // and goes).
     let mut status_watch = status::StatusWatch::default();
@@ -3289,11 +3318,21 @@ fn replay(id: &str) {
             None
         };
         let settings = (aim.scale(), aim.line_offset());
-        let expected = seat_watch.may_be_gunner(meta.t_ms, SEAT_MENU_RECENT_MS) || last_read_ms.is_some_and(|t| meta.t_ms.saturating_sub(t) <= READOUT_LOST_WITHIN.as_millis() as u64);
-        aim.set_expected(expected);
         aim.set_clock(meta.t_ms);
-        let result = aim.read(&aim_view, aim_origin);
-        if !matches!(result, AimResult::Read(_))
+        // As live: under a weapon decided to be no artillery an absent readout is looked for once a
+        // second.
+        let artillery_or_unknown = loading.weapon().is_none() || loading.is_artillery();
+        let look = artillery_or_unknown || aim_present || other_weapon_look_ms.is_none_or(|t| meta.t_ms.saturating_sub(t) >= OTHER_WEAPON_INTERVAL.as_millis() as u64);
+        if !artillery_or_unknown && look {
+            other_weapon_look_ms = Some(meta.t_ms);
+        }
+        let result = if look { aim.read(&aim_view, aim_origin) } else { AimResult::Absent };
+        aim_present = !matches!(result, AimResult::Absent);
+        if let Some(x) = aim.take_new_place() {
+            log::info!("Angle readout found off the places the ammo bar's rule gives, at reader x {x}: looked at there from now on");
+        }
+        if artillery_or_unknown
+            && !matches!(result, AimResult::Read(_))
             && !status_watch.not_english()
             && !status_watch.english_confirmed()
             && foreign_checked_ms.is_none_or(|t| meta.t_ms.saturating_sub(t) >= status::FOREIGN_CHECK_MS)
@@ -3378,7 +3417,6 @@ fn replay(id: &str) {
         }
         if let AimResult::Read(r) = &result {
             count.0 += 1;
-            last_read_ms = Some(meta.t_ms);
             // The strip in comparison mode (the readout's own words) where the HUD would put it.
             if let Some(dir) = &render_aim
                 && aim_rendered.get(&key).is_none_or(|&t| meta.t_ms.saturating_sub(t) >= 10_000)
@@ -3455,12 +3493,13 @@ fn replay(id: &str) {
         let gunner = seat_watch.gunner_now() && !c.shows(mtc_vision::map::MapView::Full);
         let readout_scale = aim.scale().label.1 / aim_layout.readout_text().label.1;
         watch_missing(&mut missing_watch, &bottom_locator, readout_rows.shift().1, gunner, (loading.is_artillery(), !matches!(result, AimResult::Absent)), readout_scale, meta.t_ms);
+        loading.look_wider(missing_watch.look_wider(meta.t_ms));
         status_watch.update(status::Seen {
             admin: false,
             readout_missing: missing_watch.missing_long(meta.t_ms),
             map_data_failed: false,
             map_unknown: pipeline.unrecognised(),
-            readout_read: matches!(result, AimResult::Read(_)),
+            readout_read: matches!(&result, AimResult::Read(r) if r.label >= status::ENGLISH_LABEL_MIN),
             readout_fresh: matches!(result, AimResult::Read(_)),
             now_ms: meta.t_ms,
         });

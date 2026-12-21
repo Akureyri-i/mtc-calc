@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use memmap2::Mmap;
 
@@ -128,10 +128,24 @@ struct ObjectivesFile {
     maps: HashMap<String, Vec<Objective>>,
 }
 
+fn replaced() -> &'static Mutex<HashMap<String, &'static [Objective]>> {
+    static REPLACED: OnceLock<Mutex<HashMap<String, &'static [Objective]>>> = OnceLock::new();
+    REPLACED.get_or_init(Default::default)
+}
+
+/// Puts other objectives on a map for the rest of the process: the website's made-up map sits in
+/// the frame of one in the table and has its own.
+pub fn replace_objectives(map_id: &str, list: Vec<Objective>) {
+    replaced().lock().expect("objectives").insert(map_id.to_owned(), Vec::leak(list));
+}
+
 /// Objectives of a map from `data/objectives.json` (measured on recordings; they
 /// sit at fixed places on each map). Empty for maps
 /// outside the table.
 pub fn objectives(map_id: &str) -> &'static [Objective] {
+    if let Some(list) = replaced().lock().expect("objectives").get(map_id) {
+        return list;
+    }
     static TABLE: OnceLock<HashMap<String, Vec<Objective>>> = OnceLock::new();
     TABLE
         .get_or_init(|| {

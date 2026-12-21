@@ -174,6 +174,7 @@ mod tests {
             anchor_x: 900,
             label_x: 800,
             cost,
+            label: 0.9,
         })
     }
 
