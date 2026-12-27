@@ -569,8 +569,9 @@ Connection: close
         let proxy = format!("http://{}", answering("via proxy"));
         let call_through = |url: &str, proxy: Option<String>| Connections::through(proxy, 1).call(url);
         assert_eq!(call_through(&url, Some(proxy)).unwrap().into_string().unwrap(), "via proxy");
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        assert_eq!(call_through(&url, Some(format!("http://{dead}"))).unwrap().into_string().unwrap(), "direct");
+        // Nobody listens on port 1, and it is never handed out: a port just let go can be another
+        // test's server by the time it is called.
+        assert_eq!(call_through(&url, Some("http://127.0.0.1:1".into())).unwrap().into_string().unwrap(), "direct");
         assert_eq!(call_through(&url, None).unwrap().into_string().unwrap(), "direct");
     }
 
