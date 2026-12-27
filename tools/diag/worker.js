@@ -12,9 +12,8 @@
 // builds a version's source gets the released file, byte for byte, and is taken as well. The
 // versions before 0.2.4 do not name it yet and are taken by their number.
 //
-// Every record is checked by one rule, whatever the field (`proper`). The shots stored in a day and
-// the database's size are capped, so that a fault cannot fill it. A daily cron deletes rows older than
-// 12 months.
+// Every record is checked by one rule, whatever the field (`proper`). A daily cron deletes rows older
+// than 12 months.
 //
 //   wrangler d1 execute mtc-stats --file tools/diag/schema.sql
 //   wrangler deploy tools/diag/worker.js   (binding: DB = mtc-stats; cron: daily)
@@ -51,13 +50,9 @@ const MAX_DEPTH = 12;
 // Days a record may wait on a player's PC before it is sent, and ahead by the PC's clock.
 const DAYS_BACK = 60;
 const DAYS_AHEAD = 1;
-// Five times the busiest day so far, and most of the 500 MB a database may hold.
-const DAY_SHOTS = 20000;
-const MAX_DATABASE = 400e6;
 
 const seen = new Map(); // ip -> [minute, count], this isolate only
 const known = new Map(); // checksum -> [released, looked up at], this isolate only
-let room = [true, 0]; // whether there is room for more today, looked up at
 
 function limited(ip) {
   const minute = Math.floor(Date.now() / 60000);
@@ -78,21 +73,6 @@ async function released(program, env) {
   if (known.size > 1000) known.clear();
   known.set(program, [found, Date.now()]);
   return found;
-}
-
-/**
- * Whether the shots stored today and the database are under their caps (looked up once a minute).
- * Counted is every shot stored since the first of today's, whatever day it is of: records that
- * waited on a PC, or a fault sending old ones, fill the database as well. (When a record arrived is
- * not stored, so this is the measure there is.) What is refused is sent again by the program later.
- */
-async function hasRoom(env) {
-  if (Date.now() - room[1] < 60e3) return room[0];
-  const today = new Date().toISOString().slice(0, 10);
-  const { results, meta } = await env.DB.prepare("SELECT MIN(id) AS first, MAX(id) AS last FROM shots WHERE day = ?").bind(today).all();
-  const { first, last } = results[0];
-  room = [(first === null || last - first < DAY_SHOTS) && !(meta.size_after > MAX_DATABASE), Date.now()];
-  return room[0];
 }
 
 /** Plain JSON of reasonable size: short texts without control or unassigned characters, short lists. */
@@ -124,7 +104,6 @@ export default {
     const program = request.headers.get("X-Program");
     const official = program !== null && (await released(program, env));
     if (program !== null && !official) return new Response("not a released build", { status: 403 });
-    if (!(await hasRoom(env))) return new Response("full for now", { status: 503 });
     const body = await request.text();
     if (body.length > MAX_BODY) return new Response("too large", { status: 413 });
     const lines = body.split("\n").filter((l) => l.trim().length > 0).slice(0, MAX_LINES);

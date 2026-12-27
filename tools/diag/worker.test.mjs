@@ -7,14 +7,13 @@ const RELEASED = "a".repeat(64);
 const shot = { kind: "shot", v: 6, run: "0123456789abcdef", app: "0.2.4", day: new Date().toISOString().slice(0, 10), map: "rohkshort", weapon: "155mm M284", elevation: 14.96, gun: [0.79, 0.31], sure: true };
 
 /** A receiver of its own (it remembers between requests) and what it stored. */
-async function receiver({ shotsToday = 0, size = 1e8 } = {}) {
+async function receiver() {
   const { default: worker } = await import(`./worker.js?${Math.random()}`);
   const stored = [];
   const lookups = [];
   const statement = (sql, args = []) => ({
     bind: (...a) => statement(sql, a),
     first: async () => (lookups.push(args[0]), args[0] === RELEASED ? { yes: 1 } : null),
-    all: async () => ({ results: [shotsToday ? { first: 1, last: shotsToday } : { first: null, last: null }], meta: { size_after: size } }),
     line: args.at(-1),
   });
   const env = { DB: { prepare: (sql) => statement(sql), batch: async (list) => stored.push(...list.map((s) => s.line)) } };
@@ -70,10 +69,4 @@ test("one rule for every field", async () => {
   const good = [shot, { ...shot, day: day(-20) }, { ...shot, weapon: "152 mm 2А33 火炮" }, { ...shot, weapon: null }];
   await post([...bad, ...good], RELEASED);
   assert.equal(stored.length, good.length);
-});
-
-test("a full day and a full database take no more", async () => {
-  assert.equal(await (await receiver({ shotsToday: 25000 })).post([shot], RELEASED), 503);
-  assert.equal(await (await receiver({ size: 450e6 })).post([shot], RELEASED), 503);
-  assert.equal(await (await receiver({ shotsToday: 4000 })).post([shot], RELEASED), 204);
 });
