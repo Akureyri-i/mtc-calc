@@ -4,3 +4,5 @@
 *.webp binary
 *.ttf binary
 *.bin binary
+# Carried in the program as they are.
+data/bundle/* -text

@@ -1,0 +1,489 @@
+{
+  "weapons": [
+    {
+      "name": "105mm M2A1",
+      "wiki_elevation": [
+        -5.0,
+        35.0
+      ],
+      "wiki_speed": [
+        6.0,
+        4.0
+      ],
+      "vehicles": [
+        "M7 Priest"
+      ]
+    },
+    {
+      "name": "120mm M120",
+      "wiki_elevation": [
+        -20.0,
+        15.0
+      ],
+      "wiki_speed": [
+        40.0,
+        30.0
+      ],
+      "vehicles": [
+        "M120/Soltam K6"
+      ]
+    },
+    {
+      "name": "122mm D-30",
+      "wiki_elevation": [
+        -5.0,
+        45.0
+      ],
+      "wiki_speed": [
+        21.0,
+        16.0
+      ],
+      "vehicles": [
+        "122mm D-30",
+        "T-34-122"
+      ]
+    },
+    {
+      "name": "122mm Grad",
+      "wiki_elevation": [
+        -15.0,
+        55.0
+      ],
+      "wiki_speed": [
+        100.0,
+        100.0
+      ],
+      "vehicles": [
+        "BM-21 Grad",
+        "LUAZ-672"
+      ]
+    },
+    {
+      "name": "150 mm Wgr.41 Spr rocket",
+      "wiki_elevation": [
+        -7.0,
+        40.0
+      ],
+      "wiki_speed": [
+        8.0,
+        6.0
+      ],
+      "vehicles": [
+        "Pz.W.42"
+      ]
+    },
+    {
+      "name": "152mm 2A33",
+      "wiki_elevation": [
+        -5.0,
+        45.0
+      ],
+      "wiki_speed": [
+        20.0,
+        20.0
+      ],
+      "vehicles": [
+        "SAU-2"
+      ]
+    },
+    {
+      "name": "152mm 2A64",
+      "wiki_elevation": [
+        -3.0,
+        52.0
+      ],
+      "wiki_speed": [
+        10.0,
+        5.5
+      ],
+      "vehicles": [
+        "2S19 Msta-S"
+      ]
+    },
+    {
+      "name": "152mm 2A64M",
+      "wiki_elevation": [
+        -3.0,
+        70.0
+      ],
+      "wiki_speed": [
+        10.0,
+        7.0
+      ],
+      "vehicles": [
+        "2S19 Msta-S",
+        "2S43"
+      ]
+    },
+    {
+      "name": "155mm L62",
+      "wiki_elevation": [
+        -2.5,
+        65.0
+      ],
+      "wiki_speed": [
+        11.25,
+        11.25
+      ],
+      "vehicles": [
+        "PzH 2000"
+      ]
+    },
+    {
+      "name": "155mm M185",
+      "wiki_elevation": [
+        -3.0,
+        75.0
+      ],
+      "wiki_speed": [
+        11.0,
+        7.0
+      ],
+      "vehicles": [
+        "M109"
+      ]
+    },
+    {
+      "name": "155mm M284",
+      "wiki_elevation": [
+        -3.0,
+        75.0
+      ],
+      "wiki_speed": [
+        14.0,
+        16.0
+      ],
+      "vehicles": [
+        "M109A6"
+      ]
+    },
+    {
+      "name": "203mm 2A44",
+      "wiki_elevation": [
+        -0.01,
+        60.0
+      ],
+      "wiki_speed": [
+        5.0,
+        5.0
+      ],
+      "vehicles": [
+        "2S7 Pion"
+      ]
+    },
+    {
+      "name": "212mm RBU-6000",
+      "wiki_elevation": [
+        -7.0,
+        45.0
+      ],
+      "wiki_speed": [
+        60.0,
+        60.0
+      ],
+      "vehicles": [
+        "RBU-6000 MT-LB"
+      ]
+    },
+    {
+      "name": "220mm TOS-1A",
+      "wiki_elevation": [
+        -1.0,
+        45.0
+      ],
+      "wiki_speed": [
+        37.0,
+        7.0
+      ],
+      "vehicles": [
+        "TOS-1A BM-1"
+      ]
+    },
+    {
+      "name": "227mm M269",
+      "wiki_elevation": [
+        0.0,
+        45.0
+      ],
+      "wiki_speed": [
+        10.0,
+        8.0
+      ],
+      "vehicles": [
+        "M270 MLRS"
+      ]
+    },
+    {
+      "name": "30mm AG-30",
+      "wiki_elevation": [
+        -4.0,
+        74.0
+      ],
+      "wiki_speed": [
+        60.0,
+        35.0
+      ],
+      "vehicles": [
+        "BMP-2M",
+        "BTR-90",
+        "T-62 Berezhok"
+      ]
+    },
+    {
+      "name": "30mm AGS-17",
+      "wiki_elevation": [
+        -15.0,
+        45.0
+      ],
+      "wiki_speed": [
+        80.0,
+        80.0
+      ],
+      "vehicles": [
+        "AGS-17",
+        "BMP-1TS",
+        "BMP-30M",
+        "BMPT Spyridon",
+        "BTR-4",
+        "Chonma-20",
+        "GAZ Tigr M",
+        "Object 781",
+        "T-64E"
+      ]
+    },
+    {
+      "name": "380mm RW61",
+      "wiki_elevation": [
+        -1.0,
+        72.0
+      ],
+      "wiki_speed": [
+        6.0,
+        4.0
+      ],
+      "vehicles": [
+        "Sturmtiger"
+      ]
+    },
+    {
+      "name": "40mm MK-19",
+      "wiki_elevation": [
+        -15.0,
+        45.0
+      ],
+      "wiki_speed": [
+        100.0,
+        100.0
+      ],
+      "vehicles": [
+        "Ariete PSO",
+        "CV 9040C",
+        "Humvee",
+        "M1117 ASV"
+      ]
+    },
+    {
+      "name": "60 mm Soltam Mortar",
+      "wiki_elevation": [
+        -25.0,
+        60.0
+      ],
+      "wiki_speed": [
+        60.0,
+        60.0
+      ],
+      "vehicles": [
+        "Merkava Mk.1B",
+        "Merkava Mk.4M",
+        "Namer 30",
+        "Namer APC"
+      ]
+    },
+    {
+      "name": "60mm M2",
+      "wiki_elevation": [
+        -12.5,
+        32.5
+      ],
+      "wiki_speed": [
+        15.0,
+        15.0
+      ],
+      "vehicles": [
+        "Mortar"
+      ]
+    },
+    {
+      "name": "7.2 in T37",
+      "wiki_elevation": [
+        -10.0,
+        25.0
+      ],
+      "wiki_speed": [
+        24.0,
+        4.0
+      ],
+      "vehicles": [
+        "M4A1 M17 Whizbang"
+      ]
+    },
+    {
+      "name": "F-82 Automatic Mortar",
+      "wiki_elevation": [
+        -1.16,
+        85.0
+      ],
+      "wiki_speed": [
+        15.0,
+        15.0
+      ],
+      "vehicles": [
+        "82mm 2B9 Vasilek"
+      ]
+    },
+    {
+      "name": "FB-10A",
+      "wiki_elevation": [
+        -9.0,
+        85.0
+      ],
+      "wiki_speed": [
+        50.0,
+        50.0
+      ],
+      "vehicles": [
+        "CS/SA5"
+      ]
+    },
+    {
+      "name": "L9A1 165mm",
+      "wiki_elevation": [
+        -10.0,
+        18.0
+      ],
+      "wiki_speed": [
+        24.0,
+        4.0
+      ],
+      "vehicles": [
+        "Centurion Mk.5 AVRE",
+        "Churchill AVRE"
+      ]
+    },
+    {
+      "name": "M-13 MLRS",
+      "wiki_elevation": [
+        -1.0,
+        33.75
+      ],
+      "wiki_speed": [
+        6.0,
+        4.0
+      ],
+      "vehicles": [
+        "BM-13"
+      ]
+    },
+    {
+      "name": "M8 Rocket",
+      "wiki_elevation": [
+        -10.0,
+        25.0
+      ],
+      "wiki_speed": [
+        24.0,
+        4.0
+      ],
+      "vehicles": [
+        "M26 T99",
+        "M4A2 T34 Calliope"
+      ]
+    },
+    {
+      "name": "Mörser Karl 600mm",
+      "wiki_elevation": [
+        -1.0,
+        70.0
+      ],
+      "wiki_speed": [
+        0.0,
+        7.0
+      ],
+      "vehicles": [
+        "Karl-Gerät"
+      ]
+    },
+    {
+      "name": "Propane Cannon",
+      "wiki_elevation": [
+        -30.0,
+        30.0
+      ],
+      "wiki_speed": [
+        45.0,
+        45.0
+      ],
+      "vehicles": [
+        "HellCannon"
+      ]
+    },
+    {
+      "name": "Rocketetet",
+      "wiki_elevation": [
+        -1.0,
+        45.0
+      ],
+      "wiki_speed": [
+        14.0,
+        4.0
+      ],
+      "vehicles": [
+        "RSZO-1",
+        "RSZO-2"
+      ]
+    },
+    {
+      "name": "SS-26",
+      "wiki_elevation": [
+        -25.0,
+        0.0
+      ],
+      "wiki_speed": [
+        10.0,
+        8.0
+      ],
+      "vehicles": [
+        "9K720 Iskander"
+      ]
+    },
+    {
+      "name": "TT-250 Tank Torpedo",
+      "wiki_elevation": [
+        -8.0,
+        33.0
+      ],
+      "wiki_speed": [
+        14.0,
+        4.0
+      ],
+      "vehicles": [
+        "RBT-5"
+      ]
+    },
+    {
+      "name": "UB-32",
+      "wiki_elevation": [
+        -7.0,
+        45.0
+      ],
+      "wiki_speed": [
+        45.0,
+        45.0
+      ],
+      "vehicles": [
+        "Strela-MLRS",
+        "UB-32"
+      ]
+    }
+  ]
+}

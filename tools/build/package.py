@@ -1,51 +1,73 @@
 """Builds the release program dist/MTC-Calculator.exe: mtc-hud with the `gui` feature (no console
-window) and the `bundle` feature. It carries the fonts in assets/fonts, and the wiki's ammunition
-data and the weapon table built from it, downloaded during the build by the program's own code
-(mtc-ammo's `fetch_data` example). Map files are downloaded by the program on first use.
+window) and the `bundle` feature. The same source gives the same file, byte for byte, on any
+Windows machine and on any day:
 
-The release workflow (.github/workflows/release.yml) runs this on a version tag. It runs the same
-on any Windows machine with the Rust version below and Visual Studio's C++ build tools. It links
-in a developer prompt's environment with the MSVC toolset below where installed (required in the
-workflow) and with the Windows SDK import libraries of the pinned NuGet package below, downloaded
-into target/, so the installed SDK does not matter; with another toolset the program works the
-same, but its bytes differ from the release's.
+- It carries the fonts in assets/fonts and the ammunition data in data/bundle (for a first start
+  where the wiki cannot be reached), both part of the source. Nothing is looked up during a build.
+- The Rust release is the one named below; rustup installs it when it is not there.
+- The linker, the C compiler (for the TLS library's C parts) and the libraries linked in are
+  Microsoft's packages named below, downloaded into target/build-tools once and checked against
+  their checksums. No Visual Studio is needed, and an installed one is not used.
+- Source paths compiled into the program (panic locations, debug information) are rewritten to
+  neutral names, and the finished file is checked for the build machine's folders. The linker
+  writes no time stamp, random identifier or record of the tools' build numbers.
 
-Source paths compiled into the program (panic locations, debug information) are rewritten to
-neutral names, and the finished file is checked for the build machine's folders. The linker
-writes no time stamp, random identifier or record of the tools' build numbers (the PDB's
-identifier is derived from the program's contents): the same commit, data, toolset and libraries
-build the same bytes.
+It needs Python 3.11 or later, rustup (https://rustup.rs; its offer to install Visual Studio can be
+declined), some 330 MB of downloads and 3 GB of disk space.
 
     python -I tools/build/package.py [--tag vX.Y.Z]   (on a tag in the workflow: that tag)
+
+The downloads are Microsoft's, under its own terms: https://go.microsoft.com/fwlink/?LinkId=2179911
+(Visual Studio Build Tools) and https://aka.ms/WinSDKLicenseURL (Windows SDK).
 """
-import functools
 import hashlib
-import io
 import os
 import shutil
 import struct
 import subprocess
 import sys
 import tomllib
+import urllib.parse
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # The Rust release the program is built with; the workflow installs it.
 TOOLCHAIN = "1.99.1"
-# The C++ toolset the release is linked with (Visual Studio 2022 17.14's).
+# The C++ toolset (Visual Studio 2022 17.14's) and the Windows SDK, as Microsoft publishes them for
+# its installer and on nuget.org: name, address, SHA-256 and, of the package's folders, the ones
+# used and where they go under TOOLS.
 MSVC = "14.44.35207"
-# The Windows SDK import libraries it is linked with: Microsoft's NuGet package of them, the same
-# on every machine whatever SDK is installed there.
 WINDOWS_SDK = "10.0.26100.9457"
-WINDOWS_SDK_SHA256 = "52bd17c63d3b6d268f385c358f34d0eb595b9c1deb3273855abd2ec5c095d132"
+VS = "https://download.visualstudio.microsoft.com/download/pr/"
+NUGET = "https://api.nuget.org/v3-flatcontainer/"
+VC = {f"Contents/VC/Tools/MSVC/{MSVC}/{part}/": f"vc/{to}/" for part, to in (("bin/Hostx64/x64", "bin"), ("include", "include"), ("lib/x64", "lib"))}
+PACKAGES = [
+    ("Tools.HostX64.TargetX64.base", VS + "68398668-2749-47a9-a7be-0f777acfa4bf/fb0eb9097fcac86ae264917fa543aecb6ab88c6656f29d912de56bfde802c541/Microsoft.VC.14.44.17.14.Tools.HostX64.TargetX64.base.vsix",
+     "fb0eb9097fcac86ae264917fa543aecb6ab88c6656f29d912de56bfde802c541", VC),
+    ("Tools.HostX64.TargetX64.Res.base", VS + "68398668-2749-47a9-a7be-0f777acfa4bf/aa79883c5534acad5f506f66a6e4f40c0a1f89b6867c3733d82583c34d7f0b30/Microsoft.VC.14.44.17.14.Tools.HostX64.TargetX64.Res.base.enu.vsix",
+     "aa79883c5534acad5f506f66a6e4f40c0a1f89b6867c3733d82583c34d7f0b30", VC),
+    ("CRT.Headers.base", VS + "c610cd8c-801b-44b8-a80a-82cc382aeb43/852382a9aa73502b7849c1bcadfb603ba7175c4e8b60e6aba03c7de711d4ece5/Microsoft.VC.14.44.17.14.CRT.Headers.base.vsix",
+     "852382a9aa73502b7849c1bcadfb603ba7175c4e8b60e6aba03c7de711d4ece5", VC),
+    ("CRT.x64.Desktop.base", VS + "67cf767c-5e71-47c2-a54a-cd5631e28942/f01f701a7bcd9587a340898c851424f6a52bb913a70c185ff0d5bf0288c5831a/Microsoft.VC.14.44.17.14.CRT.x64.Desktop.base.vsix",
+     "f01f701a7bcd9587a340898c851424f6a52bb913a70c185ff0d5bf0288c5831a", VC),
+    ("CRT.x64.Store.base", VS + "67cf767c-5e71-47c2-a54a-cd5631e28942/9135b03c0df53c7a0aa9bef7230a1c2ff4263a0ee7baa7e419d034f484f6bb56/Microsoft.VC.14.44.17.14.CRT.x64.Store.base.vsix",
+     "9135b03c0df53c7a0aa9bef7230a1c2ff4263a0ee7baa7e419d034f484f6bb56", VC),
+    ("Windows SDK libraries", NUGET + f"microsoft.windows.sdk.cpp.x64/{WINDOWS_SDK}/microsoft.windows.sdk.cpp.x64.{WINDOWS_SDK}.nupkg",
+     "52bd17c63d3b6d268f385c358f34d0eb595b9c1deb3273855abd2ec5c095d132", {"c/um/x64/": "sdk/um/", "c/ucrt/x64/": "sdk/ucrt/"}),
+    ("Windows SDK headers", NUGET + f"microsoft.windows.sdk.cpp/{WINDOWS_SDK}/microsoft.windows.sdk.cpp.{WINDOWS_SDK}.nupkg",
+     "1c8b332abba402808880ddba4d70e663f834ded44cf4771a2c191e9485e7cdcd", {"c/Include/10.0.26100.0/ucrt/": "sdk/include/"}),
+]
+# A folder per set of packages, so that another set is never mixed with this one.
+TOOLS = ROOT / "target" / "build-tools" / hashlib.sha256("".join(p[2] for p in PACKAGES).encode()).hexdigest()[:12]
 TARGET = ROOT / "target" / "release-gui"
 DIST = ROOT / "dist"
 NAME = "MTC-Calculator.exe"
 FONTS = ROOT / "assets" / "fonts"
-# What the ammunition data download leaves in the data cache that the program carries.
-DATA = ["shells.json", "artillery_weapons.json"]
+# The ammunition data the program carries: the wiki's as of the version (`update_data.py`).
+DATA = ROOT / "data" / "bundle"
 
 
 def sha256(path):
@@ -53,54 +75,70 @@ def sha256(path):
 
 
 def check_toolchain():
+    """Has rustup use the release's Rust from here on, installing it when missing, and returns its
+    version line."""
+    os.environ["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
+    if shutil.which("rustup") and TOOLCHAIN not in subprocess.run(["rustup", "toolchain", "list"], capture_output=True, text=True, check=True).stdout:
+        subprocess.run(["rustup", "toolchain", "install", TOOLCHAIN, "--profile", "minimal"], check=True)
     version = subprocess.run(["rustc", "--version"], capture_output=True, text=True, check=True).stdout.strip()
     if not version.startswith(f"rustc {TOOLCHAIN} "):
         sys.exit(f"{version}: the release is built with Rust {TOOLCHAIN}")
     return version
 
 
-def windows_sdk_libs():
-    """The pinned Windows SDK's x64 import library folders, downloaded once into target/ and
-    checked against their checksum."""
-    folder = ROOT / "target" / "windows-sdk" / WINDOWS_SDK
-    done = folder / ".complete"
+def fetch(package):
+    """Downloads one of `PACKAGES`, checks it and unpacks the folders used."""
+    name, url, checksum, folders = package
+    archive = TOOLS / f"{checksum}.zip"
+    print(f"  {name}", flush=True)
+    digest = hashlib.sha256()
+    request = urllib.request.Request(url, headers={"User-Agent": "mtc-calc-build"})
+    with urllib.request.urlopen(request, timeout=60) as response, open(archive, "wb") as f:
+        while block := response.read(1 << 20):
+            digest.update(block)
+            f.write(block)
+    if digest.hexdigest() != checksum:
+        archive.unlink()
+        sys.exit(f"{url}: not the file this build is made with")
+    with zipfile.ZipFile(archive) as z:
+        for member in z.infolist():
+            path = urllib.parse.unquote(member.filename)
+            for folder, to in folders.items():
+                rest = path[len(folder):]
+                # Libraries for other kinds of programs stand in folders of their own.
+                if path.startswith(folder) and rest and not path.endswith("/") and not (to == "vc/lib/" and "/" in rest):
+                    out = TOOLS / to / rest
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(z.read(member))
+    archive.unlink()
+
+
+def build_tools():
+    """The folder of the linker, compiler, headers and libraries in `PACKAGES`, fetched once."""
+    done = TOOLS / ".complete"
     if not done.is_file():
-        url = f"https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp.x64/{WINDOWS_SDK}/microsoft.windows.sdk.cpp.x64.{WINDOWS_SDK}.nupkg"
-        print(f"downloading the Windows SDK {WINDOWS_SDK} libraries from nuget.org...")
-        request = urllib.request.Request(url, headers={"User-Agent": "mtc-calc-build"})
-        with urllib.request.urlopen(request, timeout=300) as response:
-            package = response.read()
-        if hashlib.sha256(package).hexdigest() != WINDOWS_SDK_SHA256:
-            sys.exit(f"{url}: not the package this build is pinned to")
-        if folder.exists():
-            shutil.rmtree(folder)
-        with zipfile.ZipFile(io.BytesIO(package)) as z:
-            z.extractall(folder)
-        done.write_text(WINDOWS_SDK_SHA256 + "\n", encoding="utf-8")
-    return [folder / "c" / "um" / "x64", folder / "c" / "ucrt" / "x64"]
+        if TOOLS.exists():
+            shutil.rmtree(TOOLS)
+        TOOLS.mkdir(parents=True)
+        print("downloading the build tools from Microsoft (some 330 MB, once):")
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(fetch, PACKAGES))
+        done.write_text(MSVC + "\n", encoding="utf-8")
+    return TOOLS
 
 
-@functools.cache
 def link_environment():
-    """The variables of a Visual Studio developer prompt for x64, with the toolset `MSVC` where
-    installed (else Visual Studio's default one) and the pinned Windows SDK's libraries searched
-    first, and the toolset's version. rustc links with the prompt's tools when these are set."""
-    vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-    found = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], capture_output=True, text=True).stdout.strip() if vswhere.is_file() else ""
-    if not found:
-        sys.exit("Visual Studio's C++ build tools not found")
-    vcvars = Path(found) / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
-    pinned = f" -vcvars_ver={MSVC}" if (Path(found) / "VC" / "Tools" / "MSVC" / MSVC).is_dir() else ""
-    listing = subprocess.run(f'cmd /s /c ""{vcvars}" x64{pinned} >nul && set"', capture_output=True, text=True, check=True).stdout
-    env = {}
-    for line in listing.splitlines():
-        name, sep, value = line.partition("=")
-        if sep and name:
-            env[name.upper()] = value
-    if not env.get("VCTOOLSVERSION"):
-        sys.exit(f"{vcvars} gave no toolset")
-    env["LIB"] = os.pathsep.join([*map(str, windows_sdk_libs()), env.get("LIB", "")])
-    return env, env["VCTOOLSVERSION"].strip()
+    """The variables that have cargo, rustc and the C parts' build use the fetched tools only."""
+    tools = build_tools()
+    binaries = tools / "vc" / "bin"
+    return {
+        "PATH": os.pathsep.join([str(binaries), os.environ["PATH"]]),
+        "LIB": os.pathsep.join(str(tools / d) for d in ("sdk/um", "sdk/ucrt", "vc/lib")),
+        "INCLUDE": os.pathsep.join(str(tools / d) for d in ("vc/include", "sdk/include")),
+        "CC_X86_64_PC_WINDOWS_MSVC": str(binaries / "cl.exe"),
+        "AR_X86_64_PC_WINDOWS_MSVC": str(binaries / "lib.exe"),
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(binaries / "link.exe"),
+    }
 
 
 def linker_version(exe):
@@ -152,7 +190,7 @@ def build(bundle, out, folders):
     # build numbers (the Rich header), which servicing updates of one toolset change.
     flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO"]
     env = {name.upper(): value for name, value in os.environ.items()}
-    env.update(link_environment()[0])
+    env.update(link_environment())
     env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle))
     env.pop("RUSTFLAGS", None)
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "mtc-hud", "--features", "gui,bundle", "--target-dir", str(TARGET)], cwd=ROOT, env=env, check=True)
@@ -168,33 +206,23 @@ def build(bundle, out, folders):
 
 
 def gather(bundle):
-    """The fonts from the repository and the ammunition data downloaded now, laid out as the
-    program's caches are. Returns (file, SHA-256) of the downloaded data."""
+    """The fonts and the ammunition data from the source, laid out as the program's caches are.
+    Returns (file, SHA-256) of the data."""
     if bundle.exists():
         shutil.rmtree(bundle)
     (bundle / "fonts").mkdir(parents=True)
     for font in sorted(FONTS.glob("*.ttf")):
         shutil.copyfile(font, bundle / "fonts" / font.name)
-    cache = bundle.parent / f"{bundle.name}-download"
-    if cache.exists():
-        shutil.rmtree(cache)
-    cache.mkdir(parents=True)
-    subprocess.run(["cargo", "run", "--release", "--locked", "-p", "mtc-ammo", "--example", "fetch_data"], cwd=ROOT, env=dict(os.environ, MTC_DATA_CACHE=str(cache)), check=True)
     (bundle / "data").mkdir()
-    for name in DATA:
-        shutil.copyfile(cache / name, bundle / "data" / name)
-    shutil.rmtree(cache)
-    return [(f"data/{name}", sha256(bundle / "data" / name)) for name in DATA]
+    for file in sorted(DATA.glob("*.json")):
+        shutil.copyfile(file, bundle / "data" / file.name)
+    return [(f"data/{f.name}", sha256(f)) for f in sorted((bundle / "data").iterdir())]
 
 
 def main():
     args = sys.argv[1:]
     tag = args[args.index("--tag") + 1] if "--tag" in args else (os.environ.get("GITHUB_REF_NAME") if os.environ.get("GITHUB_REF_TYPE") == "tag" else None)
     rustc = check_toolchain()
-    toolset = link_environment()[1]
-    release_build = os.environ.get("GITHUB_ACTIONS") == "true"
-    if release_build and toolset != MSVC:
-        sys.exit(f"C++ toolset MSVC {toolset}: the release is linked with MSVC {MSVC}")
     version = program_version()
     if tag is not None and tag != f"v{version}":
         sys.exit(f"tag {tag} is not v{version}, the version in crates/mtc-hud/Cargo.toml")
@@ -202,21 +230,19 @@ def main():
     bundle = ROOT / "target" / "release-bundle"
     data = gather(bundle)
     out = build(bundle, DIST / NAME, folders)
-    linker = linker_version(out)
-    if release_build and linker != ".".join(MSVC.split(".")[:2]):
-        sys.exit(f"{out.name} was linked by MSVC {linker}, not {MSVC}")
+    if linker_version(out) != ".".join(MSVC.split(".")[:2]):
+        sys.exit(f"{out.name} was linked by MSVC {linker_version(out)}, not {MSVC}")
     digest = sha256(out)
-    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip() or "unknown"
+    # Only named in the workflow's summary: a downloaded source folder has no git, nor needs it.
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip() if shutil.which("git") else ""
     print(f"{out.relative_to(ROOT)}: {out.stat().st_size / 1e6:.1f} MB, no console window, no build machine folders, SHA-256 {digest}")
     for name, sha in data:
         print(f"  carries {name}: SHA-256 {sha}")
-    print(f"  linked with MSVC {toolset} (linker {linker}) and the Windows SDK {WINDOWS_SDK} libraries")
-    if toolset != MSVC:
-        print(f"  the release is linked with MSVC {MSVC}: the program works the same, its checksum differs from the release's")
+    print(f"  linked with MSVC {MSVC} and the Windows SDK {WINDOWS_SDK} libraries")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
-        lines = [f"## MTC Calculator {version}", "", f"Commit `{commit}`, {rustc}, MSVC {toolset}, Windows SDK {WINDOWS_SDK} libraries", "", "| File | SHA-256 |", "|---|---|", f"| `{NAME}` | `{digest}` |"]
-        lines += [f"| carried `{name}` (downloaded during the build) | `{sha}` |" for name, sha in data]
+        lines = [f"## MTC Calculator {version}", "", f"Commit `{commit or 'unknown'}`, {rustc}, MSVC {MSVC}, Windows SDK {WINDOWS_SDK} libraries", "", "| File | SHA-256 |", "|---|---|", f"| `{NAME}` | `{digest}` |"]
+        lines += [f"| carried `{name}` | `{sha}` |" for name, sha in data]
         with open(summary, "a", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
