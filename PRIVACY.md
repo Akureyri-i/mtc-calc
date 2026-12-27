@@ -107,6 +107,11 @@ developers have not tested.
   with its day only. Your IP address is used briefly to limit how often requests are accepted and is
   not stored, nor is the time a record arrived. Records older than 12 months are deleted
   automatically.
+- **Released builds only.** With each upload the calculator names the SHA-256 checksum of its own
+  program file, and the server takes the records only when it is a released build's. The checksum is
+  the same for everyone with the same version, says nothing about you or your PC, is in none of the
+  records and is not kept. Records of a program that was changed are refused; one built from a
+  version's source unchanged is the released file and is taken.
 - **See it yourself.** Settings, *DIAGNOSTICS*, *View data* opens exactly what is waiting to be
   sent.
 - Because the records carry no identity, we cannot find or delete one person's records. Turning

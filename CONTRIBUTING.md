@@ -30,4 +30,6 @@ Before a new language ships, its texts are checked for fit in the panels on reco
 
 See [Building from source](README.md#building-from-source). `cargo test --release` runs the tests; those that need recorded gameplay skip themselves when the recordings are not on the machine. Pull requests are built and tested on GitHub's machines.
 
+A build made from changed source works like any other, but the statistics server does not take its records: they would no longer all come from one program. See [PRIVACY.md](PRIVACY.md).
+
 Code, comments and commit messages are in English. Comments say what the code does and why.

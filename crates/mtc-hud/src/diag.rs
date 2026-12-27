@@ -480,8 +480,7 @@ pub fn capture_failure_line(window_error: Option<String>, picker_error: Option<S
 pub fn send_capture_failure(window_error: Option<String>, picker_error: Option<String>) {
     let Some(url) = std::env::var("MTC_DIAG_URL").ok().or_else(|| ENDPOINT.map(str::to_owned)) else { return };
     let body = capture_failure_line(window_error, picker_error) + "\n";
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(20)).build();
-    match agent.post(&url).set("Content-Type", "application/x-ndjson").send_string(&body) {
+    match post(&url, &body) {
         Ok(_) => log::info!("Statistics: the capture failure record sent"),
         Err(error) => log::info!("Statistics: the capture failure record not sent ({error})"),
     }
@@ -852,21 +851,19 @@ impl Diag {
             .spawn(move || {
                 let mut lines: Vec<String> = waiting.lines().map(str::to_owned).collect();
                 lines.push(run.clone());
-                let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(20)).build();
                 let (mut sent, mut kept) = (0, Vec::new());
-                for post in posts(lines) {
+                for lines in posts(lines) {
                     // After a failed post the rest waits for the next time.
                     if kept.is_empty() {
-                        let body = post.join("\n") + "\n";
-                        match agent.post(&url).set("Content-Type", "application/x-ndjson").send_string(&body) {
+                        match post(&url, &(lines.join("\n") + "\n")) {
                             Ok(_) => {
-                                sent += post.len();
+                                sent += lines.len();
                                 continue;
                             }
                             Err(error) => log::info!("Statistics: not sent ({error}), trying again later"),
                         }
                     }
-                    kept.extend(post);
+                    kept.extend(lines);
                 }
                 if sent > 0 {
                     log::info!("Statistics: sent {sent} lines");
@@ -888,6 +885,16 @@ impl Diag {
             }
         }
     }
+}
+
+/// Posts records with the checksum of this program's file, by which the receiver takes the ones of
+/// released builds only: another build can count and work out differently what it records. The
+/// checksum is every player's of a version, in no record, and not kept by the receiver.
+fn post(url: &str, body: &str) -> Result<ureq::Response, Box<ureq::Error>> {
+    static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let program = PROGRAM.get_or_init(|| std::env::current_exe().and_then(|exe| mtc_maps::sha256_file(&exe)).unwrap_or_default());
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(20)).build();
+    agent.post(url).set("Content-Type", "application/x-ndjson").set("X-Program", program).send_string(body).map_err(Box::new)
 }
 
 /// The run record as one line within `RUN_LINE_MAX_BYTES` (the receiver refuses longer lines): when
@@ -1057,6 +1064,9 @@ mod tests {
                 let done = text.find("\r\n\r\n").and_then(|head| {
                     let headers = text[..head].to_ascii_lowercase();
                     let rest = &text[head + 4..];
+                    // This test program's own checksum, as every post names its program's.
+                    let program = headers.lines().find_map(|l| l.strip_prefix("x-program:")).expect("the program's checksum");
+                    assert_eq!(program.trim(), mtc_maps::sha256_file(&std::env::current_exe().unwrap()).unwrap());
                     match headers.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())) {
                         Some(length) => (rest.len() >= length).then(|| rest.to_owned()),
                         None => rest.contains("\r\n0\r\n\r\n").then(|| rest.to_owned()),
@@ -1097,6 +1107,14 @@ mod tests {
         let body = server.join().unwrap();
         assert!(body.contains("\"kind\":\"shot\"") && body.contains("\"kind\":\"run\""), "{body}");
         assert!(!body.contains("Users"), "{body}");
+        // The receiver refuses a record with a field it does not list.
+        let receiver = include_str!("../../../tools/diag/worker.js");
+        let listed: std::collections::HashSet<&str> = receiver[receiver.find("const FIELDS").unwrap()..receiver.find("const MAX_TEXT").unwrap()].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+        for line in body.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            for field in line.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).chain(["swarm", "capture"]) {
+                assert!(listed.contains(field), "tools/diag/worker.js does not list the field {field}");
+            }
+        }
         assert!(!pending.exists());
         unsafe {
             std::env::remove_var("MTC_DIAG_DIR");

@@ -535,7 +535,8 @@ fn download_terrain(url: &str, sha256: &str, png: &Path) -> io::Result<()> {
     std::fs::rename(&partial, png)
 }
 
-fn sha256_file(path: &Path) -> io::Result<String> {
+/// A file's SHA-256, in lower-case hexadecimal digits.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 1 << 16];
