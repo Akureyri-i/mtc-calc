@@ -193,9 +193,9 @@ def build(bundle, out, folders):
     # Longest first, so the toolchain inside the user folder maps to its own name.
     remaps = [("rust", folders[0][1]), ("cargo", folders[1][1]), ("mtc-calc", folders[2][1]), ("home", folders[3][1])]
     # /Brepro: no time stamp or random identifier. /EMITTOOLVERSIONINFO:NO: no record of the tools'
-    # build numbers (the Rich header), which servicing updates of one toolset change. strip: no
-    # debugging file, whose identifier the program would carry.
-    flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO", "-Cstrip=symbols"]
+    # build numbers (the Rich header), which servicing updates of one toolset change.
+    # /DEBUG:NONE: no debugging file, whose identifier the program would carry.
+    flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO", "-Clink-arg=/DEBUG:NONE"]
     env = {name.upper(): value for name, value in os.environ.items()}
     env.update(link_environment())
     env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle), CARGO_PROFILE_RELEASE_DEBUG="false")
