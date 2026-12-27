@@ -1,9 +1,9 @@
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice3};
 use windows::core::Interface;
 use windows_capture::frame::Frame;
 
@@ -34,6 +34,35 @@ const BUCKET: u32 = 64;
 const REUSE_AREA: u64 = 2;
 /// A region staging texture unused this long is released.
 const IDLE_DROP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long to sleep between asking whether a copy is ready.
+const READY_POLL: std::time::Duration = std::time::Duration::from_micros(500);
+/// A copy not ready after this long is waited for in the driver instead.
+const READY_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Maps a staging texture for reading once the GPU has finished the copy into it. The copy must
+/// have been sent to the GPU (`Flush`). A plain `Map` waits inside the driver, and NVIDIA's keeps a
+/// core busy for as long as that takes: some 2 ms a read, 10 ms with the GPU fully used by the
+/// game. Asking and sleeping in between gives the same pixels at about the same time for almost
+/// nothing.
+///
+/// # Safety
+/// `texture` is a staging texture of the context's device with read access, not mapped now.
+unsafe fn map_when_ready(context: &ID3D11DeviceContext, texture: &ID3D11Texture2D) -> windows::core::Result<D3D11_MAPPED_SUBRESOURCE> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let started = std::time::Instant::now();
+    loop {
+        match unsafe { context.Map(texture, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)) } {
+            Ok(()) => return Ok(mapped),
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING && started.elapsed() < READY_LIMIT => std::thread::sleep(READY_POLL),
+            // Too long, or a driver that answers the question differently: the plain `Map` waits
+            // for the copy, or says what is wrong.
+            Err(_) => break,
+        }
+    }
+    unsafe { context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+    Ok(mapped)
+}
 
 /// A rectangle of frame pixels read back from the GPU, 4 bytes per pixel, tightly packed.
 #[derive(Clone, Debug, Default)]
@@ -129,8 +158,8 @@ impl Readback {
         out.resize(desc.Width as usize * 4 * desc.Height as usize, 0);
         unsafe {
             context.CopyResource(&texture, frame.as_raw_texture());
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.Flush();
+            let mapped = map_when_ready(context, &texture)?;
             self.copy_rows(desc.Format, mapped.pData.cast::<u8>(), mapped.RowPitch as usize, desc.Width as usize, desc.Height as usize, out);
             context.Unmap(&texture, 0);
         }
@@ -212,14 +241,16 @@ impl Readback {
             }
             queued.push((k, index));
         }
+        if !queued.is_empty() {
+            unsafe { context.Flush() };
+        }
         for (k, index) in queued {
             let texture = self.regions[index].texture.clone();
             let out = &mut outs[k];
             let (width, height) = (out.width as usize, out.height as usize);
             out.data.resize(width * 4 * height, 0);
             unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                context.Map(&texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mapped = map_when_ready(context, &texture)?;
                 self.copy_rows(desc.Format, mapped.pData.cast::<u8>(), mapped.RowPitch as usize, width, height, &mut out.data);
                 context.Unmap(&texture, 0);
             }
@@ -372,6 +403,64 @@ mod tests {
                     assert_eq!(table[usize::from(half)], v, "white {white} taken as {used}, value {v}");
                 }
             }
+        }
+    }
+
+    /// The pixels of a copy are all there when it is mapped, whatever the GPU still had to do before
+    /// it. On the software renderer where there is no GPU.
+    #[test]
+    fn a_copy_is_mapped_whole_once_it_is_ready() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+        use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_DEFAULT, D3D11CreateDevice};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let (device, context) = [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
+            .into_iter()
+            .find_map(|driver| {
+                let (mut device, mut context) = (None, None);
+                unsafe { D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)) }.ok()?;
+                device.zip(context)
+            })
+            .expect("a Direct3D device");
+        let side = 2048usize;
+        let picture = |seed: usize| -> Vec<u8> { (0..side * side * 4).map(|i| ((i * 31 + i / 8191 + seed * 97) % 251) as u8).collect() };
+        let texture = |data: &[u8]| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: side as u32,
+                Height: side as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let start = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr().cast(), SysMemPitch: (side * 4) as u32, SysMemSlicePitch: 0 };
+            let mut t = None;
+            unsafe { device.CreateTexture2D(&desc, Some(&start), Some(&mut t)) }.expect("texture");
+            t.expect("texture")
+        };
+        let pictures = [picture(0), picture(1)];
+        let sources = [texture(&pictures[0]), texture(&pictures[1])];
+        let work = texture(&pictures[0]);
+        let staging = create_staging(&device, side as u32, side as u32, DXGI_FORMAT_B8G8R8A8_UNORM).expect("staging");
+        for turn in 0..6 {
+            let (source, expected) = (&sources[turn % 2], &pictures[turn % 2]);
+            let mapped = unsafe {
+                // Work queued before it, so that the copy is not ready at once.
+                for k in 0..40 {
+                    context.CopyResource(&work, &sources[k % 2]);
+                }
+                context.CopyResource(&staging, source);
+                context.Flush();
+                map_when_ready(&context, &staging).expect("mapped")
+            };
+            for r in (0..side).step_by(37).chain([side - 1]) {
+                let row = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(r * mapped.RowPitch as usize), side * 4) };
+                assert!(row == &expected[r * side * 4..(r + 1) * side * 4], "turn {turn}, row {r}");
+            }
+            unsafe { context.Unmap(&staging, 0) };
         }
     }
 

@@ -206,7 +206,7 @@ cargo build --release
 cargo test --release
 ```
 
-这样编译出的程序会打开控制台窗口显示输出，便于开发。发布版由 `python -I tools/build/package.py` 编译，使用 Rust 1.99.1 和 `gui`、`bundle` 两个特性：不显示控制台，输出只写入日志文件；程序附带 `assets/fonts` 中的字体和编译时下载的 wiki 弹药数据。
+这样编译出的程序会打开控制台窗口显示输出，便于开发。发布版由 `python -I tools/build/package.py` 编译，使用 `gui`、`bundle` 两个特性：不显示控制台，输出只写入日志文件；程序附带 `assets/fonts` 中的字体和 `data/bundle` 中的弹药数据。
 
 需要游戏录像的测试在本机没有录像时会自动跳过。
 
@@ -218,9 +218,14 @@ cargo test --release
 gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 ```
 
-输出会列出编译该文件的提交和工作流。程序附带的弹药数据的 SHA-256 记录在该次工作流运行的摘要中。
+输出会列出编译该文件的提交和工作流。
 
-如需确认该文件只由本仓库的源码编译而成，可检出版本标签对应的提交，用 `python -I tools/build/package.py` 自行编译。该脚本会下载发布版所用的 Windows SDK 库，即微软在 NuGet 上发布的软件包，版本和校验和写在脚本中。使用 Rust 1.99.1 和发布版所用的 C++ 工具集 MSVC 14.44.35207（Visual Studio 2022 17.14），且 wiki 弹药数据此后没有更新时，编译出的文件与发布的文件逐字节相同；弹药数据是否相同，可将程序附带数据的 SHA-256 与工作流摘要中的对照。使用其他版本的 C++ 工具集同样可以正常编译和使用，只是 SHA-256 不同。
+如需确认该文件只由本仓库的源码编译而成，可以自行编译。从 0.2.4 起，同一份源码在任何一天、任何一台 Windows 电脑上编译，得到的文件都逐字节相同：
+
+1. 安装 [Python](https://www.python.org/downloads/) 3.11 或更高版本，以及 [Rust](https://rustup.rs)。不需要 Visual Studio，Rust 安装程序提示安装时可以跳过。
+2. 下载该版本的源码，即[发布页面](https://github.com/Akureyri-i/mtc-calc/releases)中的 *Source code (zip)*。
+3. 在源码文件夹中运行 `python -I tools/build/package.py`。脚本会下载编译所用的编译器和库，约 330 MB，来自微软和 rust-lang.org，版本和校验和写在脚本中，然后编译出 `dist\MTC-Calculator.exe`。
+4. 将脚本显示的 SHA-256 与发布说明中的对照。
 
 ## 致谢
 

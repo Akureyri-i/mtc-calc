@@ -26,18 +26,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the Rust release the program is built with
+      # package.py fetches everything it builds with, at fixed versions: the Rust release, and
+      # Microsoft's linker, compilers and libraries. The image's own Visual Studio and Windows SDK
+      # are put out of the way, so that every release shows that none is needed for the same file.
+      - name: Put the image's Visual Studio and Windows SDK away
         shell: pwsh
         run: |
-          $toolchain = (Select-String -Path tools/build/package.py -Pattern '^TOOLCHAIN = "(.+)"').Matches[0].Groups[1].Value
-          rustup toolchain install $toolchain --profile minimal
-          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-Process | Where-Object { $_.Path -like "*Microsoft Visual Studio*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+          foreach ($folder in "$env:ProgramFiles\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Windows Kits") {
+            if (Test-Path $folder) { Rename-Item $folder "$(Split-Path $folder -Leaf) (away)" }
+          }
+          if (Get-Command cl.exe, link.exe -ErrorAction SilentlyContinue | Where-Object Source -match "Visual Studio|Windows Kits") { throw "a Visual Studio tool is still on the path" }
 
-      # package.py links with the MSVC toolset and the Windows SDK libraries it names (not the
-      # image's newest), so the same commit builds the same bytes here and on any machine with them.
       - name: Build and check
         shell: pwsh
         run: python -I tools/build/package.py
+
+      # Started by hand: the file to compare with one built elsewhere.
+      - name: Keep the file of a trial build
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-build
+          path: dist/MTC-Calculator.exe
+          retention-days: 7
 
       - name: Attest build provenance
         if: github.ref_type == 'tag'

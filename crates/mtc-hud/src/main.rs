@@ -3906,7 +3906,12 @@ fn main() {
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                let _ = capture.stop();
+                if let Err(error) = capture.stop() {
+                    log::warn!("The capture ended with an error: {error}");
+                    if !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
             }
             Err(error) => {
                 if error != last_error {

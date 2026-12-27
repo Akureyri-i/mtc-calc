@@ -4,11 +4,15 @@
 //! redraws about 64 times a second at every frame, and alternates between doing nothing with the
 //! frames and reading back the HUD's regions at the HUD's rates (readout and view cues 25 a second,
 //! loading UI 4.6, seat menu 1) in several ways (`MODES`), measuring the process's threads by the
-//! module they started in. Measured: the readout and cues cost 0.040 cores over the capture
-//! alone, 0.036 with 8×8 px regions, 0.009 double-buffered.
+//! module they started in, and how long a read of the readout and cues takes. Measured on an NVIDIA
+//! card: waiting for the copy inside the driver costs 0.035–0.041 cores in the driver's threads, and
+//! 0.20 with the card fully used; asking until it is ready (`Readback`) 0.003 in both.
 //!
 //! `cargo run --release -p mtc-hud --example readback_cost` spawns the target window (`capture_cost
-//! --target`, a dark window at the bottom of the z-order) and closes it at the end.
+//! --target`, a dark window at the bottom of the z-order) and closes it at the end. `--quick`: only
+//! the capture alone, the HUD's way and the wait in the driver, 7 s each. `--load <ms>` measures
+//! nothing and keeps the GPU busy, `<ms>` a frame, until it is closed: run it beside another one to
+//! measure with the card fully used.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -114,12 +118,15 @@ enum Mode {
     /// The readout and cues double-buffered: copy this frame into one set of staging textures, map
     /// the set copied on the previous read (no wait for this frame's copy).
     MainDouble,
+    /// The readout and cues mapped right after the copy, the driver waiting for the GPU.
+    MainBlocking,
 }
 
-const MODES: [(Mode, &str); 8] = [
+const MODES: [(Mode, &str); 9] = [
     (Mode::Nothing, "capture only"),
     (Mode::All, "all of the HUD's readbacks"),
     (Mode::Main, "readout boxes and view hints only (as the HUD does it: 5 regions, one map each)"),
+    (Mode::MainBlocking, "readout boxes and view hints only, the driver waiting for the copy"),
     (Mode::MainPacked, "readout boxes and view hints only, packed into one texture, one map"),
     (Mode::MainTiny, "readout boxes and view hints only, each cut to 8x8 px"),
     (Mode::MainDouble, "readout boxes and view hints only, double-buffered (mapping the previous copy)"),
@@ -177,6 +184,63 @@ impl Packed {
     }
 }
 
+/// The modes `--quick` measures.
+const QUICK: [Mode; 3] = [Mode::Nothing, Mode::Main, Mode::MainBlocking];
+
+/// Time spent in reads of the readout and cues (us), and how many.
+static READ_US: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps the GPU as busy as a game that does not reach its frame rate: big copies back to back,
+/// about `ms` of them at a time, each batch waited for before the next.
+fn gpu_load(ms: f64) -> ! {
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    let (mut device, mut context) = (None, None);
+    unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)) }.expect("device");
+    let (device, context) = (device.expect("device"), context.expect("context"));
+    let texture = |side: u32, usage: D3D11_USAGE, bind: u32, cpu: u32| {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: side,
+            Height: side,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        unsafe { device.CreateTexture2D(&d, None, Some(&mut t)) }.expect("texture");
+        t.expect("texture")
+    };
+    let target = D3D11_BIND_RENDER_TARGET.0 as u32;
+    let (a, b) = (texture(4096, D3D11_USAGE_DEFAULT, target, 0), texture(4096, D3D11_USAGE_DEFAULT, target, 0));
+    let end = texture(8, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+    let mut copies = 8.0;
+    loop {
+        let started = Instant::now();
+        unsafe {
+            for k in 0..copies as u32 {
+                let (to, from) = if k % 2 == 0 { (&a, &b) } else { (&b, &a) };
+                context.CopyResource(to, from);
+            }
+            context.CopySubresourceRegion(&end, 0, 0, 0, 0, &a, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: 8, bottom: 8, back: 1 }));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&end, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).expect("map");
+            context.Unmap(&end, 0);
+        }
+        let took = started.elapsed().as_secs_f64() * 1000.0;
+        copies = f64::clamp(copies * (ms / took.max(0.1)).clamp(0.7, 1.4), 2.0, 20_000.0);
+    }
+}
+
 /// Two sets of staging textures for the readout and cues, used in turn.
 struct Double {
     sets: [Vec<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>; 2],
@@ -186,7 +250,8 @@ struct Double {
 }
 
 impl Double {
-    fn read(this: &mut Option<Self>, frame: &Frame, rects: &[(i32, i32, u32, u32)]) -> windows::core::Result<()> {
+    /// `previous`: maps the set copied on the read before; otherwise the one copied now.
+    fn read(this: &mut Option<Self>, frame: &Frame, rects: &[(i32, i32, u32, u32)], previous: bool) -> windows::core::Result<()> {
         use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING};
         let desc = *frame.desc();
         if this.is_none() {
@@ -221,8 +286,8 @@ impl Double {
             unsafe { context.CopySubresourceRegion(t, 0, 0, 0, 0, frame.as_raw_texture(), 0, Some(&b)) };
         }
         let other = 1 - d.turn;
-        if d.copied {
-            for (t, &(_, _, w, h)) in d.sets[other].iter().zip(rects) {
+        if d.copied || !previous {
+            for (t, &(_, _, w, h)) in d.sets[if previous { other } else { d.turn }].iter().zip(rects) {
                 unsafe {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     context.Map(t, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -284,17 +349,20 @@ impl GraphicsCaptureApiHandler for Probe {
         self.frames.fetch_add(1, Ordering::Relaxed);
         let mode = MODES[usize::from(self.mode.load(Ordering::Relaxed))].0;
         let due = |last: Option<Instant>, every: Duration| last.is_none_or(|t| t.elapsed() >= every);
-        if matches!(mode, Mode::All | Mode::Main | Mode::MainPacked | Mode::MainTiny | Mode::MainDouble) && due(self.last[0], Duration::from_millis(40)) {
+        if matches!(mode, Mode::All | Mode::Main | Mode::MainPacked | Mode::MainTiny | Mode::MainDouble | Mode::MainBlocking) && due(self.last[0], Duration::from_millis(40)) {
             self.last[0] = Some(Instant::now());
+            let started = Instant::now();
             if mode == Mode::MainPacked {
                 Packed::read(&mut self.packed, frame, &self.rects).map_err(|e| e.to_string())?;
             } else if mode == Mode::MainTiny {
                 self.readback.read_regions(frame, &self.tiny, &mut self.tiny_regions).map_err(|e| e.to_string())?;
-            } else if mode == Mode::MainDouble {
-                Double::read(&mut self.double, frame, &self.rects).map_err(|e| e.to_string())?;
+            } else if matches!(mode, Mode::MainDouble | Mode::MainBlocking) {
+                Double::read(&mut self.double, frame, &self.rects, mode == Mode::MainDouble).map_err(|e| e.to_string())?;
             } else {
                 self.readback.read_regions(frame, &self.rects, &mut self.regions).map_err(|e| e.to_string())?;
             }
+            READ_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            READS.fetch_add(1, Ordering::Relaxed);
         }
         if matches!(mode, Mode::All | Mode::Loading) && due(self.last[1], Duration::from_millis(217)) {
             self.last[1] = Some(Instant::now());
@@ -317,6 +385,12 @@ impl GraphicsCaptureApiHandler for Probe {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--load") {
+        gpu_load(args.get(i + 1).and_then(|ms| ms.parse().ok()).expect("--load <ms>"));
+    }
+    let quick = args.iter().any(|a| a == "--quick");
+    let (phase, rounds) = if quick { (Duration::from_secs(7), 1) } else { (PHASE, ROUNDS) };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let target = std::env::current_exe().expect("exe").with_file_name("capture_cost.exe");
     let mut child = std::process::Command::new(target).arg("--target").spawn().expect("target window (build the capture_cost example)");
@@ -341,20 +415,23 @@ fn main() {
     );
     let control = Probe::start_free_threaded(settings).expect("capture");
     std::thread::sleep(Duration::from_secs(2));
-    for _ in 0..ROUNDS {
-        for (i, (_, name)) in MODES.iter().enumerate() {
+    for _ in 0..rounds {
+        for (i, (_, name)) in MODES.iter().enumerate().filter(|(_, (m, _))| !quick || QUICK.contains(m)) {
             mode.store(i as u8, Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(2));
+            READ_US.store(0, Ordering::Relaxed);
+            READS.store(0, Ordering::Relaxed);
             let (m0, p0, f0, t0) = (by_module(), process_cycles(), frames.load(Ordering::Relaxed), Instant::now());
-            std::thread::sleep(PHASE);
+            std::thread::sleep(phase);
             let (m1, p1, f1, dt) = (by_module(), process_cycles(), frames.load(Ordering::Relaxed), t0.elapsed().as_secs_f64());
             let mut parts: Vec<(String, f64)> = m1.iter().map(|(k, &v)| (k.clone(), v.saturating_sub(*m0.get(k).unwrap_or(&0)) as f64 / hz / dt)).filter(|(_, c)| *c >= 0.0005).collect();
             parts.sort_by(|a, b| b.1.total_cmp(&a.1));
             let parts: Vec<String> = parts.iter().map(|(k, c)| format!("{k} {c:.4}")).collect();
             println!(
-                "{}: {:.0} frames/s delivered · process {:.4} cores · {}",
+                "{}: {:.0} frames/s delivered · {:.1} ms a read · process {:.4} cores · {}",
                 name,
                 (f1 - f0) as f64 / dt,
+                READ_US.load(Ordering::Relaxed) as f64 / 1000.0 / READS.load(Ordering::Relaxed).max(1) as f64,
                 (p1 - p0) as f64 / hz / dt,
                 parts.join(" · ")
             );

@@ -24,11 +24,20 @@ const UNIT: f64 = 1.595_556;
 const CELL_PITCH: i32 = 110;
 const CELL_WIDTH: i32 = 106;
 /// The first cell's left edge from the readout label's centre as `AimReading::anchor_x` gives it:
-/// 48 units, less the 3.6 px that centre lies right of the label's (2.5-5.6 px at 60 display
-/// configurations).
-const LABEL_TO_CELLS: f64 = 48.0 * UNIT - 3.6;
+/// 75 px on recordings. The label and the cells land on whole screen pixels each on their own
+/// (74-76 px over the displays players have), and a label matched at a text size a little off the
+/// screen's gives 73-79 px in small windows. So the cells are looked for around it (`find`).
+const LABEL_TO_CELLS: f64 = 47.0 * UNIT;
 /// A label this near where a centred bar of so many cells puts it belongs to one.
 const CENTRED_PX: f64 = 4.0;
+/// The same where the headers are read at the centred bar's place, which tells whether it is one.
+const CENTRED_READ_PX: f64 = 8.0;
+/// Where the cells beside wider weapon tabs are looked for, from the label's rule (px): with the
+/// headers' own `SEARCH`, 5 px each way.
+const BESIDE_PX: [i32; 3] = [0, 3, -3];
+/// While no bar reads (the full map over it), the places beside the likeliest one are looked at on
+/// the first read and then on every this many.
+const BESIDE_EVERY: u32 = 8;
 /// The narrowest the game makes the bar, in units of its gunner HUD.
 const MIN_BAR_UNITS: f64 = 100.0;
 
@@ -38,11 +47,26 @@ const MIN_BAR_UNITS: f64 = 100.0;
 /// none fits.
 pub fn cells_beside(client_origin: (i32, i32), anchor_x: i32) -> Option<(f64, usize, bool)> {
     let left = f64::from(anchor_x - client_origin.0) + LABEL_TO_CELLS;
-    let width = |cells: usize| (69 * cells) as f64 * UNIT - 4.0 * UNIT;
-    match (2..=MAX_CELLS).find(|&n| (BAR_CENTRE_X - width(n) / 2.0 - left).abs() <= CENTRED_PX) {
-        Some(n) => Some((BAR_CENTRE_X - (CELL_PITCH * (n as i32 - 1) + CELL_WIDTH) as f64 / 2.0, n, true)),
-        None => (1..=MAX_CELLS).rev().find(|&n| width(n) <= 2.0 * (BAR_CENTRE_X - left) + CENTRED_PX).map(|n| (left, n, false)),
+    match centred_at(left, CENTRED_PX) {
+        Some(n) => Some((centred_left(n), n, true)),
+        None => most_beside(left).map(|n| (left, n, false)),
     }
+}
+
+/// The left edge (client x of the reference) of a bar centred on its `cells` cells.
+fn centred_left(cells: usize) -> f64 {
+    BAR_CENTRE_X - f64::from(CELL_PITCH * (cells as i32 - 1) + CELL_WIDTH) / 2.0
+}
+
+/// The cells of the centred bar that starts within `reach` px of `left`.
+fn centred_at(left: f64, reach: f64) -> Option<usize> {
+    (2..=MAX_CELLS).find(|&n| (centred_left(n) - left).abs() <= reach)
+}
+
+/// As many cells as fit a bar that starts at `left`.
+fn most_beside(left: f64) -> Option<usize> {
+    let width = |cells: usize| (69 * cells - 4) as f64 * UNIT;
+    (1..=MAX_CELLS).rev().find(|&n| width(n) <= 2.0 * (BAR_CENTRE_X - left) + CENTRED_PX)
 }
 
 /// The cells beside a readout anchored at `anchor_x` with their headers unread (a folded bar's,
@@ -106,6 +130,11 @@ impl BarLayout {
     pub const PITCH: i32 = CELL_PITCH;
     pub const CELL_WIDTH: i32 = CELL_WIDTH;
 
+    /// The same bar with its first cell's left edge at frame x `first_cell_x`.
+    fn at(self, first_cell_x: i32) -> Self {
+        Self { first_cell_x, ..self }
+    }
+
     /// Frame x of cell `i`'s left edge.
     pub fn cell_x(&self, i: usize) -> i32 {
         self.first_cell_x + CELL_PITCH * i as i32
@@ -146,6 +175,8 @@ pub struct BarReader {
     size: (i32, i32),
     /// The label centre and layout last read, checked first when the label is still there.
     last: Cell<Option<(i32, BarLayout)>>,
+    /// Reads in a row without a bar (`BESIDE_EVERY`).
+    misses: Cell<u32>,
 }
 
 impl Default for BarReader {
@@ -181,7 +212,7 @@ impl BarReader {
                 HeaderChar { ch, values, norm }
             })
             .collect();
-        Self { chars, size: (w as i32, h as i32), last: Cell::new(None) }
+        Self { chars, size: (w as i32, h as i32), last: Cell::new(None), misses: Cell::new(0) }
     }
 
     /// Layout of the bar whose angle readout label is centred at `anchor_x` (frame coordinates,
@@ -189,27 +220,73 @@ impl BarReader {
     pub fn layout(&self, view: &FrameView, client_origin: (i32, i32), anchor_x: i32) -> Option<BarLayout> {
         if let Some((x, l)) = self.last.get()
             && (x - anchor_x).abs() <= 1
-            && self.still_there(view, client_origin, &l)
+            && self.still_there(view, client_origin, &l, anchor_x)
         {
             return Some(l);
         }
         let layout = self.find(view, client_origin, anchor_x);
         self.last.set(layout.map(|l| (anchor_x, l)));
+        self.misses.set(if layout.is_some() { 0 } else { self.misses.get().wrapping_add(1) });
         layout
     }
 
+    /// The bar beside the readout, at the place its headers read best: a centred bar's place is
+    /// exact whichever pixel the label was matched at; one beside wider weapon tabs, which can stand
+    /// a few pixels from a centred bar's place too, is looked for around the label's rule.
     fn find(&self, view: &FrameView, client_origin: (i32, i32), anchor_x: i32) -> Option<BarLayout> {
-        let (left, most, centred) = cells_beside(client_origin, anchor_x)?;
-        let at = |cells: usize, shell_slots: usize| BarLayout { cells, shell_slots, first_cell_x: client_origin.0 + left.round() as i32 };
-        let all = at(most, 0);
-        // The last cell with a key's letter, the utilities before it, then the last slot's number.
-        let headers: Vec<Option<Header>> = (0..most).map(|i| self.header(view, client_origin, all.cell_x(i))).collect();
+        let left = f64::from(anchor_x - client_origin.0) + LABEL_TO_CELLS;
+        let centred = centred_at(left, CENTRED_READ_PX);
+        // The cells of a centred bar here of which only some headers read.
+        let mut partly = None;
+        if let Some(n) = centred {
+            let headers = self.headers_at(view, client_origin, centred_left(n), n);
+            if let Some(l) = Self::told(&headers, n) {
+                return Some(l.at(client_origin.0 + centred_left(n).round() as i32));
+            }
+            let some_read = headers.iter().enumerate().any(|(i, h)| h.is_some_and(|h| h.is_letter() || h.is_number(i + 1)));
+            partly = some_read.then_some(n);
+        }
+        let most = most_beside(left)?;
+        let mut best: Option<(f32, BarLayout)> = None;
+        let places = match (self.misses.get() % BESIDE_EVERY, centred) {
+            (0, _) => &BESIDE_PX[..],
+            (_, None) => &BESIDE_PX[..1],
+            (_, Some(_)) => &[],
+        };
+        for &by in places {
+            let left = left + f64::from(by);
+            let headers = self.headers_at(view, client_origin, left, most);
+            let Some(cells) = (0..most).rev().find(|&i| headers[i].is_some_and(|h| h.is_letter() || h.is_number(i + 1))) else { continue };
+            let Some(l) = Self::told(&headers, cells + 1) else { continue };
+            // Off the label's rule one header alone can be anything on the ground or the map.
+            if l.cells == 1 && (by != 0 || centred.is_some()) {
+                continue;
+            }
+            // More cells read, or the same ones better.
+            let score = l.cells as f32 * 10.0 + headers[..l.cells].iter().flatten().map(|h| h.score).sum::<f32>() / l.cells as f32;
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, l.at(client_origin.0 + left.round() as i32)));
+            }
+            if l.cells == most {
+                break;
+            }
+        }
+        // Fewer cells than that centred bar has: it is half covered or fading, and these are the
+        // ones of it that still read.
+        best.map(|(_, l)| l).filter(|l| partly.is_none_or(|n| l.cells == n))
+    }
+
+    /// The headers of `cells` cells from `left` (client x of the reference).
+    fn headers_at(&self, view: &FrameView, client_origin: (i32, i32), left: f64, cells: usize) -> Vec<Option<Header>> {
+        let first = client_origin.0 + left.round() as i32;
+        (0..cells as i32).map(|i| self.header(view, client_origin, first + CELL_PITCH * i)).collect()
+    }
+
+    /// The layout (its place left open) that the headers of a bar of `cells` cells tell: from the
+    /// right the utilities' keys, then the last slot's number.
+    fn told(headers: &[Option<Header>], cells: usize) -> Option<BarLayout> {
         let letter = |i: usize| headers[i].is_some_and(|h| h.is_letter());
         let number = |i: usize| headers[i].is_some_and(|h| h.is_number(i + 1));
-        let cells = match centred {
-            true => most,
-            false => (0..most).rev().find(|&i| letter(i) || number(i))? + 1,
-        };
         let shell_slots = (1..=cells).rev().find(|&n| !letter(n - 1))?;
         let keys = headers[shell_slots..cells].iter().flatten();
         let covered = keys.clone().any(|k| k.bright < KEY_BRIGHT);
@@ -218,13 +295,18 @@ impl BarReader {
         // as any key).
         let numberish = headers[shell_slots - 1].is_none_or(|h| h.ch.is_ascii_digit() || h.score < KEY_AT_BOUNDARY);
         let sure = shell_slots < cells && numberish && keys.clone().all(|k| k.score >= SURE);
-        (!covered && (number(shell_slots - 1) || sure)).then(|| at(cells, shell_slots))
+        (!covered && (number(shell_slots - 1) || sure)).then_some(BarLayout { cells, shell_slots, first_cell_x: 0 })
     }
 
     /// Whether the bar read last still shows: its last slot's number, and right of it a key's letter
-    /// when it has utilities. Another vehicle's bar of as many cells ends its slots elsewhere.
-    fn still_there(&self, view: &FrameView, client_origin: (i32, i32), l: &BarLayout) -> bool {
+    /// when it has utilities. Another vehicle's bar of as many cells ends its slots elsewhere. A key
+    /// where the bar was read to end was missed then: the bar is read again.
+    fn still_there(&self, view: &FrameView, client_origin: (i32, i32), l: &BarLayout, anchor_x: i32) -> bool {
         let header = |i: usize| self.header(view, client_origin, l.cell_x(i));
+        let room = cells_beside(client_origin, anchor_x).is_some_and(|(_, most, _)| most > l.cells);
+        if room && header(l.cells).is_some_and(|h| h.is_letter() && h.bright >= KEY_BRIGHT) {
+            return false;
+        }
         header(l.shell_slots - 1).is_some_and(|h| h.is_number(l.shell_slots)) && (l.shell_slots == l.cells || header(l.shell_slots).is_some_and(|h| h.is_letter() && h.bright >= KEY_BRIGHT))
     }
 
@@ -303,9 +385,18 @@ mod tests {
     }
 
     fn bar_lit(keys: &str, lit: Option<usize>, colour: [f32; 3]) -> Vec<u8> {
+        bar_at(centred_first(keys.len()), keys, lit, colour)
+    }
+
+    /// The first cell's left edge in a centred bar of `cells`.
+    fn centred_first(cells: usize) -> i32 {
+        BAR_CENTRE_X as i32 - (CELL_PITCH * (cells as i32 - 1) + CELL_WIDTH) / 2
+    }
+
+    /// The same with the first cell's left edge at `first`.
+    fn bar_at(first: i32, keys: &str, lit: Option<usize>, colour: [f32; 3]) -> Vec<u8> {
         let (w, h) = (2560usize, 1334usize);
         let mut data = vec![30u8; w * h * 3];
-        let first = BAR_CENTRE_X as i32 - (CELL_PITCH * (keys.len() as i32 - 1) + CELL_WIDTH) / 2;
         for (i, ch) in keys.chars().enumerate() {
             let x0 = first + CELL_PITCH * i as i32;
             let (ground, ink) = if lit == Some(i) { (colour, colour.map(|c| c * 0.1)) } else { ([20.0; 3], [220.0; 3]) };
@@ -373,6 +464,71 @@ mod tests {
             (p[0], p[1]) = (p[0].saturating_add(150), p[1].saturating_add(110));
         }
         assert_eq!(BarReader::new().layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), label(2)).map(|l| (l.shell_slots, l.cells)), Some((1, 2)));
+    }
+
+    /// The first cell stands 73-79 px right of the readout's anchor, by the display configuration and
+    /// the pixel the label was matched at, on frames of one bar too.
+    #[test]
+    fn a_pixel_in_the_readouts_place_does_not_change_the_bar() {
+        for (keys, slots) in [("1V", 1), ("12V", 2), ("12GV", 2), ("123GV", 3), ("123GZV", 3)] {
+            let reader = BarReader::new();
+            let data = bar(keys, Some(slots - 1));
+            for off in (-5..=3).chain([0, -5, 3]) {
+                let l = reader.layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), centred_first(keys.len()) - 75 + off);
+                assert_eq!(l.map(|l| (l.shell_slots, l.cells)), Some((slots, keys.len())), "{keys}, anchor {off:+}");
+            }
+        }
+    }
+
+    /// A notice or the cursor over the last cells of a centred bar: the cells that still read are not
+    /// taken for a shorter bar, which would count as another weapon's.
+    #[test]
+    fn a_half_covered_bar_is_not_read_as_a_shorter_one() {
+        for (keys, covered) in [("12V", 1), ("12GV", 1), ("12GV", 2), ("123GV", 1), ("123GV", 2), ("123GZV", 1)] {
+            let first = centred_first(keys.len());
+            let mut data = bar(keys, Some(0));
+            let from = first + CELL_PITCH * (keys.len() - covered) as i32 - 2;
+            for row in data.chunks_exact_mut(2560 * 3) {
+                row[from as usize * 3..].fill(30);
+            }
+            for off in -5..=3 {
+                let l = BarReader::new().layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), first - 75 + off);
+                assert_eq!(l.map(|l| (l.shell_slots, l.cells)), None, "{keys} with {covered} covered, anchor {off:+}");
+            }
+        }
+    }
+
+    /// Beside weapon tabs wider than the cells, and with the last utility's cell not drawn yet when
+    /// the bar was first read.
+    #[test]
+    fn a_bar_beside_wide_tabs_is_read_whole_once_it_is_all_there() {
+        let amber = [228.0, 176.0, 72.0];
+        for off in -5..=3 {
+            let reader = BarReader::new();
+            let read = |keys: &str| {
+                let data = bar_at(1090, keys, Some(0), amber);
+                reader.layout(&FrameView::rgb(&data, 2560, 1334), (0, 0), 1090 - 75 + off).map(|l| (l.shell_slots, l.cells))
+            };
+            assert_eq!(read("1G"), Some((1, 2)), "anchor {off:+}");
+            assert_eq!(read("1GV"), Some((1, 3)), "anchor {off:+}");
+        }
+    }
+
+    /// A bar 3 px from a centred one's place, after the full map covered it: read again within the
+    /// reads between two looks beside.
+    #[test]
+    fn a_bar_beside_a_centred_place_is_found_again_after_it_was_covered() {
+        let first = centred_first(2) - 3;
+        let (shown, covered) = (bar_at(first, "1V", Some(0), [228.0, 176.0, 72.0]), vec![30u8; 2560 * 1334 * 3]);
+        for hidden in 0..2 * BESIDE_EVERY {
+            let reader = BarReader::new();
+            let read = |data: &[u8]| reader.layout(&FrameView::rgb(data, 2560, 1334), (0, 0), first - 75).map(|l| (l.shell_slots, l.cells));
+            assert_eq!(read(&shown), Some((1, 2)));
+            for _ in 0..hidden {
+                assert_eq!(read(&covered), None);
+            }
+            assert!((0..BESIDE_EVERY).any(|_| read(&shown) == Some((1, 2))), "after {hidden} reads without it");
+        }
     }
 
     #[test]

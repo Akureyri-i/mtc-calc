@@ -184,7 +184,7 @@ const SHADOW_PAIR_MAX: f32 = 0.55;
 const SHADOW_CANDIDATES: usize = 3;
 /// The game hangs the readout left of the ammo bar, which it centres on the client, so a search
 /// looks at the places bars of 1–9 cells put it (`bar::centred_readout_anchor`). On recordings of
-/// six display configurations the readout stood at most 4 px off them; a reading within this many
+/// six display configurations the readout stood at most 2 px off them; a reading within this many
 /// columns of a place stands there.
 const PLACE_REACH: i32 = 8;
 /// The half-resolution look at a place spans half the way to the next one (bars one cell apart
@@ -208,10 +208,10 @@ const PLACE_PAD: i32 = 12;
 /// costs about five plain ones. A readout on snow is still read within half a second, then at its
 /// place every frame. Without a clock every search tries them.
 const DEEP_MS: u64 = 500;
-/// Where the readout's anchor stands from those places until it was read here: 2–4 px left on
-/// every configuration recorded. Readings at the places then give this machine's own shift (the
-/// median of the last `SHIFTS_KEPT`).
-const PLACE_SHIFT: f32 = -3.0;
+/// Where the readout's anchor stands from those places until it was read here: up to 2 px left, now
+/// and then a pixel right, on every configuration recorded. Readings at the places then give this
+/// machine's own shift (the median of the last `SHIFTS_KEPT`).
+const PLACE_SHIFT: f32 = -1.0;
 const SHIFTS_KEPT: usize = 15;
 /// A readout read farther than `PLACE_REACH` from every place stands beside a bar centred on
 /// its weapon tabs (wider than its cells) or placed by settings the rule does not know; up to this

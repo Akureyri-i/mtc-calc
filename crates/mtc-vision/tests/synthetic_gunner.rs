@@ -718,3 +718,120 @@ fn loading_menu_counts() {
     }
     assert_eq!(tally.iter().map(|t| t[2]).sum::<usize>(), 0, "a menu read as another number of cards, seat or charge");
 }
+
+/// The whole bar is read beside the readout wherever the label was matched: windows players have
+/// (the small ones, where a screen pixel is most, among them), with the readout matched at its text
+/// size and 5 % off it, beside bars centred on their cells and on a wider name.
+#[test]
+fn the_bar_is_read_whole_in_any_window() {
+    let Some(sprites) = SpriteBank::get() else {
+        eprintln!("skipped: reference icons not present");
+        return;
+    };
+    let windows = [
+        (800, 599, 96),
+        (1256, 801, 96),
+        (1366, 738, 96),
+        (1541, 866, 96),
+        (1912, 798, 96),
+        (1924, 965, 96),
+        (1920, 1009, 96),
+        (1920, 1080, 96),
+        (1920, 1080, 120),
+        (2560, 1440, 120),
+        (2560, 1600, 144),
+        (3840, 2160, 168),
+    ];
+    let mut read = 0;
+    for (width, height, dpi) in windows {
+        let layout = UiLayout { width, height, dpi };
+        let placement = Placement::new((0, 0), layout);
+        let bo = placement.bottom_origin();
+        let bars = BarReader::with_text(&TextReader::for_layout(&layout, 1.0));
+        for (cells, name_row) in [(2, None), (3, None), (4, None), (5, None), (2, Some(172.0)), (3, Some(240.0))] {
+            let slots: Vec<SlotSpec> = (1..cells).map(|_| SlotSpec { icon: "he", bags: 1, keyed_r: false, count: 13, suffix: None }).collect();
+            let mut buf: Vec<u8> = (0..width * height).flat_map(|p| [40 + ((p % width / 7 + p / width / 5) % 9) as u8; 3]).collect();
+            let mut scene = GunnerScene::standard("155 mm M284", "+14.55", "045.95", &slots, 0);
+            scene.name_row = name_row;
+            draw_gunner_scene(&mut buf, layout, sprites, &scene);
+            let raw = FrameView::rgb(&buf, width, height);
+            let loading = loading_view(raw, placement, layout, bo);
+            let loading = loading.as_ref().map_or(raw, |r| r.view());
+            let area = AimReader::whole_region(bo);
+            let (x, y, w, h) = placement.bottom_source(area, (width, height));
+            let area = (!placement.is_reference()).then(|| placement.bottom_remap(&raw.sub(x, y, w as u32, h as u32), area));
+            let area = area.as_ref().map_or(raw, |r| r.view());
+            for size in [0.95, 1.0, 1.05] {
+                let mut aim = AimReader::with_scale(layout.readout_text().times(size));
+                aim.set_shadow_offsets(layout.readout_shadow());
+                let Some(anchor_x) = (0..4).find_map(|_| match aim.read(&area, bo) {
+                    AimResult::Read(r) => Some(r.anchor_x),
+                    _ => None,
+                }) else {
+                    assert_ne!(size, 1.0, "readout not read at {width}x{height}");
+                    continue;
+                };
+                let l = bars.layout(&loading, bo, anchor_x);
+                assert_eq!(l.map(|l| (l.shell_slots, l.cells)), Some((cells - 1, cells)), "{width}x{height} at {dpi} dpi, name row {name_row:?}, text x{size}, anchor {}", anchor_x - bo.0);
+                read += 1;
+            }
+        }
+    }
+    println!("bars read whole: {read}");
+}
+
+/// Beside a weapon name of any width over the cells', so that the bar stands anywhere from a
+/// centred bar's place to past the next one, and with the label matched at any pixel it is at on
+/// players' displays: the whole bar is read. Only where the name is a cell wider than the cells does
+/// the bar stand as a centred one of one more cell would with that cell covered: not read there, and
+/// no gun's name is that wide.
+#[test]
+fn a_bar_is_read_whole_beside_a_name_of_any_width() {
+    let Some(sprites) = SpriteBank::get() else {
+        eprintln!("skipped: reference icons not present");
+        return;
+    };
+    let windows = [(1366, 738, 96), (1600, 860, 96), (1920, 1009, 96), (1920, 1080, 96), (2560, 1369, 96), (2560, 1440, 120), (2560, 1600, 144), (3840, 2160, 168)];
+    let sweep = |(width, height, dpi): (u32, u32, u32)| -> (usize, Vec<String>) {
+        let layout = UiLayout { width, height, dpi };
+        let placement = Placement::new((0, 0), layout);
+        let bo = placement.bottom_origin();
+        let text = TextReader::for_layout(&layout, 1.0);
+        let (mut reads, mut wrong) = (0, Vec::new());
+        for cells in 2..=4usize {
+            let slots: Vec<SlotSpec> = (1..cells).map(|_| SlotSpec { icon: "he", bags: 1, keyed_r: false, count: 13, suffix: None }).collect();
+            for wider in (0..=70).step_by(2) {
+                let row = (69 * cells - 4 + wider) as f64;
+                let mut buf: Vec<u8> = (0..width * height).flat_map(|p| [40 + ((p % width / 7 + p / width / 5) % 9) as u8; 3]).collect();
+                let mut scene = GunnerScene::standard("155 mm M284", "+14.55", "045.95", &slots, 0);
+                scene.name_row = Some(row);
+                draw_gunner_scene(&mut buf, layout, sprites, &scene);
+                let raw = FrameView::rgb(&buf, width, height);
+                let loading = loading_view(raw, placement, layout, bo);
+                let loading = loading.as_ref().map_or(raw, |r| r.view());
+                let AimResult::Read(r) = read_aim_frame(raw, placement, layout, bo) else {
+                    wrong.push(format!("{width}x{height} {cells} cells, name {wider} wider: readout not read"));
+                    continue;
+                };
+                for off in [-3, -1, 0, 1] {
+                    reads += 1;
+                    let l = BarReader::with_text(&text).layout(&loading, bo, r.anchor_x + off);
+                    let a_cell_wider = (64..=74).contains(&wider);
+                    if l.map(|l| (l.shell_slots, l.cells)) != Some((cells - 1, cells)) && !(a_cell_wider && l.is_none()) {
+                        wrong.push(format!("{width}x{height} at {dpi} dpi, {cells} cells, name {wider} wider, label {off:+}: {:?}", l.map(|l| (l.shell_slots, l.cells))));
+                    }
+                }
+            }
+        }
+        (reads, wrong)
+    };
+    let results: Vec<(usize, Vec<String>)> = std::thread::scope(|s| windows.map(|w| s.spawn({ let sweep = &sweep; move || sweep(w) })).into_iter().map(|t| t.join().expect("sweep")).collect());
+    let reads: usize = results.iter().map(|r| r.0).sum();
+    let wrong: Vec<&String> = results.iter().flat_map(|r| &r.1).collect();
+    let (missed, misread): (Vec<&&String>, Vec<&&String>) = wrong.iter().partition(|w| w.ends_with("None"));
+    println!("bars beside wider names: {reads} read, {} missed, {} read wrong", missed.len(), misread.len());
+    for w in wrong.iter().take(12) {
+        println!("  {w}");
+    }
+    assert!(wrong.is_empty(), "{} of {reads} bars not read whole", wrong.len());
+}

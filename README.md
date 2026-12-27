@@ -197,7 +197,7 @@ cargo build --release
 cargo test --release
 ```
 
-That build opens a console window for its output, which is useful while developing. The release program is built by `python -I tools/build/package.py`, with Rust 1.99.1 and the features `gui` (no console; the output goes only to the log file) and `bundle` (it carries the fonts in `assets/fonts` and the wiki's ammunition data, downloaded during the build).
+That build opens a console window for its output, which is useful while developing. The release program is built by `python -I tools/build/package.py`, with the features `gui` (no console; the output goes only to the log file) and `bundle` (it carries the fonts in `assets/fonts` and the ammunition data in `data/bundle`).
 
 Tests that need recorded gameplay skip themselves when the recordings are not on the machine.
 
@@ -209,9 +209,14 @@ Releases after 0.1.7 are built by the [release workflow](.github/workflows/relea
 gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 ```
 
-The output names the commit and the workflow the file was built from. The SHA-256 of the ammunition data the program carries is in the summary of that workflow run.
+The output names the commit and the workflow the file was built from.
 
-To check that the file was built from this source alone, build the tagged commit yourself with `python -I tools/build/package.py`. The script downloads the Windows SDK libraries the release is linked with (Microsoft's NuGet package, version and checksum fixed in the script). With Rust 1.99.1 and the C++ toolset the release is linked with, MSVC 14.44.35207 (Visual Studio 2022 17.14), the result is byte for byte the released file, as long as the wiki's ammunition data has not changed since: compare the SHA-256 of the data it carries with the one in the workflow summary. Another C++ toolset builds a program that works the same, with a different checksum.
+To check that the file was built from this source alone, build it yourself. The same source gives the same file, byte for byte, on any day and on any Windows PC (from 0.2.4 on):
+
+1. Install [Python](https://www.python.org/downloads/) 3.11 or later and [Rust](https://rustup.rs). Visual Studio is not needed: decline when the Rust installer offers it.
+2. Get the source of the version: *Source code (zip)* on its [release page](https://github.com/Akureyri-i/mtc-calc/releases).
+3. In its folder, run `python -I tools/build/package.py`. It downloads the compiler and libraries it builds with (about 330 MB, from Microsoft and rust-lang.org, versions and checksums fixed in the script) and builds `dist\MTC-Calculator.exe`.
+4. Compare the SHA-256 it prints with the one in the release notes.
 
 ## Credits
 

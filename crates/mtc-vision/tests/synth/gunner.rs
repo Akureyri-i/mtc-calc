@@ -246,7 +246,7 @@ pub fn draw_gunner_scene(buf: &mut [u8], layout: UiLayout, sprites: &SpriteBank,
     let total_cells = scene.slots.len() + usize::from(scene.has_rangefinder);
     let bar_w = if total_cells > 0 { total_cells as f64 * CELL_PITCH - 4.0 } else { 0.0 };
     let first_cell_x = (1280.0 - scene.name_row.map_or(bar_w, |row| bar_w.max(row * UNIT)) / 2.0).round();
-    let ref_cx = first_cell_x - (48.0 * UNIT - 3.6);
+    let ref_cx = first_cell_x - 47.0 * UNIT;
     let stroke_f = (layout.dpi as f64 / 96.0).max(1.0);
     let tf = scene.text_factor;
 
