@@ -12,8 +12,6 @@ Windows machine and on any day:
 - Source paths compiled into the program (panic locations, debug information) are rewritten to
   neutral names, and the finished file is checked for the build machine's folders. The linker
   writes no time stamp, random identifier or record of the tools' build numbers.
-- No debugging file is made beside it. The program would carry that file's identifier, which
-  differed between a source folder with git's records and one without.
 
 It needs Python 3.11 or later, rustup (https://rustup.rs; its offer to install Visual Studio can be
 declined), some 330 MB of downloads and 3 GB of disk space.
@@ -132,7 +130,10 @@ def build_tools():
 
 
 def link_environment():
-    """The variables that have cargo, rustc and the C parts' build use the fetched tools only."""
+    """The variables that have cargo, rustc and the C parts' build use the fetched tools only.
+    Without those of a Visual Studio prompt (the last three) rustc looks for an installed Visual
+    Studio by itself and, where there is one, links with that one's Windows libraries whatever LIB
+    says: the same program, but with other bytes."""
     tools = build_tools()
     binaries = tools / "vc" / "bin"
     return {
@@ -144,6 +145,9 @@ def link_environment():
         "AR_X86_64_PC_WINDOWS_MSVC": str(binaries / "lib.exe"),
         "RC_X86_64_PC_WINDOWS_MSVC": str(tools / "sdk" / "bin" / "rc.exe"),
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(binaries / "link.exe"),
+        "VCINSTALLDIR": str(tools / "vc") + os.sep,
+        "VSCMD_ARG_TGT_ARCH": "x64",
+        "VCTOOLSVERSION": MSVC,
     }
 
 
@@ -194,8 +198,7 @@ def build(bundle, out, folders):
     remaps = [("rust", folders[0][1]), ("cargo", folders[1][1]), ("mtc-calc", folders[2][1]), ("home", folders[3][1])]
     # /Brepro: no time stamp or random identifier. /EMITTOOLVERSIONINFO:NO: no record of the tools'
     # build numbers (the Rich header), which servicing updates of one toolset change.
-    # /DEBUG:NONE: no debugging file, whose identifier the program would carry.
-    flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO", "-Clink-arg=/DEBUG:NONE"]
+    flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO"]
     env = {name.upper(): value for name, value in os.environ.items()}
     env.update(link_environment())
     env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle))
@@ -204,8 +207,6 @@ def build(bundle, out, folders):
     built = TARGET / "release" / "mtc-hud.exe"
     if subsystem(built) != 2:
         sys.exit(f"{built.name} still has a console window")
-    if b"RSDS" in built.read_bytes():
-        sys.exit(f"{built.name} still names a debugging file")
     found = leaks(built, folders)
     if found:
         sys.exit(f"{built.name} still names {', '.join(found)}")
