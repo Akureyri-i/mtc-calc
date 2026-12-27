@@ -12,6 +12,8 @@ Windows machine and on any day:
 - Source paths compiled into the program (panic locations, debug information) are rewritten to
   neutral names, and the finished file is checked for the build machine's folders. The linker
   writes no time stamp, random identifier or record of the tools' build numbers.
+- It is built without debugging information. The file would carry the identifier of the debugging
+  file made beside it, which differed between a source folder with git's records and one without.
 
 It needs Python 3.11 or later, rustup (https://rustup.rs; its offer to install Visual Studio can be
 declined), some 330 MB of downloads and 3 GB of disk space.
@@ -191,16 +193,19 @@ def build(bundle, out, folders):
     # Longest first, so the toolchain inside the user folder maps to its own name.
     remaps = [("rust", folders[0][1]), ("cargo", folders[1][1]), ("mtc-calc", folders[2][1]), ("home", folders[3][1])]
     # /Brepro: no time stamp or random identifier. /EMITTOOLVERSIONINFO:NO: no record of the tools'
-    # build numbers (the Rich header), which servicing updates of one toolset change.
-    flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO"]
+    # build numbers (the Rich header), which servicing updates of one toolset change. strip: no
+    # debugging file, whose identifier the program would carry.
+    flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO", "-Cstrip=symbols"]
     env = {name.upper(): value for name, value in os.environ.items()}
     env.update(link_environment())
-    env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle))
+    env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle), CARGO_PROFILE_RELEASE_DEBUG="false")
     env.pop("RUSTFLAGS", None)
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "mtc-hud", "--features", "gui,bundle", "--target-dir", str(TARGET)], cwd=ROOT, env=env, check=True)
     built = TARGET / "release" / "mtc-hud.exe"
     if subsystem(built) != 2:
         sys.exit(f"{built.name} still has a console window")
+    if b"RSDS" in built.read_bytes():
+        sys.exit(f"{built.name} still names a debugging file")
     found = leaks(built, folders)
     if found:
         sys.exit(f"{built.name} still names {', '.join(found)}")
