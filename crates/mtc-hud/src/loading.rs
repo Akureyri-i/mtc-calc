@@ -148,6 +148,9 @@ fn charge_word(c: ChargeLevel) -> &'static str {
 const RAN_OUT_MARGIN_MS: u64 = 500;
 /// A new loaded slot or charge on the gunner's bar is taken after this many reads in a row.
 const BAR_SWITCH_READS: u32 = 2;
+/// A slot shown loaded this long (ms) with the weapon still not known counts as a failure to read,
+/// kept for the problem report: a name covered for a moment on boarding is not one.
+const GUNLESS_MS: u64 = 10_000;
 /// The count is right-aligned: a reading whose units digit sits this share of a digit's spacing
 /// or more off the settled one's lost a digit (10 read as 1, its 0 missed). Read so this many
 /// times in a row it is taken as the count instead (the settled one was the misread), with no
@@ -318,6 +321,10 @@ pub struct LoadingPipeline {
     pub cost: [(u64, u32); 3],
     /// A loading's charge or shell was not read (`take_failure`).
     failed: bool,
+    /// Since when the bar has shown a slot loaded with the weapon not known (`GUNLESS_MS`), and
+    /// whether that was marked as a failure in this run.
+    gunless_since: Option<u64>,
+    gunless_kept: bool,
     /// The "Action bar color" in use when not the default (`ui_color`), the readings of another one
     /// that agree so far, when it was last read, and whether it changed since `take_action_color`.
     action_color: Option<[u8; 3]>,
@@ -733,6 +740,8 @@ impl LoadingPipeline {
             last_weapon_read: None,
             cost: [(0, 0); 3],
             failed: false,
+            gunless_since: None,
+            gunless_kept: false,
             action_color: None,
             color_sightings: Vec::new(),
             color_read_ms: None,
@@ -1432,9 +1441,21 @@ impl LoadingPipeline {
             self.loading_slot(l.slot);
         }
         self.shot_by_slot(menu.is_some(), lit, countdown, progress, started, full_map, now_ms);
-        // What the gunner's bar shows loaded is what will be fired: a teammate's loading (no menu
-        // on this screen, often no countdown either) or a charge the menu did not show.
-        let confirmed = match (bar_loaded.filter(|_| menu.is_none()), self.bar_pending) {
+        self.shell_by_bar(bar_loaded.filter(|_| menu.is_none()), now_ms);
+        self.apply_manual();
+    }
+
+    /// What the gunner's bar shows loaded is what will be fired: a teammate's loading (no menu on
+    /// this screen, often no countdown either) or a charge the menu did not show. Not before the
+    /// weapon is known: its shells are what the slot's icon and charge pick from.
+    fn shell_by_bar(&mut self, bar_loaded: Option<BarShell>, now_ms: u64) {
+        if self.weapon.is_some() || bar_loaded.is_none() {
+            self.gunless_since = None;
+        } else if !self.gunless_kept && now_ms.saturating_sub(*self.gunless_since.get_or_insert(now_ms)) >= GUNLESS_MS {
+            self.gunless_kept = true;
+            self.failed = true;
+        }
+        let confirmed = match (bar_loaded.filter(|_| self.weapon.is_some()), self.bar_pending) {
             // The bar as before, after a loading took the menu's charge: the bar's charge or icon
             // stands where they differ or where the card read left the fuze/type undecided.
             (Some(loaded), _) if self.bar_loaded == Some(loaded) => {
@@ -1484,7 +1505,6 @@ impl LoadingPipeline {
                 }
             }
         }
-        self.apply_manual();
     }
 
     /// A loading of slot `s` (0-based): its shell becomes the current one.
@@ -2822,6 +2842,34 @@ mod tests {
             p.pick_only_shell();
             assert!(p.shell().is_none(), "{weapon}");
         }
+    }
+
+    /// The bar read before the weapon's name decides nothing, and decides the shell once the name is
+    /// read, with the slot as it was; a name that stays unread is kept as a failure, once.
+    #[test]
+    fn the_bars_shell_waits_for_the_weapon() {
+        let mut p = LoadingPipeline::new();
+        if p.ammo.is_none() {
+            eprintln!("skipped: no ammunition data on this machine");
+            return;
+        }
+        let bar = BarShell { loaded: Loaded { slot: 1, charge: SlotCharge::Selected(Charge::Medium) }, kind: Some("HE") };
+        for t in 0..5 {
+            p.shell_by_bar(Some(bar), t * 100);
+        }
+        assert!(p.current.is_none() && p.bar_loaded.is_none() && !p.take_failure());
+        p.shell_by_bar(Some(bar), GUNLESS_MS);
+        assert!(p.take_failure());
+        p.shell_by_bar(Some(bar), 2 * GUNLESS_MS);
+        assert!(!p.take_failure());
+        p.weapon = Some("152mm 2A64".into());
+        p.artillery = true;
+        for t in 0..u64::from(BAR_SWITCH_READS) {
+            p.shell_by_bar(Some(bar), 3 * GUNLESS_MS + t * 100);
+        }
+        assert_eq!(p.bar_loaded, Some(bar));
+        assert_eq!(p.shell().expect("the shell").shell.charge(), Some(ChargeLevel::Medium));
+        assert!(!p.take_failure());
     }
 
     /// A shell picked by hand holds for its slot, at the charge read, until Auto; another slot is

@@ -2,8 +2,9 @@
 //!
 //! Statistics, sent only when the player has agreed: a line per shot and one record per run.
 //! They hold plain numbers only: no screenshots, no player names, no key presses, no file paths,
-//! and the only times are the day and, per shot, the seconds since start. Each kind of record carries its own random id made at start, so
-//! the two kinds cannot be joined and no run can be joined to another. The records wait in a file
+//! and the only times are the day, how long the run lasted and, per shot, the seconds since start.
+//! Each kind of record carries its own random id made at start, so the two kinds cannot be joined
+//! and no run can be joined to another. The records wait in a file
 //! (`pending.jsonl`) that a sender thread posts every `SEND_EVERY` and at exit, and that "View
 //! data" opens; nothing is written while the player has not agreed.
 //!
@@ -820,7 +821,7 @@ impl Diag {
         let run = serde_json::to_string_pretty(&self.run_record(settings)).ok()?;
         let state = if self.sharing { "Sharing is on: these are sent every 10 minutes and when the calculator closes." } else { "Sharing is off: nothing is written or sent. This is what would be sent." };
         let shots = if waiting.is_empty() { "(none waiting)".to_owned() } else { waiting };
-        let text = format!("{state}\nOne line per shot, then this run's record. Plain numbers only: no screenshots, no player names, no key presses, no file paths; the only times are the day and, per shot, the seconds since the calculator started.\n\n== Shots waiting ==\n{shots}\n\n== This run ==\n{run}\n");
+        let text = format!("{state}\nOne line per shot, then this run's record. Plain numbers only: no screenshots, no player names, no key presses, no file paths; the only times are the day, how many minutes the run lasted and, per shot, the seconds since the calculator started.\n\n== Shots waiting ==\n{shots}\n\n== This run ==\n{run}\n");
         let path = dir.join("to-send.txt");
         std::fs::write(&path, text).ok()?;
         Some(path)

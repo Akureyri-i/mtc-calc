@@ -21,8 +21,10 @@ your PC unless you turn on statistics or send a problem report yourself.
 
 ## Logs
 
-Every run writes a log to `%LOCALAPPDATA%\MTC Calculator\logs`: what it recognised and how long
-each step took. Folders under your user profile are written as `%LOCALAPPDATA%`, `%USERPROFILE%` and
+Every run writes a log to `%LOCALAPPDATA%\MTC Calculator\logs`: what it recognised, how long each
+step took, some of your settings, the Windows version, and the graphics card's model and driver version.
+While it waits for the game it also notes which programs have a window whose title begins with
+"Roblox", without the rest of the title. Folders under your user profile are written as `%LOCALAPPDATA%`, `%USERPROFILE%` and
 the like, and your Windows user name as `%USERNAME%`, so a log file can be shared as it is. The
 newest 10 logs are kept, at most 50 MB and 30 days; older ones are deleted.
 Open the folder from Settings, *Log files*, *Open folder*, or with *Open log folder* in the menu of
@@ -57,8 +59,10 @@ developers have not tested.
     fired (seconds since the calculator started), the gun barrel's health ring reading (0 to 1, when
     shown), the seat you sat in when the gun's position was read, the mean game frame interval (ms)
     during the shot's flight, the gun's
-    and the impact's positions on the map, the predicted and the actual landing, the trajectory arc
-    length (m), and how sure the
+    and the impact's positions on the map, the predicted and the actual landing and how
+    late the shell landed (s), where the calculator took the muzzle to be (measured for the weapon,
+    from the vehicle's shape, or as for another weapon), the trajectory arc length (m), which map
+    view the gun and the landing were read on and how large a metre was there, and how sure the
     calculator was of each reading; how much the angle readout moved in the 2 seconds before the
     shot; since the previous shot, how many times you changed seat or sat in the driver's seat,
     how many times you pressed UPDATE GUN and how far the gun moved; how far the gun position the
@@ -75,11 +79,12 @@ developers have not tested.
     more) and when each part first showed, and which map views the calculator read them on. With rocket launchers,
     automatic grenade launchers and other weapons that fire several rounds per loading, a press of
     the fire key that no landing was seen for is recorded too (the same, with no landing);
-  - one record per run: the calculator's version and build, the Windows version, the graphics card's maker and whether it
+  - one record per run: the calculator's version and build, how many minutes it ran, in all and at
+    each window size, the Windows version, the graphics card's maker and whether it
     is dedicated or integrated, the number of CPU threads, the window size, display scaling and
     display refresh rate (Hz), how well it found things on screen (how far from where expected, how often each part (the angles, the weapon name, the ammo cards, the count under the ammo slots, the map's objective letters and markers, your arrow) was found and read and how the map was recognised, how often something was not found for a while, how often each problem the calculator tells you about (the game's text not English, the angles not found at the gunner seat, the map data failing to download, the map not recognised, Roblox running as administrator) came up and went away), the text sizes it settled on for the angle readout and the ammo cards, its CPU
     and memory use (and, at its peak, how much was its own, the graphics driver's, the heightmaps'
-    and video memory), how often it could read the angles (in all and on each map) and how often a read was saved because they had not changed, the weapons and maps it recognised, weapon
+    and video memory), the game's typical frame interval and the calculator's own delay (ms), how often it could read the angles (in all and on each map) and how often a read was saved because they had not changed, the weapons and maps it recognised, weapon
     names it could not match (the game's text), the shells, charges and guns you picked by hand,
     what it had read for them, your seat then and what its reading was based on, counts of loads, shots and seat menu reads, how the map data downloads
     went (how many files were missing, arrived or failed, how fast, how often and how long a connection stalled,
@@ -95,8 +100,9 @@ developers have not tested.
   computer's or your account's name, or the time of day.
 - **Records cannot be traced to you.** Each kind of record carries its own random number made at
   start, so shots cannot be matched to runs, runs cannot be matched to each other, and nothing
-  connects them to you. The only time in them is the day, and when each shot was fired in
-  seconds since the calculator started, not the time of day.
+  connects them to you. The only times in them are the day, how many minutes a
+  run lasted, and when each shot was fired in seconds since the calculator started, not the time of
+  day.
 - **On the server** (a Cloudflare Worker with a database, run by this project) each record is kept
   with its day only. Your IP address is used briefly to limit how often requests are accepted and is
   not stored, nor is the time a record arrived. Records older than 12 months are deleted

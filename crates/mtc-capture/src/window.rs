@@ -51,13 +51,15 @@ pub fn process_image_path(pid: u32) -> windows::core::Result<std::path::PathBuf>
 }
 
 /// Windows titled like Roblox that `find_roblox` does not take, each with its program or why that
-/// could not be read: for the log while the calculator waits for the game.
+/// could not be read: for the log while the calculator waits for the game. A longer title (a
+/// folder's, a web page's) is cut to "Roblox…".
 pub fn roblox_lookalikes() -> Vec<String> {
     Window::enumerate()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|window| {
             let title = window.title().ok().filter(|t| t.starts_with("Roblox"))?;
+            let title = if title == "Roblox" { "Roblox" } else { "Roblox…" };
             let pid = window.process_id().ok()?;
             Some(match process_file_name(pid) {
                 Ok(name) => format!("\"{title}\" ({name})"),

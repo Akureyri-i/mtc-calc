@@ -14,7 +14,7 @@ Use the [suggestion form](https://github.com/Akureyri-i/mtc-calc/issues/new?temp
 
 ## How pull requests are handled
 
-This repository is the source as published with each release, one snapshot per release. Pull requests are therefore not merged here: an accepted change is applied in the development repository, ships in the next release, is credited in that release's notes, and the pull request is then closed with a link to the release. Small, focused pull requests are the easiest to take over.
+This repository is the source as published with each release, one snapshot per release, brought in by one pull request from the maintainers. Other pull requests are therefore not merged here: an accepted change is applied in the development repository, ships in the next release, is credited in that release's notes, and the pull request is then closed with a link to the release. Small, focused pull requests are the easiest to take over.
 
 ## Translations
 
