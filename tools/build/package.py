@@ -5,9 +5,10 @@ Windows machine and on any day:
 - It carries the fonts in assets/fonts and the ammunition data in data/bundle (for a first start
   where the wiki cannot be reached), both part of the source. Nothing is looked up during a build.
 - The Rust release is the one named below; rustup installs it when it is not there.
-- The linker, the C compiler (for the TLS library's C parts) and the libraries linked in are
-  Microsoft's packages named below, downloaded into target/build-tools once and checked against
-  their checksums. No Visual Studio is needed, and an installed one is not used.
+- The linker, the C compiler (for the TLS library's C parts), the resource compiler (icon and
+  version) and the libraries linked in are Microsoft's packages named below, downloaded into
+  target/build-tools once and checked against their checksums. No Visual Studio or Windows SDK is
+  needed, and an installed one is not used.
 - Source paths compiled into the program (panic locations, debug information) are rewritten to
   neutral names, and the finished file is checked for the build machine's folders. The linker
   writes no time stamp, random identifier or record of the tools' build numbers.
@@ -57,11 +58,12 @@ PACKAGES = [
      "9135b03c0df53c7a0aa9bef7230a1c2ff4263a0ee7baa7e419d034f484f6bb56", VC),
     ("Windows SDK libraries", NUGET + f"microsoft.windows.sdk.cpp.x64/{WINDOWS_SDK}/microsoft.windows.sdk.cpp.x64.{WINDOWS_SDK}.nupkg",
      "52bd17c63d3b6d268f385c358f34d0eb595b9c1deb3273855abd2ec5c095d132", {"c/um/x64/": "sdk/um/", "c/ucrt/x64/": "sdk/ucrt/"}),
-    ("Windows SDK headers", NUGET + f"microsoft.windows.sdk.cpp/{WINDOWS_SDK}/microsoft.windows.sdk.cpp.{WINDOWS_SDK}.nupkg",
-     "1c8b332abba402808880ddba4d70e663f834ded44cf4771a2c191e9485e7cdcd", {"c/Include/10.0.26100.0/ucrt/": "sdk/include/"}),
+    ("Windows SDK headers and resource compiler", NUGET + f"microsoft.windows.sdk.cpp/{WINDOWS_SDK}/microsoft.windows.sdk.cpp.{WINDOWS_SDK}.nupkg",
+     "1c8b332abba402808880ddba4d70e663f834ded44cf4771a2c191e9485e7cdcd", 
+     {**{f"c/Include/10.0.26100.0/{part}/": f"sdk/include/{part}/" for part in ("ucrt", "um", "shared")}, "c/bin/10.0.26100.0/x64/": "sdk/bin/"}),
 ]
 # A folder per set of packages, so that another set is never mixed with this one.
-TOOLS = ROOT / "target" / "build-tools" / hashlib.sha256("".join(p[2] for p in PACKAGES).encode()).hexdigest()[:12]
+TOOLS = ROOT / "target" / "build-tools" / hashlib.sha256(repr(PACKAGES).encode()).hexdigest()[:12]
 TARGET = ROOT / "target" / "release-gui"
 DIST = ROOT / "dist"
 NAME = "MTC-Calculator.exe"
@@ -134,9 +136,11 @@ def link_environment():
     return {
         "PATH": os.pathsep.join([str(binaries), os.environ["PATH"]]),
         "LIB": os.pathsep.join(str(tools / d) for d in ("sdk/um", "sdk/ucrt", "vc/lib")),
-        "INCLUDE": os.pathsep.join(str(tools / d) for d in ("vc/include", "sdk/include")),
+        "INCLUDE": os.pathsep.join(str(tools / d) for d in ("vc/include", "sdk/include/ucrt", "sdk/include/um", "sdk/include/shared")),
         "CC_X86_64_PC_WINDOWS_MSVC": str(binaries / "cl.exe"),
+        "CXX_X86_64_PC_WINDOWS_MSVC": str(binaries / "cl.exe"),
         "AR_X86_64_PC_WINDOWS_MSVC": str(binaries / "lib.exe"),
+        "RC_X86_64_PC_WINDOWS_MSVC": str(tools / "sdk" / "bin" / "rc.exe"),
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(binaries / "link.exe"),
     }
 

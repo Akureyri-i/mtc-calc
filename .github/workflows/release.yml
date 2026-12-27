@@ -27,16 +27,16 @@ jobs:
           persist-credentials: false
 
       # package.py fetches everything it builds with, at fixed versions: the Rust release, and
-      # Microsoft's linker, C compiler and libraries. The image's own Visual Studio is put out of
-      # the way, so that every release shows that none is needed for the same file.
-      - name: Put the image's Visual Studio away
+      # Microsoft's linker, compilers and libraries. The image's own Visual Studio and Windows SDK
+      # are put out of the way, so that every release shows that none is needed for the same file.
+      - name: Put the image's Visual Studio and Windows SDK away
         shell: pwsh
         run: |
           Get-Process | Where-Object { $_.Path -like "*Microsoft Visual Studio*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-          foreach ($folder in "$env:ProgramFiles\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Microsoft Visual Studio") {
-            if (Test-Path $folder) { Rename-Item $folder "away" }
+          foreach ($folder in "$env:ProgramFiles\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Windows Kits") {
+            if (Test-Path $folder) { Rename-Item $folder "$(Split-Path $folder -Leaf) (away)" }
           }
-          if (Get-Command cl.exe, link.exe -ErrorAction SilentlyContinue | Where-Object Source -like "*Visual Studio*") { throw "a Visual Studio tool is still on the path" }
+          if (Get-Command cl.exe, link.exe -ErrorAction SilentlyContinue | Where-Object Source -match "Visual Studio|Windows Kits") { throw "a Visual Studio tool is still on the path" }
 
       - name: Build and check
         shell: pwsh
