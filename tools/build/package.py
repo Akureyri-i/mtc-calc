@@ -12,8 +12,8 @@ Windows machine and on any day:
 - Source paths compiled into the program (panic locations, debug information) are rewritten to
   neutral names, and the finished file is checked for the build machine's folders. The linker
   writes no time stamp, random identifier or record of the tools' build numbers.
-- It is built without debugging information. The file would carry the identifier of the debugging
-  file made beside it, which differed between a source folder with git's records and one without.
+- No debugging file is made beside it. The program would carry that file's identifier, which
+  differed between a source folder with git's records and one without.
 
 It needs Python 3.11 or later, rustup (https://rustup.rs; its offer to install Visual Studio can be
 declined), some 330 MB of downloads and 3 GB of disk space.
@@ -198,7 +198,7 @@ def build(bundle, out, folders):
     flags = [f"--remap-path-prefix={path}={name}" for name, path in remaps] + ["-Clink-arg=/Brepro", "-Clink-arg=/EMITTOOLVERSIONINFO:NO", "-Clink-arg=/DEBUG:NONE"]
     env = {name.upper(): value for name, value in os.environ.items()}
     env.update(link_environment())
-    env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle), CARGO_PROFILE_RELEASE_DEBUG="false")
+    env.update(CARGO_ENCODED_RUSTFLAGS=chr(0x1F).join(flags), MTC_BUNDLE_DIR=str(bundle))
     env.pop("RUSTFLAGS", None)
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "mtc-hud", "--features", "gui,bundle", "--target-dir", str(TARGET)], cwd=ROOT, env=env, check=True)
     built = TARGET / "release" / "mtc-hud.exe"
