@@ -12,8 +12,8 @@
 // builds a version's source gets the released file, byte for byte, and is taken as well. The
 // versions before 0.2.4 do not name it yet and are taken by their number.
 //
-// Every record is checked by one rule, whatever the field (`proper`). A day's shots and the
-// database's size are capped, so that a fault cannot fill it. A daily cron deletes rows older than
+// Every record is checked by one rule, whatever the field (`proper`). The shots stored in a day and
+// the database's size are capped, so that a fault cannot fill it. A daily cron deletes rows older than
 // 12 months.
 //
 //   wrangler d1 execute mtc-stats --file tools/diag/schema.sql
@@ -80,7 +80,12 @@ async function released(program, env) {
   return found;
 }
 
-/** Whether the day's shots and the database are under their caps (looked up once a minute). */
+/**
+ * Whether the shots stored today and the database are under their caps (looked up once a minute).
+ * Counted is every shot stored since the first of today's, whatever day it is of: records that
+ * waited on a PC, or a fault sending old ones, fill the database as well. (When a record arrived is
+ * not stored, so this is the measure there is.) What is refused is sent again by the program later.
+ */
 async function hasRoom(env) {
   if (Date.now() - room[1] < 60e3) return room[0];
   const today = new Date().toISOString().slice(0, 10);

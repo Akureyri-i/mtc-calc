@@ -22,11 +22,13 @@ The downloads are Microsoft's, under its own terms: https://go.microsoft.com/fwl
 (Visual Studio Build Tools) and https://aka.ms/WinSDKLicenseURL (Windows SDK).
 """
 import hashlib
+import http.client
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.parse
 import urllib.request
@@ -64,6 +66,8 @@ PACKAGES = [
 ]
 # A folder per set of packages, so that another set is never mixed with this one.
 TOOLS = ROOT / "target" / "build-tools" / hashlib.sha256(repr(PACKAGES).encode()).hexdigest()[:12]
+# Times a package's download is tried before giving up.
+TRIES = 5
 TARGET = ROOT / "target" / "release-gui"
 DIST = ROOT / "dist"
 NAME = "MTC-Calculator.exe"
@@ -88,20 +92,31 @@ def check_toolchain():
     return version
 
 
+def download(name, url, checksum, archive):
+    """Downloads a package unless it is there already; a connection that breaks is tried again."""
+    if archive.is_file() and sha256(archive) == checksum:
+        return
+    for attempt in range(1, TRIES + 1):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "mtc-calc-build"})
+            with urllib.request.urlopen(request, timeout=60) as response, open(archive, "wb") as f:
+                shutil.copyfileobj(response, f, 1 << 20)
+            break
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == TRIES:
+                sys.exit(f"{name}: not downloaded ({error}). Run the script again: what has arrived is kept.")
+            print(f"  {name}: {error}; trying again", flush=True)
+            time.sleep(2 * attempt)
+    if sha256(archive) != checksum:
+        archive.unlink()
+        sys.exit(f"{url}: not the file this build is made with")
+
+
 def fetch(package):
     """Downloads one of `PACKAGES`, checks it and unpacks the folders used."""
     name, url, checksum, folders = package
     archive = TOOLS / f"{checksum}.zip"
-    print(f"  {name}", flush=True)
-    digest = hashlib.sha256()
-    request = urllib.request.Request(url, headers={"User-Agent": "mtc-calc-build"})
-    with urllib.request.urlopen(request, timeout=60) as response, open(archive, "wb") as f:
-        while block := response.read(1 << 20):
-            digest.update(block)
-            f.write(block)
-    if digest.hexdigest() != checksum:
-        archive.unlink()
-        sys.exit(f"{url}: not the file this build is made with")
+    download(name, url, checksum, archive)
     with zipfile.ZipFile(archive) as z:
         for member in z.infolist():
             path = urllib.parse.unquote(member.filename)
@@ -112,19 +127,19 @@ def fetch(package):
                     out = TOOLS / to / rest
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(z.read(member))
-    archive.unlink()
+    print(f"  {name}", flush=True)
 
 
 def build_tools():
     """The folder of the linker, compiler, headers and libraries in `PACKAGES`, fetched once."""
     done = TOOLS / ".complete"
     if not done.is_file():
-        if TOOLS.exists():
-            shutil.rmtree(TOOLS)
-        TOOLS.mkdir(parents=True)
+        TOOLS.mkdir(parents=True, exist_ok=True)
         print("downloading the build tools from Microsoft (some 330 MB, once):")
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(fetch, PACKAGES))
+        for archive in TOOLS.glob("*.zip"):
+            archive.unlink()
         done.write_text(MSVC + "\n", encoding="utf-8")
     return TOOLS
 
