@@ -211,7 +211,7 @@ gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 
 The output names the commit and the workflow the file was built from.
 
-To check that the file was built from this source alone, build it yourself. The same source gives the same file, byte for byte, on any day and on any Windows PC (from 0.2.4 on):
+To check that the file was built from this source alone, build it yourself. The same source gives the same file, byte for byte, on any day and on any Windows PC (from 0.2.5 on):
 
 1. Install [Python](https://www.python.org/downloads/) 3.11 or later and [Rust](https://rustup.rs). Visual Studio is not needed: decline when the Rust installer offers it.
 2. Get the source of the version: *Source code (zip)* on its [release page](https://github.com/Akureyri-i/mtc-calc/releases).

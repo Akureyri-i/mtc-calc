@@ -10,7 +10,7 @@
 // out differently what it records, and the figures would no longer be of one program. A build names
 // the SHA-256 of its file (X-Program), and the table `builds` holds the released ones'. Anyone who
 // builds a version's source gets the released file, byte for byte, and is taken as well. The
-// versions before 0.2.4 do not name it yet and are taken by their number.
+// versions before 0.2.5 do not name it yet and are taken by their number.
 //
 // Every record is checked by one rule, whatever the field (`proper`). A daily cron deletes rows older
 // than 12 months.
