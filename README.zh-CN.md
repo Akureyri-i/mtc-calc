@@ -220,7 +220,7 @@ gh attestation verify MTC-Calculator.exe -R Akureyri-i/mtc-calc
 
 输出会列出编译该文件的提交和工作流。
 
-如需确认该文件只由本仓库的源码编译而成，可以自行编译。从 0.2.4 起，同一份源码在任何一天、任何一台 Windows 电脑上编译，得到的文件都逐字节相同：
+如需确认该文件只由本仓库的源码编译而成，可以自行编译。从 0.2.5 起，同一份源码在任何一天、任何一台 Windows 电脑上编译，得到的文件都逐字节相同：
 
 1. 安装 [Python](https://www.python.org/downloads/) 3.11 或更高版本，以及 [Rust](https://rustup.rs)。不需要 Visual Studio，Rust 安装程序提示安装时可以跳过。
 2. 下载该版本的源码，即[发布页面](https://github.com/Akureyri-i/mtc-calc/releases)中的 *Source code (zip)*。

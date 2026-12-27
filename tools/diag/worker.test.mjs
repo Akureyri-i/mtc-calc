@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const RELEASED = "a".repeat(64);
-const shot = { kind: "shot", v: 6, run: "0123456789abcdef", app: "0.2.4", day: new Date().toISOString().slice(0, 10), map: "rohkshort", weapon: "155mm M284", elevation: 14.96, gun: [0.79, 0.31], sure: true };
+const shot = { kind: "shot", v: 6, run: "0123456789abcdef", app: "0.2.5", day: new Date().toISOString().slice(0, 10), map: "rohkshort", weapon: "155mm M284", elevation: 14.96, gun: [0.79, 0.31], sure: true };
 
 /** A receiver of its own (it remembers between requests) and what it stored. */
 async function receiver() {
@@ -37,7 +37,7 @@ test("a released build's records are taken, another build's are not", async () =
   assert.equal(stored.length, 2);
 });
 
-test("versions before 0.2.4 do not name their file; later ones have to", async () => {
+test("versions before 0.2.5 do not name their file; later ones have to", async () => {
   const { post, stored } = await receiver();
   await post([{ ...shot, app: "0.2.3" }, shot, { ...shot, app: "0.3.0" }, { ...shot, app: "test" }]);
   assert.deepEqual(stored.map((l) => JSON.parse(l).app), ["0.2.3"]);
